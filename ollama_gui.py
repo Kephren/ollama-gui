@@ -886,6 +886,8 @@ class OllamaGUI(Window):
         self.session_messages: dict[str, list[dict[str, str]]] = {}
         self.session_ctx_used: dict[str, int] = {}
         self.session_skills: dict[str, list[str]] = {}
+        self.session_models: dict[str, str] = {}
+        self._available_models: list[str] = []
         self.auto_search_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         # Queue used to marshal messages from worker threads back to the UI thread.
@@ -2088,6 +2090,7 @@ class OllamaGUI(Window):
             self._send_to_queue("append", f"\n[error] {message}\n")
 
     def _update_models_ui(self, models: list[str]) -> None:
+        self._available_models = list(models)
         if not models:
             self.model_var.set("")
             self.model_combo.set_values([])
@@ -2097,13 +2100,24 @@ class OllamaGUI(Window):
             return
 
         self.model_combo.set_values(models)
-        if self.model_var.get() not in models:
+        session = self.session_var.get()
+        saved_model = self.session_models.get(session, "")
+        if saved_model and saved_model in models:
+            self.model_var.set(saved_model)
+        elif self.model_var.get() not in models:
             self.model_var.set(models[0])
-        self._fetch_model_info(self.model_var.get())
+        chosen = self.model_var.get().strip()
+        if session and chosen and not self.session_models.get(session):
+            self.session_models[session] = chosen
+        self._fetch_model_info(chosen)
 
     def _on_model_selected(self, _value: str = "") -> None:
         model = self.model_var.get().strip()
+        session = self.session_var.get()
         if model:
+            if session:
+                self.session_models[session] = model
+                self._save_config()
             self._fetch_model_info(model)
         self.prompt_text.focus_set()
 
@@ -2370,6 +2384,8 @@ class OllamaGUI(Window):
         self.status_var.set(f"Generating with {model}...")
         self._autoname_session_from_prompt(prompt)
         session_name = self.session_var.get()
+        if session_name:
+            self.session_models[session_name] = model
         self._active_gen_session = session_name
         self._active_gen_model = model
         history = list(self.session_messages.get(session_name, []))
@@ -3425,6 +3441,11 @@ class OllamaGUI(Window):
                         for k, v in saved_skills.items()
                         if isinstance(v, list)
                     }
+                saved_models = data.get("session_models", {})
+                if isinstance(saved_models, dict):
+                    self.session_models = {
+                        k: str(v) for k, v in saved_models.items() if isinstance(v, str) and v.strip()
+                    }
                 saved_ctx_override = data.get("ctx_override")
                 if isinstance(saved_ctx_override, int) and saved_ctx_override >= 256:
                     self._ctx_override = saved_ctx_override
@@ -3462,6 +3483,7 @@ class OllamaGUI(Window):
             "session_messages": self.session_messages,
             "session_ctx_used": self.session_ctx_used,
             "session_skills": self.session_skills,
+            "session_models": self.session_models,
             "active_session": self.session_var.get(),
             "theme": self._theme,
             "follow_omarchy_theme": self._follow_omarchy_theme,
@@ -3608,6 +3630,11 @@ class OllamaGUI(Window):
         self._render_markdown(content, scroll_to_end=True)
         self.output_text.see("end")
         self.after_idle(lambda: self.output_text.yview_moveto(1.0))
+        saved_model = self.session_models.get(session_name, "")
+        if saved_model and (not self._available_models or saved_model in self._available_models):
+            if self.model_var.get().strip() != saved_model:
+                self.model_var.set(saved_model)
+                self._fetch_model_info(saved_model)
         self._update_ctx_display()
         self._update_skills_button()
 
@@ -3622,6 +3649,9 @@ class OllamaGUI(Window):
         self.session_messages[name] = []
         self.session_ctx_used[name] = 0
         self.session_skills[name] = []
+        cur_model = self.model_var.get().strip()
+        if cur_model:
+            self.session_models[name] = cur_model
         self.session_var.set(name)
         self._populate_sessions()
         self._save_config()
@@ -3662,6 +3692,9 @@ class OllamaGUI(Window):
         self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
         self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
         self.session_skills[new_name] = list(self.session_skills.get(source, []))
+        src_model = self.session_models.get(source, self.model_var.get().strip())
+        if src_model:
+            self.session_models[new_name] = src_model
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
@@ -3703,6 +3736,8 @@ class OllamaGUI(Window):
             self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
         if current in self.session_skills:
             self.session_skills[new_name] = self.session_skills.pop(current)
+        if current in self.session_models:
+            self.session_models[new_name] = self.session_models.pop(current)
         if getattr(self, "_active_gen_session", None) == current:
             self._active_gen_session = new_name
 
@@ -3724,6 +3759,7 @@ class OllamaGUI(Window):
             self.session_messages.pop(name, None)
             self.session_ctx_used.pop(name, None)
             self.session_skills.pop(name, None)
+            self.session_models.pop(name, None)
             # Pick top session
             self.session_var.set(next(iter(self.sessions.keys())))
             self._populate_sessions()
@@ -4379,6 +4415,8 @@ class OllamaGUI(Window):
             self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
         if current in self.session_skills:
             self.session_skills[new_name] = self.session_skills.pop(current)
+        if current in self.session_models:
+            self.session_models[new_name] = self.session_models.pop(current)
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
