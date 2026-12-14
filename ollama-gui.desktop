@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Ollama GUI
+Comment=Native Tk/ttkbootstrap Ollama desktop UI
+Exec=ollama-gui
+Icon=ollama-gui
+Terminal=false
+Type=Application
+Categories=Utility;Office;
+Keywords=ollama;ai;llm;chat;

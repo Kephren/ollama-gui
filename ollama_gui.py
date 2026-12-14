@@ -1,0 +1,2910 @@
+#!/usr/bin/env python3
+"""
+Simple native desktop UI for the local Ollama server using Tkinter (built into Python).
+
+User-local patched override (~/.local/bin/ollama-gui) featuring:
+- HiDPI scaling, system font matching, configurable font size, and Ctrl++/Ctrl+-/Ctrl+0 zoom
+- Markdown rendering in the Response area (headings, bold/italic, lists, tables, code blocks, links)
+- Hyprland/XWayland-safe dropdowns (mouse + full keyboard nav: Ctrl+M / Ctrl+K / Ctrl+T / Ctrl+L)
+- Live tk/s speed and context consumption telemetry (with num_ctx & temperature controls)
+- Multi-turn /api/chat sessions with drag/arrow reordering (top session = default)
+- Resizable horizontal and vertical panels (persisted)
+- Automatic discovery & live sync with Omarchy themes + expanded theme library
+"""
+
+import json
+import queue
+import re
+import ssl
+import threading
+import time
+import tkinter as tk
+import tomllib
+import webbrowser
+from html import unescape
+from pathlib import Path
+from tkinter import colorchooser, font as tkfont, messagebox, simpledialog
+from urllib import error, parse, request
+
+import ttkbootstrap as ttk
+from ttkbootstrap.window import Window
+
+
+DEFAULT_API_BASE = "http://localhost:11434"
+CONFIG_PATH = Path.home() / ".ollama_gui.json"
+OMARCHY_CURRENT_DIR = Path.home() / ".local/state/omarchy/current"
+OMARCHY_THEME_DIRS = (
+    Path("/usr/share/omarchy/themes"),
+    Path.home() / ".config/omarchy/themes",
+)
+
+DEFAULT_UI_SCALING = 2.13  # ~1.6x HiDPI (96 DPI * 1.6 / 72)
+DEFAULT_FONT_SIZE = 11
+MIN_FONT_SIZE = 7
+MAX_FONT_SIZE = 32
+
+DEFAULT_THEME = {
+    "bg":     "#1e1e1e",
+    "panel":  "#282828",
+    "text":   "#d4be98",
+    "accent": "#7daea3",
+    "muted":  "#7c6f64",
+}
+
+BUILTIN_THEMES: dict[str, dict[str, str]] = {
+    "Dracula":          {"bg": "#1e1f29", "panel": "#282a36", "text": "#f8f8f2", "accent": "#bd93f9", "muted": "#6272a4"},
+    "One Dark Pro":     {"bg": "#21252b", "panel": "#282c34", "text": "#abb2bf", "accent": "#61afef", "muted": "#5c6370"},
+    "Gruvbox Warm":     {"bg": "#1d2021", "panel": "#282828", "text": "#ebdbb2", "accent": "#d79921", "muted": "#928374"},
+    "Monokai Pro":      {"bg": "#221f22", "panel": "#2d2a2e", "text": "#fcfcfa", "accent": "#ffd866", "muted": "#727072"},
+    "Solarized Dark":   {"bg": "#002b36", "panel": "#073642", "text": "#eee8d5", "accent": "#2aa198", "muted": "#657b83"},
+    "Solarized Light":  {"bg": "#eee8d5", "panel": "#fdf6e3", "text": "#073642", "accent": "#268bd2", "muted": "#657b83"},
+    "Midnight Amber":   {"bg": "#0d0e11", "panel": "#16181d", "text": "#e6dfd3", "accent": "#f5a623", "muted": "#7c776e"},
+    "Cyberpunk Neon":   {"bg": "#0b0818", "panel": "#14102a", "text": "#eef1ff", "accent": "#ff2a85", "muted": "#7b6ea8"},
+    "Ayu Mirage":       {"bg": "#1a1f29", "panel": "#232834", "text": "#cccac2", "accent": "#ffcc66", "muted": "#707a8c"},
+    "Rose/Dark (orig)": {"bg": "#1a0d15", "panel": "#24101c", "text": "#f9eef6", "accent": "#d24b86", "muted": "#d3b7c5"},
+    "Green Terminal":   {"bg": "#020c02", "panel": "#061806", "text": "#aaffaa", "accent": "#39ff14", "muted": "#4b7a4b"},
+}
+
+
+# ---------------------------
+# Color & Omarchy theme helpers
+# ---------------------------
+
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    c = color.strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    if len(c) != 6:
+        return (128, 128, 128)
+    try:
+        return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+    except ValueError:
+        return (128, 128, 128)
+
+
+def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    r, g, b = (max(0, min(255, int(round(v)))) for v in rgb)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _blend_hex(c1: str, c2: str, ratio: float) -> str:
+    r1, g1, b1 = _hex_to_rgb(c1)
+    r2, g2, b2 = _hex_to_rgb(c2)
+    t = max(0.0, min(1.0, ratio))
+    return _rgb_to_hex((r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t))
+
+
+def _relative_luminance(color: str) -> float:
+    def _lin(ch: int) -> float:
+        s = ch / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = _hex_to_rgb(color)
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def _contrast_fg(bg_hex: str, dark: str = "#121212", light: str = "#f8f8f8") -> str:
+    return dark if _relative_luminance(bg_hex) > 0.42 else light
+
+
+def _pretty_theme_name(slug: str) -> str:
+    return " ".join(part.capitalize() for part in slug.replace("_", "-").split("-") if part)
+
+
+def _parse_omarchy_colors_toml(path: Path) -> dict[str, str] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    mode = str(data.get("mode", "dark")).lower()
+    raw_bg = data.get("background")
+    dark_bg = data.get("dark_background")
+    light_bg = data.get("lighter_background")
+    fg = data.get("foreground")
+    bright_fg = data.get("bright_foreground")
+    dark_fg = data.get("dark_foreground")
+    accent = data.get("accent") or data.get("blue") or fg
+    muted = dark_fg or data.get("muted")
+
+    if not raw_bg or not fg:
+        return None
+
+    if mode == "light":
+        bg = dark_bg or light_bg or raw_bg
+        panel = raw_bg
+        if panel.lower() == bg.lower():
+            panel = _blend_hex(bg, "#ffffff", 0.35)
+        text = fg
+        if not muted:
+            muted = _blend_hex(text, bg, 0.45)
+    else:
+        bg = dark_bg or raw_bg
+        panel = raw_bg
+        if panel.lower() == bg.lower():
+            panel = light_bg if (light_bg and light_bg.lower() != bg.lower()) else _blend_hex(bg, fg, 0.08)
+        text = bright_fg or fg
+        if not muted:
+            muted = _blend_hex(text, bg, 0.48)
+
+    return {
+        "bg": str(bg),
+        "panel": str(panel),
+        "text": str(text),
+        "accent": str(accent),
+        "muted": str(muted),
+    }
+
+
+def _load_omarchy_current_theme() -> tuple[str, dict[str, str]] | None:
+    colors = _parse_omarchy_colors_toml(OMARCHY_CURRENT_DIR / "theme/colors.toml")
+    if not colors:
+        return None
+    name_file = OMARCHY_CURRENT_DIR / "theme.name"
+    name = "Omarchy Current"
+    if name_file.is_file():
+        try:
+            raw = name_file.read_text(encoding="utf-8").strip()
+            if raw:
+                name = _pretty_theme_name(raw)
+        except Exception:
+            pass
+    return name, colors
+
+
+def _read_omarchy_generation() -> str:
+    gen_file = OMARCHY_CURRENT_DIR / "theme.generation"
+    if gen_file.is_file():
+        try:
+            return gen_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _discover_omarchy_themes() -> dict[str, dict[str, str]]:
+    found: dict[str, dict[str, str]] = {}
+    for base_dir in OMARCHY_THEME_DIRS:
+        if not base_dir.is_dir():
+            continue
+        for toml_path in sorted(base_dir.glob("*/colors.toml")):
+            palette = _parse_omarchy_colors_toml(toml_path)
+            if palette:
+                found[_pretty_theme_name(toml_path.parent.name)] = palette
+    return dict(sorted(found.items(), key=lambda kv: kv[0].lower()))
+
+
+def _read_initial_scaling() -> float:
+    """Read ui_scaling from config before creating the Tk root window."""
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            val = float(data.get("ui_scaling", DEFAULT_UI_SCALING))
+            if 0.5 <= val <= 5.0:
+                return val
+        except Exception:
+            pass
+    return DEFAULT_UI_SCALING
+
+
+# ---------------------------
+# Hyprland/XWayland-safe Dropdown
+# ---------------------------
+
+class ThemedDropdown(tk.Frame):
+    """Custom dropdown using an in-window placed Listbox overlay.
+
+    Avoids Tk's X11 override_redirect + globalGrab Combobox popdown bug on
+    Hyprland/XWayland while providing reliable mouse selection AND full
+    keyboard navigation (Down/Up/Alt+Down/F4/Space/Enter/Escape).
+    """
+
+    _active_instance: "ThemedDropdown | None" = None
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        textvariable: tk.StringVar,
+        values: tuple[str, ...] | list[str] = (),
+        readonly: bool = False,
+        width: int = 14,
+        font: tuple[str, int] = ("sans-serif", 11),
+        theme: dict[str, str] | None = None,
+        computed: dict[str, str] | None = None,
+        on_select: object = None,
+        on_commit: object = None,
+        max_visible: int = 10,
+        min_popup_width: int = 0,
+    ) -> None:
+        self._theme = dict(theme or DEFAULT_THEME)
+        self._computed = dict(computed or {"accent_fg": "#121212", "border_subtle": "#555555"})
+        self._font = font
+        self._readonly = readonly
+        self._var = textvariable
+        self._values: list[str] = list(values)
+        self._on_select = on_select
+        self._on_commit = on_commit
+        self._max_visible = max_visible
+        self._min_popup_width = min_popup_width
+        self._popup: tk.Frame | None = None
+        self._listbox: tk.Listbox | None = None
+        self._outside_bind_id: str | None = None
+
+        panel = self._theme["panel"]
+        border = self._computed["border_subtle"]
+        accent = self._theme["accent"]
+
+        super().__init__(
+            master,
+            bg=panel,
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            bd=0,
+        )
+
+        entry_state = "readonly" if readonly else "normal"
+        self.entry = tk.Entry(
+            self,
+            textvariable=self._var,
+            width=width,
+            font=self._font,
+            state=entry_state,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            bg=panel,
+            fg=self._theme["text"],
+            readonlybackground=panel,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=self._computed["accent_fg"],
+            cursor="hand2" if readonly else "xterm",
+        )
+        self.entry.pack(side="left", fill="both", expand=True, padx=(6, 2), pady=4)
+
+        self.arrow = tk.Label(
+            self,
+            text="▾",
+            font=self._font,
+            bg=panel,
+            fg=self._theme["muted"],
+            padx=6,
+            cursor="hand2",
+        )
+        self.arrow.pack(side="right", fill="y")
+
+        # Mouse triggers
+        self.arrow.bind("<ButtonPress-1>", self._toggle_from_mouse)
+        if readonly:
+            self.entry.bind("<ButtonPress-1>", self._toggle_from_mouse)
+
+        # Keyboard triggers on entry
+        for seq in ("<Down>", "<Alt-Down>", "<F4>"):
+            self.entry.bind(seq, self._open_from_key)
+        self.entry.bind("<Up>", self._open_from_key)
+        self.entry.bind("<Escape>", self._escape_from_entry)
+        if readonly:
+            self.entry.bind("<space>", self._open_from_key)
+            self.entry.bind("<Return>", self._open_from_key)
+            self.entry.bind("<KP_Enter>", self._open_from_key)
+        else:
+            self.entry.bind("<Return>", self._commit_from_key)
+            self.entry.bind("<KP_Enter>", self._commit_from_key)
+            self.entry.bind("<FocusOut>", self._commit_on_blur)
+
+        self.bind("<Destroy>", lambda _e: self.close_popup())
+
+    @classmethod
+    def close_any(cls) -> bool:
+        if cls._active_instance is not None:
+            cls._active_instance.close_popup()
+            return True
+        return False
+
+    def set_values(self, values: list[str] | tuple[str, ...]) -> None:
+        self._values = list(values)
+        if self._listbox is not None:
+            self._populate_listbox()
+
+    def apply_theme(self, theme: dict[str, str], computed: dict[str, str], font: tuple[str, int]) -> None:
+        self._theme = dict(theme)
+        self._computed = dict(computed)
+        self._font = font
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        border = self._computed["border_subtle"]
+        accent_fg = self._computed["accent_fg"]
+
+        self.configure(bg=panel, highlightbackground=border, highlightcolor=accent)
+        self.entry.configure(
+            font=font,
+            bg=panel,
+            fg=text,
+            readonlybackground=panel,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+        )
+        self.arrow.configure(font=font, bg=panel, fg=muted)
+        if self._popup is not None and self._listbox is not None:
+            self._popup.configure(bg=accent)
+            self._listbox.configure(
+                font=font,
+                bg=panel,
+                fg=text,
+                selectbackground=accent,
+                selectforeground=accent_fg,
+            )
+
+    def focus_input(self, open_list: bool = False) -> None:
+        self.entry.focus_set()
+        if not self._readonly:
+            self.entry.selection_range(0, "end")
+            self.entry.icursor("end")
+        if open_list:
+            self.open_popup()
+
+    def _toggle_from_mouse(self, _event: tk.Event) -> str:
+        if self._popup is not None:
+            self.close_popup()
+        else:
+            self.open_popup()
+        return "break"
+
+    def _open_from_key(self, _event: tk.Event) -> str:
+        self.open_popup()
+        return "break"
+
+    def _escape_from_entry(self, _event: tk.Event) -> str:
+        if self._popup is not None:
+            self.close_popup()
+            return "break"
+        return ""
+
+    def _commit_from_key(self, _event: tk.Event) -> str:
+        self.close_popup()
+        if callable(self._on_commit):
+            self._on_commit(from_enter=True)
+        return "break"
+
+    def _commit_on_blur(self, _event: tk.Event) -> None:
+        if self._popup is not None:
+            return
+        if callable(self._on_commit):
+            self._on_commit(from_enter=False)
+
+    def _populate_listbox(self) -> None:
+        lb = self._listbox
+        if lb is None:
+            return
+        lb.delete(0, "end")
+        for item in self._values:
+            lb.insert("end", item)
+        cur = self._var.get()
+        idx = 0
+        if cur in self._values:
+            idx = self._values.index(cur)
+        elif self._values:
+            idx = 0
+        if self._values:
+            lb.selection_clear(0, "end")
+            lb.selection_set(idx)
+            lb.activate(idx)
+            lb.see(idx)
+
+    def open_popup(self) -> None:
+        if not self._values:
+            return
+        if ThemedDropdown._active_instance is not None and ThemedDropdown._active_instance is not self:
+            ThemedDropdown._active_instance.close_popup()
+        if self._popup is not None:
+            return
+
+        top = self.winfo_toplevel()
+        top.update_idletasks()
+
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        accent_fg = self._computed["accent_fg"]
+
+        popup = tk.Frame(top, bg=accent, bd=1)
+        inner = tk.Frame(popup, bg=panel, bd=0)
+        inner.pack(fill="both", expand=True)
+
+        visible_rows = max(1, min(len(self._values), self._max_visible))
+        lb = tk.Listbox(
+            inner,
+            height=visible_rows,
+            bg=panel,
+            fg=text,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            activestyle="none",
+            exportselection=False,
+            font=self._font,
+        )
+        lb.pack(side="left", fill="both", expand=True, padx=2, pady=2)
+
+        if len(self._values) > self._max_visible:
+            sb = ttk.Scrollbar(inner, orient="vertical", command=lb.yview)
+            sb.pack(side="right", fill="y")
+            lb.configure(yscrollcommand=sb.set)
+
+        self._popup = popup
+        self._listbox = lb
+        ThemedDropdown._active_instance = self
+        self._populate_listbox()
+
+        # Calculate geometry relative to the owning toplevel window
+        rel_x = self.winfo_rootx() - top.winfo_rootx()
+        rel_y = self.winfo_rooty() - top.winfo_rooty()
+        self_w = self.winfo_width()
+        self_h = self.winfo_height()
+        top_w = max(top.winfo_width(), 200)
+        top_h = max(top.winfo_height(), 200)
+
+        # Estimate comfortable width & height using actual font metrics
+        try:
+            fobj = tkfont.Font(root=self, family=self._font[0], size=self._font[1])
+            line_h = max(20, fobj.metrics("linespace") + 4)
+            longest_px = max((fobj.measure(v) for v in self._values), default=80) + 34
+        except Exception:
+            line_h = 28
+            longest_px = self_w
+
+        pop_w = max(self_w, self._min_popup_width, min(longest_px, top_w - 24))
+        pop_h = visible_rows * line_h + 10
+
+        # Clamp X inside toplevel
+        if rel_x + pop_w > top_w - 8:
+            rel_x = max(8, top_w - pop_w - 8)
+
+        space_below = top_h - (rel_y + self_h) - 8
+        space_above = rel_y - 8
+        if space_below >= pop_h or space_below >= space_above:
+            pop_h = min(pop_h, max(line_h + 10, space_below))
+            pop_y = rel_y + self_h + 2
+        else:
+            pop_h = min(pop_h, max(line_h + 10, space_above))
+            pop_y = max(4, rel_y - pop_h - 2)
+
+        popup.place(x=rel_x, y=pop_y, width=pop_w, height=pop_h)
+        popup.lift()
+
+        # Bind mouse & keyboard on the Listbox
+        lb.bind("<Motion>", self._on_lb_motion)
+        lb.bind("<ButtonPress-1>", self._on_lb_click)
+        lb.bind("<Return>", self._on_lb_confirm)
+        lb.bind("<KP_Enter>", self._on_lb_confirm)
+        lb.bind("<space>", self._on_lb_confirm)
+        lb.bind("<Escape>", lambda _e: self._cancel_popup())
+        lb.bind("<Tab>", lambda _e: self._cancel_popup())
+        lb.bind("<Up>", lambda _e: self._move_lb(-1))
+        lb.bind("<Down>", lambda _e: self._move_lb(1))
+        lb.bind("<Home>", lambda _e: self._jump_lb(0))
+        lb.bind("<End>", lambda _e: self._jump_lb(len(self._values) - 1))
+        lb.focus_set()
+
+        # Dismiss when clicking outside the popup inside the same window
+        self._outside_bind_id = top.bind("<ButtonPress-1>", self._on_top_click, add="+")
+
+    def _on_lb_motion(self, event: tk.Event) -> None:
+        lb = self._listbox
+        if lb is None or lb.size() == 0:
+            return
+        idx = lb.nearest(event.y)
+        lb.selection_clear(0, "end")
+        lb.selection_set(idx)
+        lb.activate(idx)
+
+    def _on_lb_click(self, event: tk.Event) -> str:
+        lb = self._listbox
+        if lb is None or lb.size() == 0:
+            return "break"
+        idx = lb.nearest(event.y)
+        self._choose_index(idx)
+        return "break"
+
+    def _on_lb_confirm(self, _event: tk.Event) -> str:
+        lb = self._listbox
+        if lb is None or lb.size() == 0:
+            return "break"
+        sel = lb.curselection()
+        idx = sel[0] if sel else 0
+        self._choose_index(idx)
+        return "break"
+
+    def _move_lb(self, delta: int) -> str:
+        lb = self._listbox
+        if lb is None or lb.size() == 0:
+            return "break"
+        sel = lb.curselection()
+        cur = sel[0] if sel else 0
+        nxt = max(0, min(lb.size() - 1, cur + delta))
+        lb.selection_clear(0, "end")
+        lb.selection_set(nxt)
+        lb.activate(nxt)
+        lb.see(nxt)
+        return "break"
+
+    def _jump_lb(self, idx: int) -> str:
+        lb = self._listbox
+        if lb is None or lb.size() == 0:
+            return "break"
+        idx = max(0, min(lb.size() - 1, idx))
+        lb.selection_clear(0, "end")
+        lb.selection_set(idx)
+        lb.activate(idx)
+        lb.see(idx)
+        return "break"
+
+    def _choose_index(self, idx: int) -> None:
+        if 0 <= idx < len(self._values):
+            val = self._values[idx]
+            self._var.set(val)
+            self.close_popup()
+            if callable(self._on_select):
+                self._on_select(val)
+        else:
+            self.close_popup()
+
+    def _cancel_popup(self) -> str:
+        self.close_popup()
+        self.entry.focus_set()
+        return "break"
+
+    def _on_top_click(self, event: tk.Event) -> None:
+        if self._popup is None:
+            return
+        w = event.widget
+        # Ignore clicks inside this dropdown trigger or inside its popup
+        cur = w
+        while cur is not None:
+            if cur is self._popup or cur is self:
+                return
+            try:
+                cur = cur.master  # type: ignore[assignment]
+            except Exception:
+                break
+        self.close_popup()
+
+    def close_popup(self) -> None:
+        if self._outside_bind_id is not None:
+            try:
+                self.winfo_toplevel().unbind("<ButtonPress-1>", self._outside_bind_id)
+            except Exception:
+                pass
+            self._outside_bind_id = None
+        if self._popup is not None:
+            try:
+                self._popup.destroy()
+            except Exception:
+                pass
+            self._popup = None
+            self._listbox = None
+        if ThemedDropdown._active_instance is self:
+            ThemedDropdown._active_instance = None
+
+
+# ---------------------------
+# Markdown renderer for tk.Text
+# ---------------------------
+
+_INLINE_MD_RE = re.compile(
+    r"(`[^`\n]+`)"                          # 1: inline code
+    r"|(\[[^\]\n]+\]\([^\)\n]+\))"          # 2: [text](url)
+    r"|(\*\*\*[^*\n]+?\*\*\*)"              # 3: ***bold italic***
+    r"|(\*\*[^*\n]+?\*\*)"                  # 4: **bold**
+    r"|(__[^_\n]+?__)"                      # 5: __bold__
+    r"|(~~[^~\n]+?~~)"                      # 6: ~~strike~~
+    r"|(\*[^*\s][^*\n]*?\*|\*[^*\s]\*)"     # 7: *italic*
+    r"|((?<![A-Za-z0-9_])_[^_\s][^_\n]*?_(?![A-Za-z0-9_]))"  # 8: _italic_
+)
+
+
+class OllamaGUI(Window):
+    def __init__(self) -> None:
+        self._ui_scaling = _read_initial_scaling()
+        super().__init__(themename="darkly", scaling=self._ui_scaling)
+        self.title("Ollama Desktop UI")
+        self.geometry("1150x860")
+
+        # Configuration and state
+        self.api_base = DEFAULT_API_BASE
+        self.api_var = tk.StringVar(value=self.api_base)
+        self.model_var = tk.StringVar(value="")
+        self.ctx_var = tk.StringVar(value="Auto")
+        self.temp_var = tk.StringVar(value="Auto")
+        self.tps_var = tk.StringVar(value="-- tk/s")
+        self.gpu_var = tk.StringVar(value="GPU --")
+        self.ctx_label_var = tk.StringVar(value="Ctx: 0 / --")
+        self.session_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="Ready")
+        self.sessions: dict[str, str] = {}
+        self.session_messages: dict[str, list[dict[str, str]]] = {}
+        self.session_ctx_used: dict[str, int] = {}
+        self.auto_search_var = tk.BooleanVar(value=False)
+        # Queue used to marshal messages from worker threads back to the UI thread.
+        self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+
+        self._theme = dict(DEFAULT_THEME)
+        self._follow_omarchy_theme = False
+        self._omarchy_generation = _read_omarchy_generation()
+        self._font_size = DEFAULT_FONT_SIZE
+        self._pane_positions: dict[str, int] = {}
+        self._model_serving_ctx: int = 0
+        self._model_max_ctx: int = 0
+        self._ctx_override: int | None = None
+        self._temp_override: float | None = None
+        self._model_info_cache: dict[str, tuple[int, int]] = {}
+        self._last_turn_had_metrics = False
+        self._ps_polling = False
+        self._gpu_pct: int | None = None
+        self._gpu_tooltip_text = "No model loaded in Ollama"
+        self._render_after_id: str | None = None
+        self._link_counter = 0
+        self._reordering = False
+        self._drag_start_idx: int | None = None
+        self._drag_changed = False
+
+        self._load_config()
+        if self._follow_omarchy_theme:
+            current = _load_omarchy_current_theme()
+            if current:
+                self._theme.update(current[1])
+
+        self.configure(bg=self._theme["bg"])
+        self._setup_style()
+        self._build_layout()
+        self._bind_shortcuts()
+        self.after(80, self._restore_pane_positions)
+        self._start_queue_processor()
+        self._start_omarchy_theme_watcher()
+        self._start_ps_watcher()
+        self._refresh_models()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _setup_style(self) -> None:
+        style = self.style
+        accent = self._theme["accent"]
+        muted  = self._theme["muted"]
+        bg     = self._theme["bg"]
+        panel  = self._theme["panel"]
+        text   = self._theme["text"]
+
+        hover_panel = _blend_hex(panel, text, 0.10)
+        pressed_accent = _blend_hex(accent, bg, 0.20)
+        hover_accent = _blend_hex(accent, text, 0.14)
+        accent_fg = _contrast_fg(accent)
+        border_subtle = _blend_hex(panel, muted, 0.35)
+        danger = "#e06c75" if _relative_luminance(bg) < 0.4 else "#c93b47"
+        danger_hover = _blend_hex(panel, danger, 0.22)
+        success = "#98c379" if _relative_luminance(bg) < 0.4 else "#2e8b57"
+        success_hover = _blend_hex(panel, success, 0.20)
+
+        ui_size = self._font_size
+        mono_size = self._font_size
+        base_font = ("sans-serif", ui_size)
+        mono_font = ("monospace", mono_size)
+
+        # Update Tk's built-in named fonts so all ttk widgets scale consistently.
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkIconFont"):
+            try:
+                tkfont.nametofont(name).configure(family="sans-serif", size=ui_size)
+            except tk.TclError:
+                pass
+        for name in ("TkHeadingFont", "TkCaptionFont"):
+            try:
+                tkfont.nametofont(name).configure(family="sans-serif", size=ui_size, weight="bold")
+            except tk.TclError:
+                pass
+        for name in ("TkTooltipFont", "TkSmallCaptionFont"):
+            try:
+                tkfont.nametofont(name).configure(family="sans-serif", size=max(MIN_FONT_SIZE, ui_size - 1))
+            except tk.TclError:
+                pass
+        try:
+            tkfont.nametofont("TkFixedFont").configure(family="monospace", size=mono_size)
+        except tk.TclError:
+            pass
+
+        self.option_add("*Font", base_font)
+
+        style.configure(".", background=bg, foreground=text, fieldbackground=panel, bordercolor=border_subtle, font=base_font)
+        style.configure("TFrame", background=bg)
+        style.configure("TLabelframe", background=bg, foreground=text, bordercolor=border_subtle, relief="flat", padding=8)
+        style.configure("TLabelframe.Label", background=bg, foreground=muted, font=base_font)
+        style.configure("TLabel", background=bg, foreground=text, font=base_font)
+        style.configure("TEntry", fieldbackground=panel, foreground=text, insertcolor=accent, bordercolor=border_subtle, relief="flat")
+        style.configure(
+            "TCheckbutton",
+            background=bg,
+            foreground=text,
+            font=base_font,
+        )
+        style.map(
+            "TCheckbutton",
+            background=[("active", bg)],
+            foreground=[("active", accent)],
+        )
+        style.configure(
+            "TButton",
+            background=panel,
+            foreground=text,
+            bordercolor=border_subtle,
+            focusthickness=1,
+            relief="flat",
+            padding=(10, 6),
+            font=base_font,
+        )
+        style.map(
+            "TButton",
+            background=[("active", hover_panel), ("pressed", accent)],
+            foreground=[("pressed", accent_fg)],
+            bordercolor=[("active", accent), ("pressed", accent)],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=accent,
+            foreground=accent_fg,
+            bordercolor=accent,
+            focusthickness=1,
+            relief="flat",
+            padding=(12, 6),
+            font=base_font,
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", hover_accent), ("pressed", pressed_accent)],
+            foreground=[("active", accent_fg), ("pressed", accent_fg)],
+            bordercolor=[("active", hover_accent), ("pressed", pressed_accent)],
+        )
+        style.configure(
+            "AccentOutline.TButton",
+            background=panel,
+            foreground=accent,
+            bordercolor=accent,
+            focusthickness=1,
+            relief="flat",
+            padding=(10, 6),
+            font=base_font,
+        )
+        style.map(
+            "AccentOutline.TButton",
+            background=[("active", hover_panel), ("pressed", accent)],
+            bordercolor=[("active", accent), ("pressed", accent)],
+            foreground=[("active", accent), ("pressed", accent_fg)],
+        )
+        icon_font = ("sans-serif", ui_size + 2, "bold")
+        style.configure(
+            "SuccessOutline.TButton",
+            background=panel,
+            foreground=success,
+            bordercolor=success,
+            focusthickness=1,
+            relief="flat",
+            padding=(6, 3),
+            font=icon_font,
+        )
+        style.map(
+            "SuccessOutline.TButton",
+            background=[("active", success_hover), ("pressed", success)],
+            foreground=[("pressed", _contrast_fg(success))],
+        )
+        style.configure(
+            "DangerOutline.TButton",
+            background=panel,
+            foreground=danger,
+            bordercolor=danger,
+            focusthickness=1,
+            relief="flat",
+            padding=(6, 3),
+            font=icon_font,
+        )
+        style.map(
+            "DangerOutline.TButton",
+            background=[("active", danger_hover), ("pressed", danger)],
+            foreground=[("pressed", _contrast_fg(danger))],
+        )
+        style.configure(
+            "Arrow.TButton",
+            background=panel,
+            foreground=text,
+            bordercolor=border_subtle,
+            focusthickness=1,
+            relief="flat",
+            padding=(6, 3),
+            font=icon_font,
+        )
+        style.map(
+            "Arrow.TButton",
+            background=[("active", hover_panel), ("pressed", accent)],
+            foreground=[("active", accent), ("pressed", accent_fg)],
+            bordercolor=[("active", accent), ("pressed", accent)],
+        )
+        symbol_font = ("monospace", ui_size + 1)
+        style.configure("Status.TLabel", foreground=muted, background=bg, font=base_font)
+        style.configure("Speed.TLabel", foreground=accent, background=bg, font=("monospace", ui_size, "bold"))
+        style.configure("Metric.TLabel", foreground=muted, background=bg, font=("monospace", max(MIN_FONT_SIZE, ui_size - 1)))
+        style.configure("Symbol.TLabel", foreground=muted, background=bg, font=symbol_font)
+        style.configure(
+            "SymbolOutline.TButton",
+            background=panel,
+            foreground=accent,
+            bordercolor=accent,
+            focusthickness=1,
+            relief="flat",
+            padding=(8, 4),
+            font=symbol_font,
+        )
+        style.map(
+            "SymbolOutline.TButton",
+            background=[("active", hover_panel), ("pressed", accent)],
+            bordercolor=[("active", accent), ("pressed", accent)],
+            foreground=[("active", accent), ("pressed", accent_fg)],
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=_blend_hex(panel, muted, 0.45),
+            troughcolor=panel,
+            bordercolor=panel,
+            arrowcolor=muted,
+            darkcolor=panel,
+            lightcolor=panel,
+            relief="flat",
+            width=12,
+        )
+        style.map(
+            "Vertical.TScrollbar",
+            background=[("active", accent), ("pressed", accent)],
+            arrowcolor=[("active", text)],
+        )
+        self._fonts = {"ui": base_font, "mono": mono_font}
+        self._computed_colors = {
+            "accent_fg": accent_fg,
+            "sash": _blend_hex(bg, muted, 0.28),
+            "border_subtle": border_subtle,
+            "success": success,
+            "danger": danger,
+            "warn": "#e5c07b" if _relative_luminance(bg) < 0.4 else "#c4841d",
+            "code_bg": _blend_hex(panel, bg, 0.55),
+            "inline_code_bg": _blend_hex(panel, accent, 0.14),
+            "quote_bg": _blend_hex(panel, muted, 0.10),
+            "think_bg": _blend_hex(panel, bg, 0.35),
+            "think_fg": _blend_hex(text, muted, 0.30),
+            "think_accent": _blend_hex(accent, _blend_hex(text, muted, 0.30), 0.35),
+            "user_bg": _blend_hex(panel, accent, 0.12),
+        }
+
+    def _configure_markdown_tags(self) -> None:
+        t = self.output_text
+        ui_sz = self._font_size
+        mono_sz = max(MIN_FONT_SIZE, self._font_size - 1)
+        think_sz = max(MIN_FONT_SIZE, self._font_size - 1)
+        accent = self._theme["accent"]
+        text = self._theme["text"]
+        muted = self._theme["muted"]
+        code_bg = self._computed_colors["code_bg"]
+        inline_bg = self._computed_colors["inline_code_bg"]
+        quote_bg = self._computed_colors["quote_bg"]
+        think_bg = self._computed_colors["think_bg"]
+        think_fg = self._computed_colors["think_fg"]
+        think_accent = self._computed_colors["think_accent"]
+        user_bg = self._computed_colors["user_bg"]
+
+        # Block-level tags first (lower priority than inline tags below)
+        t.tag_configure("md_body", font=("sans-serif", ui_sz), foreground=text, spacing1=1, spacing2=2, spacing3=1)
+        t.tag_configure("md_h1", font=("sans-serif", ui_sz + 5, "bold"), foreground=accent, spacing1=8, spacing3=4)
+        t.tag_configure("md_h2", font=("sans-serif", ui_sz + 3, "bold"), foreground=accent, spacing1=7, spacing3=3)
+        t.tag_configure("md_h3", font=("sans-serif", ui_sz + 1, "bold"), foreground=text, spacing1=5, spacing3=2)
+        t.tag_configure("md_h4", font=("sans-serif", ui_sz, "bold"), foreground=muted, spacing1=4, spacing3=2)
+
+        t.tag_configure(
+            "md_code_lang",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2), "bold"),
+            foreground=muted,
+            background=code_bg,
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=12,
+            spacing1=6,
+            spacing3=1,
+        )
+        t.tag_configure(
+            "md_code_block",
+            font=("monospace", mono_sz),
+            foreground=text,
+            background=code_bg,
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=12,
+            spacing1=1,
+            spacing2=1,
+            spacing3=1,
+        )
+        t.tag_configure(
+            "md_quote",
+            font=("sans-serif", ui_sz, "italic"),
+            foreground=think_fg,
+            background=quote_bg,
+            lmargin1=16,
+            lmargin2=16,
+            rmargin=10,
+            spacing1=2,
+            spacing3=2,
+        )
+        t.tag_configure("md_list_0", font=("sans-serif", ui_sz), foreground=text, lmargin1=14, lmargin2=28, spacing1=1, spacing3=1)
+        t.tag_configure("md_list_1", font=("sans-serif", ui_sz), foreground=text, lmargin1=30, lmargin2=44, spacing1=1, spacing3=1)
+        t.tag_configure("md_list_2", font=("sans-serif", ui_sz), foreground=text, lmargin1=46, lmargin2=60, spacing1=1, spacing3=1)
+
+        t.tag_configure(
+            "md_table_hdr",
+            font=("monospace", mono_sz, "bold"),
+            foreground=accent,
+            background=code_bg,
+            lmargin1=10,
+            lmargin2=10,
+            spacing1=3,
+            spacing3=2,
+        )
+        t.tag_configure(
+            "md_table_row",
+            font=("monospace", mono_sz),
+            foreground=text,
+            background=code_bg,
+            lmargin1=10,
+            lmargin2=10,
+            spacing1=1,
+            spacing3=1,
+        )
+        t.tag_configure("md_hr", font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)), foreground=muted, spacing1=4, spacing3=4)
+
+        # Turn markers & thinking block-level tags
+        t.tag_configure(
+            "md_model_hdr",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1), "bold"),
+            foreground=muted,
+            spacing1=8,
+            spacing3=2,
+        )
+        t.tag_configure(
+            "md_user_prompt",
+            font=("sans-serif", ui_sz, "bold"),
+            foreground=text,
+            background=user_bg,
+            lmargin1=10,
+            lmargin2=10,
+            rmargin=10,
+            spacing1=3,
+            spacing3=6,
+        )
+        t.tag_configure(
+            "md_think_hdr",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2), "bold"),
+            foreground=think_accent,
+            background=think_bg,
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=12,
+            spacing1=6,
+            spacing3=2,
+        )
+        t.tag_configure(
+            "md_think_body",
+            font=("sans-serif", think_sz, "italic"),
+            foreground=think_fg,
+            background=think_bg,
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=12,
+            spacing1=1,
+            spacing2=2,
+            spacing3=1,
+        )
+        t.tag_configure(
+            "md_think_h",
+            font=("sans-serif", ui_sz, "bold italic"),
+            foreground=think_accent,
+            background=think_bg,
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=12,
+            spacing1=4,
+            spacing3=2,
+        )
+        t.tag_configure(
+            "md_think_list_0",
+            font=("sans-serif", think_sz, "italic"),
+            foreground=think_fg,
+            background=think_bg,
+            lmargin1=22,
+            lmargin2=36,
+            rmargin=12,
+            spacing1=1,
+            spacing3=1,
+        )
+        t.tag_configure(
+            "md_think_list_1",
+            font=("sans-serif", think_sz, "italic"),
+            foreground=think_fg,
+            background=think_bg,
+            lmargin1=36,
+            lmargin2=50,
+            rmargin=12,
+            spacing1=1,
+            spacing3=1,
+        )
+        t.tag_configure(
+            "md_think_list_2",
+            font=("sans-serif", think_sz, "italic"),
+            foreground=think_fg,
+            background=think_bg,
+            lmargin1=50,
+            lmargin2=64,
+            rmargin=12,
+            spacing1=1,
+            spacing3=1,
+        )
+
+        # Inline tags configured last so they take priority over block tags
+        t.tag_configure("md_bullet", font=("sans-serif", ui_sz, "bold"), foreground=accent)
+        t.tag_configure("md_bold", font=("sans-serif", ui_sz, "bold"), foreground=text)
+        t.tag_configure("md_italic", font=("sans-serif", ui_sz, "italic"), foreground=text)
+        t.tag_configure("md_bold_italic", font=("sans-serif", ui_sz, "bold italic"), foreground=text)
+        t.tag_configure("md_strike", font=("sans-serif", ui_sz, "overstrike"), foreground=muted)
+        t.tag_configure("md_inline_code", font=("monospace", mono_sz), foreground=accent, background=inline_bg)
+        t.tag_configure("md_link", font=("sans-serif", ui_sz, "underline"), foreground=accent)
+
+        t.tag_configure("md_think_bullet", font=("sans-serif", think_sz, "bold"), foreground=think_accent)
+        t.tag_configure("md_think_bold", font=("sans-serif", think_sz, "bold italic"), foreground=think_fg)
+        t.tag_configure("md_think_italic", font=("sans-serif", think_sz, "italic"), foreground=think_fg)
+        t.tag_configure("md_think_strike", font=("sans-serif", think_sz, "overstrike italic"), foreground=muted)
+        t.tag_configure("md_think_code", font=("monospace", max(MIN_FONT_SIZE, think_sz - 1)), foreground=think_accent, background=code_bg)
+
+        t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
+
+    def _build_layout(self) -> None:
+        padding = {"padx": 10, "pady": 6}
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        accent_fg = self._computed_colors["accent_fg"]
+        sash_color = self._computed_colors["sash"]
+
+        top_frame = ttk.Frame(self)
+        top_frame.pack(fill="x", **padding)
+
+        ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
+        self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=22, font=self._fonts["ui"])
+        self.api_entry.pack(side="left")
+        ttk.Button(top_frame, text="Save API", command=self._update_api_base, style="TButton").pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(top_frame, text="🎨 Theme", command=self._open_theme_dialog, style="TButton").pack(
+            side="left", padx=(6, 0)
+        )
+
+        # Top-right live telemetry: Context consumption + visual bar + tk/s speed
+        telemetry_frame = ttk.Frame(top_frame)
+        telemetry_frame.pack(side="right", padx=(10, 0))
+        self.ctx_label = ttk.Label(telemetry_frame, textvariable=self.ctx_label_var, style="Metric.TLabel")
+        self.ctx_label.pack(side="left")
+        self.ctx_bar = tk.Canvas(
+            telemetry_frame,
+            width=84,
+            height=12,
+            highlightthickness=0,
+            bd=0,
+            bg=bg,
+        )
+        self.ctx_bar.pack(side="left", padx=(6, 10))
+        self.gpu_label = tk.Label(
+            telemetry_frame,
+            textvariable=self.gpu_var,
+            bg=bg,
+            fg=self._theme["muted"],
+            font=("monospace", max(MIN_FONT_SIZE, self._font_size - 2), "bold"),
+        )
+        self.gpu_label.pack(side="left", padx=(0, 10))
+        self._attach_tooltip(self.gpu_label, lambda: self._gpu_tooltip_text)
+        self.tps_label = ttk.Label(telemetry_frame, textvariable=self.tps_var, style="Speed.TLabel")
+        self.tps_label.pack(side="left")
+
+        # Horizontal resizable paned layout: Sessions (left) | Chat area (right)
+        self.main_pane = tk.PanedWindow(
+            self,
+            orient="horizontal",
+            sashwidth=7,
+            sashpad=2,
+            sashrelief="flat",
+            sashcursor="sb_h_double_arrow",
+            bd=0,
+            opaqueresize=True,
+            bg=sash_color,
+        )
+        self.main_pane.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+        self.main_pane.bind("<ButtonRelease-1>", lambda _e: self._save_pane_positions())
+
+        # Session list on the left
+        session_frame = ttk.Labelframe(self.main_pane, text="Sessions")
+        self.main_pane.add(session_frame, minsize=110, width=220, stretch="never")
+
+        session_buttons = ttk.Frame(session_frame)
+        session_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
+        ttk.Button(session_buttons, text="+", command=self._new_session, style="SuccessOutline.TButton", width=2).pack(
+            side="left", expand=True, fill="x"
+        )
+        ttk.Button(session_buttons, text="−", command=self._delete_session, style="DangerOutline.TButton", width=2).pack(
+            side="left", expand=True, fill="x", padx=(4, 0)
+        )
+
+        session_order_buttons = ttk.Frame(session_frame)
+        session_order_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 4))
+        ttk.Button(
+            session_order_buttons, text="↑", command=lambda: self._move_selected_session(-1), style="Arrow.TButton", width=2
+        ).pack(side="left", expand=True, fill="x")
+        ttk.Button(
+            session_order_buttons, text="↓", command=lambda: self._move_selected_session(1), style="Arrow.TButton", width=2
+        ).pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+        self.session_list = tk.Listbox(
+            session_frame,
+            width=12,
+            height=6,
+            bg=panel,
+            fg=text,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            relief="flat",
+            highlightthickness=0,
+            borderwidth=0,
+            activestyle="none",
+            font=self._fonts["ui"],
+        )
+        self.session_list.pack(side="top", fill="both", expand=True, padx=6, pady=6)
+        self.session_list.bind("<<ListboxSelect>>", self._on_session_selected)
+        self.session_list.bind("<ButtonPress-1>", self._on_session_drag_start)
+        self.session_list.bind("<B1-Motion>", self._on_session_drag_motion)
+        self.session_list.bind("<ButtonRelease-1>", self._on_session_drag_end)
+        self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
+        self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
+
+        # Vertical resizable paned layout on the right: Prompt (top) | Controls + Response (bottom)
+        self.chat_pane = tk.PanedWindow(
+            self.main_pane,
+            orient="vertical",
+            sashwidth=7,
+            sashpad=2,
+            sashrelief="flat",
+            sashcursor="sb_v_double_arrow",
+            bd=0,
+            opaqueresize=True,
+            bg=sash_color,
+        )
+        self.main_pane.add(self.chat_pane, minsize=380, stretch="always")
+        self.chat_pane.bind("<ButtonRelease-1>", lambda _e: self._save_pane_positions())
+
+        prompt_frame = ttk.Labelframe(self.chat_pane, text="Prompt")
+        self.chat_pane.add(prompt_frame, minsize=110, height=220, stretch="never")
+
+        self.prompt_scroll = ttk.Scrollbar(prompt_frame, orient="vertical", style="Vertical.TScrollbar")
+        self.prompt_scroll.pack(side="right", fill="y", padx=(0, 6), pady=8)
+        self.prompt_text = tk.Text(
+            prompt_frame,
+            height=4,
+            wrap="word",
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            relief="flat",
+            yscrollcommand=self.prompt_scroll.set,
+            font=self._fonts["mono"],
+        )
+        self.prompt_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        self.prompt_scroll.configure(command=self.prompt_text.yview)
+        self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
+        self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
+        self.prompt_text.focus_set()
+
+        bottom_chat = ttk.Frame(self.chat_pane)
+        self.chat_pane.add(bottom_chat, minsize=220, stretch="always")
+
+        controls_frame = ttk.Frame(bottom_chat)
+        controls_frame.pack(side="top", fill="x", pady=(4, 6))
+        ttk.Button(controls_frame, text="Clear Output", command=self._clear_output, style="TButton").pack(
+            side="left"
+        )
+        ttk.Checkbutton(
+            controls_frame, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
+        ).pack(side="left", padx=10)
+        submit_btn = ttk.Button(controls_frame, text="Submit", command=self._on_generate, style="Accent.TButton")
+        submit_btn.pack(side="right")
+        self._attach_tooltip(submit_btn, "Submit prompt (Ctrl+Enter)")
+
+        # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
+        model_frame = ttk.Frame(bottom_chat)
+        model_frame.pack(side="bottom", fill="x", pady=(4, 0))
+        model_icon = ttk.Label(model_frame, text="\uf2db", style="Symbol.TLabel")
+        model_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(model_icon, "Model (Ctrl+M)")
+        self.model_combo = ThemedDropdown(
+            model_frame,
+            textvariable=self.model_var,
+            readonly=True,
+            width=18,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=self._on_model_selected,
+            max_visible=10,
+            min_popup_width=280,
+        )
+        self.model_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        ctx_icon = ttk.Label(model_frame, text="\uf1c0", style="Symbol.TLabel")
+        ctx_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(ctx_icon, "Context size / num_ctx (Ctrl+K)")
+        self.ctx_combo = ThemedDropdown(
+            model_frame,
+            textvariable=self.ctx_var,
+            readonly=False,
+            width=12,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: self._on_ctx_changed(return_focus=True),
+            on_commit=lambda from_enter=False: self._on_ctx_changed(return_focus=from_enter),
+            max_visible=12,
+            min_popup_width=180,
+        )
+        self.ctx_combo.pack(side="left", padx=(0, 8))
+
+        temp_icon = ttk.Label(model_frame, text="\uf2c9", style="Symbol.TLabel")
+        temp_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(temp_icon, "Temperature (Ctrl+T)")
+        self.temp_combo = ThemedDropdown(
+            model_frame,
+            textvariable=self.temp_var,
+            values=("Auto", "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"),
+            readonly=False,
+            width=6,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: self._on_temp_changed(return_focus=True),
+            on_commit=lambda from_enter=False: self._on_temp_changed(return_focus=from_enter),
+            max_visible=10,
+            min_popup_width=100,
+        )
+        self.temp_combo.pack(side="left", padx=(0, 8))
+
+        refresh_btn = ttk.Button(
+            model_frame, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=3
+        )
+        refresh_btn.pack(side="left")
+        self._attach_tooltip(refresh_btn, "Refresh models")
+
+        status_frame = ttk.Frame(bottom_chat)
+        status_frame.pack(side="bottom", fill="x", pady=(6, 2))
+        status_label = ttk.Label(
+            status_frame, textvariable=self.status_var, style="Status.TLabel", anchor="w", justify="left"
+        )
+        status_label.pack(side="left", fill="x", expand=True)
+
+        output_frame = ttk.Labelframe(bottom_chat, text="Response")
+        output_frame.pack(side="top", fill="both", expand=True)
+        self.output_scroll = ttk.Scrollbar(output_frame, orient="vertical", style="Vertical.TScrollbar")
+        self.output_scroll.pack(side="right", fill="y", padx=(0, 6), pady=8)
+        self.output_text = tk.Text(
+            output_frame,
+            height=4,
+            wrap="word",
+            state="disabled",
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            relief="flat",
+            padx=6,
+            pady=4,
+            yscrollcommand=self.output_scroll.set,
+            font=self._fonts["ui"],
+        )
+        self.output_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        self.output_scroll.configure(command=self.output_text.yview)
+        self._configure_markdown_tags()
+
+        self._populate_sessions()
+
+    def _attach_tooltip(self, widget: tk.Widget, text: str | object) -> None:
+        tip_win: list[tk.Toplevel | None] = [None]
+
+        def show(_event: tk.Event) -> None:
+            if tip_win[0] is not None:
+                return
+            tip_str = text() if callable(text) else str(text)
+            if not tip_str:
+                return
+            x = widget.winfo_rootx() + 12
+            y = widget.winfo_rooty() - 32
+            if y < 8:
+                y = widget.winfo_rooty() + widget.winfo_height() + 6
+            tw = tk.Toplevel(widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tw,
+                text=tip_str,
+                bg=self._theme["panel"],
+                fg=self._theme["text"],
+                relief="solid",
+                borderwidth=1,
+                padx=8,
+                pady=3,
+                justify="left",
+                font=("sans-serif", max(MIN_FONT_SIZE, self._font_size - 1)),
+            )
+            lbl.pack()
+            tip_win[0] = tw
+
+        def hide(_event: tk.Event) -> None:
+            tw = tip_win[0]
+            if tw is not None:
+                tip_win[0] = None
+                try:
+                    tw.destroy()
+                except tk.TclError:
+                    pass
+
+        widget.bind("<Enter>", show, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
+
+    def _bind_shortcuts(self) -> None:
+        for seq in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            self.bind_all(seq, lambda _e: self._change_font_size(1))
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.bind_all(seq, lambda _e: self._change_font_size(-1))
+        for seq in ("<Control-0>", "<Control-KP_0>"):
+            self.bind_all(seq, lambda _e: self._set_font_size(DEFAULT_FONT_SIZE))
+
+        # Keyboard-first navigation for dropdowns & prompt
+        self.bind_all("<Control-m>", lambda _e: self._focus_dropdown(self.model_combo, open_list=True))
+        self.bind_all("<Control-M>", lambda _e: self._focus_dropdown(self.model_combo, open_list=True))
+        self.bind_all("<Control-k>", lambda _e: self._focus_dropdown(self.ctx_combo, open_list=False))
+        self.bind_all("<Control-K>", lambda _e: self._focus_dropdown(self.ctx_combo, open_list=False))
+        self.bind_all("<Control-t>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
+        self.bind_all("<Control-T>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
+        self.bind_all("<Control-l>", lambda _e: self._focus_prompt())
+        self.bind_all("<Control-L>", lambda _e: self._focus_prompt())
+        self.bind_all("<Escape>", self._on_global_escape)
+
+    def _focus_dropdown(self, dd: ThemedDropdown, open_list: bool = False) -> str:
+        dd.focus_input(open_list=open_list)
+        return "break"
+
+    def _focus_prompt(self) -> str:
+        ThemedDropdown.close_any()
+        self.prompt_text.focus_set()
+        return "break"
+
+    def _on_global_escape(self, _event: tk.Event) -> str:
+        if ThemedDropdown.close_any():
+            return "break"
+        self.prompt_text.focus_set()
+        return "break"
+
+    def _change_font_size(self, delta: int) -> str:
+        self._set_font_size(self._font_size + delta)
+        return "break"
+
+    def _set_font_size(self, size: int) -> str:
+        clamped = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(size)))
+        if clamped != self._font_size:
+            self._font_size = clamped
+            self._apply_theme_live()
+            self._save_config()
+        self.status_var.set(f"Font size: {self._font_size}pt")
+        return "break"
+
+    def _capture_pane_positions(self) -> None:
+        try:
+            sidebar_x = int(self.main_pane.sash_coord(0)[0])
+            prompt_y = int(self.chat_pane.sash_coord(0)[1])
+            if sidebar_x >= 90:
+                self._pane_positions["sidebar"] = sidebar_x
+            if prompt_y >= 80:
+                self._pane_positions["prompt_height"] = prompt_y
+        except Exception:
+            pass
+
+    def _save_pane_positions(self) -> None:
+        self._capture_pane_positions()
+        self._save_config()
+
+    def _restore_pane_positions(self) -> None:
+        try:
+            self.update_idletasks()
+            sidebar_x = self._pane_positions.get("sidebar")
+            if isinstance(sidebar_x, int):
+                max_w = max(160, self.main_pane.winfo_width() - 380)
+                clamped_x = max(110, min(max_w, sidebar_x))
+                self.main_pane.sash_place(0, clamped_x, 0)
+            prompt_y = self._pane_positions.get("prompt_height")
+            if isinstance(prompt_y, int):
+                max_h = max(140, self.chat_pane.winfo_height() - 220)
+                clamped_y = max(110, min(max_h, prompt_y))
+                self.chat_pane.sash_place(0, 0, clamped_y)
+        except Exception:
+            pass
+
+    def _start_omarchy_theme_watcher(self) -> None:
+        self.after(2000, self._poll_omarchy_theme)
+
+    def _poll_omarchy_theme(self) -> None:
+        if self._follow_omarchy_theme:
+            gen = _read_omarchy_generation()
+            if gen and gen != self._omarchy_generation:
+                self._omarchy_generation = gen
+                current = _load_omarchy_current_theme()
+                if current:
+                    name, colors = current
+                    self._theme.update(colors)
+                    self._apply_theme_live()
+                    self._save_config()
+                    self.status_var.set(f"Synced Omarchy theme: {name}")
+        self.after(2000, self._poll_omarchy_theme)
+
+    def _start_ps_watcher(self) -> None:
+        self._trigger_ps_poll()
+        self.after(3000, self._poll_ps_loop)
+
+    def _poll_ps_loop(self) -> None:
+        self._trigger_ps_poll()
+        self.after(3000, self._poll_ps_loop)
+
+    def _trigger_ps_poll(self) -> None:
+        if self._ps_polling:
+            return
+        self._ps_polling = True
+        threading.Thread(target=self._fetch_ps_thread, args=(self.api_base,), daemon=True).start()
+
+    def _fetch_ps_thread(self, api_base: str) -> None:
+        try:
+            with request.urlopen(f"{api_base}/api/ps", timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            models = data.get("models", []) if isinstance(data, dict) else []
+            self._send_to_queue("ps", models)
+        except Exception:
+            self._send_to_queue("ps", None)
+
+    def _on_ps_loaded(self, models: object) -> None:
+        self._ps_polling = False
+        if not isinstance(models, list) or not models:
+            self._gpu_pct = None
+            self.gpu_var.set("GPU --")
+            self._gpu_tooltip_text = "No model loaded in Ollama"
+            self._update_gpu_label_style()
+            return
+
+        selected = self.model_var.get().strip()
+        chosen = next((m for m in models if isinstance(m, dict) and m.get("name") == selected), models[0])
+        if not isinstance(chosen, dict):
+            return
+        size = int(chosen.get("size") or 0)
+        size_vram = int(chosen.get("size_vram") or 0)
+        ctx_len = int(chosen.get("context_length") or 0)
+        name = str(chosen.get("name") or "")
+
+        if size > 0:
+            pct = max(0, min(100, round((size_vram / size) * 100)))
+            self._gpu_pct = pct
+            self.gpu_var.set(f"GPU {pct}%" if pct > 0 else "CPU 100%")
+            vram_gb = size_vram / (1024 ** 3)
+            total_gb = size / (1024 ** 3)
+            spill_gb = max(0.0, total_gb - vram_gb)
+            lines = [f"{name}", f"VRAM: {vram_gb:.2f} / {total_gb:.2f} GiB ({pct}% GPU)"]
+            if spill_gb >= 0.05:
+                lines.append(f"CPU spill: {spill_gb:.2f} GiB")
+            if ctx_len > 0:
+                lines.append(f"Loaded ctx: {ctx_len:,}")
+            self._gpu_tooltip_text = "\n".join(lines)
+        else:
+            self._gpu_pct = None
+            self.gpu_var.set("GPU --")
+            self._gpu_tooltip_text = name or "Model loaded"
+        self._update_gpu_label_style()
+
+    def _update_gpu_label_style(self) -> None:
+        if not hasattr(self, "gpu_label"):
+            return
+        bg = self._theme["bg"]
+        if self._gpu_pct is None:
+            fg = self._theme["muted"]
+        elif self._gpu_pct >= 100:
+            fg = self._computed_colors.get("success", self._theme["accent"])
+        elif self._gpu_pct > 0:
+            fg = self._computed_colors.get("warn", "#e5c07b")
+        else:
+            fg = self._computed_colors.get("danger", "#e06c75")
+        self.gpu_label.configure(
+            bg=bg,
+            fg=fg,
+            font=("monospace", max(MIN_FONT_SIZE, self._font_size - 2), "bold"),
+        )
+
+    def _start_queue_processor(self) -> None:
+        self.after(100, self._process_queue)
+
+    def _process_queue(self) -> None:
+        while True:
+            try:
+                message_type, payload = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if message_type == "models":
+                self._update_models_ui(payload)
+            elif message_type == "model_info":
+                self._on_model_info_loaded(payload)
+            elif message_type == "ps":
+                self._on_ps_loaded(payload)
+            elif message_type == "tps":
+                self.tps_var.set(payload)
+            elif message_type == "metrics":
+                self._on_metrics(payload)
+            elif message_type == "append":
+                self._append_output(payload)
+            elif message_type == "status":
+                self.status_var.set(payload)
+            elif message_type == "done":
+                self._on_generation_finished(payload)
+
+        # Keep processing messages regularly.
+        self.after(100, self._process_queue)
+
+    def _send_to_queue(self, message_type: str, payload: object) -> None:
+        self.ui_queue.put((message_type, payload))
+
+    def _refresh_models(self) -> None:
+        self._model_info_cache.clear()
+        self.status_var.set("Loading models...")
+        threading.Thread(target=self._fetch_models_thread, args=(self.api_base,), daemon=True).start()
+
+    def _fetch_models_thread(self, api_base: str) -> None:
+        try:
+            with request.urlopen(f"{api_base}/api/tags", timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+                self._send_to_queue("models", models)
+                self._send_to_queue("status", f"Loaded {len(models)} models")
+        except Exception as exc:  # Broad to show any connection issue
+            self._send_to_queue("status", "Could not load models")
+            message = f"Failed to load models from Ollama at {api_base}. Is the server running?\n\n{exc}"
+            self._send_to_queue("append", f"\n[error] {message}\n")
+
+    def _update_models_ui(self, models: list[str]) -> None:
+        if not models:
+            self.model_var.set("")
+            self.model_combo.set_values([])
+            self._model_serving_ctx = 0
+            self._model_max_ctx = 0
+            self._update_ctx_display()
+            return
+
+        self.model_combo.set_values(models)
+        if self.model_var.get() not in models:
+            self.model_var.set(models[0])
+        self._fetch_model_info(self.model_var.get())
+
+    def _on_model_selected(self, _value: str = "") -> None:
+        model = self.model_var.get().strip()
+        if model:
+            self._fetch_model_info(model)
+        self.prompt_text.focus_set()
+
+    def _fetch_model_info(self, model: str) -> None:
+        if not model:
+            return
+        if model in self._model_info_cache:
+            serving_ctx, max_ctx = self._model_info_cache[model]
+            self._on_model_info_loaded((model, serving_ctx, max_ctx))
+            return
+        threading.Thread(
+            target=self._fetch_model_info_thread, args=(self.api_base, model), daemon=True
+        ).start()
+
+    def _fetch_model_info_thread(self, api_base: str, model: str) -> None:
+        serving_ctx = 0
+        max_ctx = 0
+        try:
+            body = json.dumps({"name": model}).encode("utf-8")
+            req = request.Request(
+                f"{api_base}/api/show",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            model_info = data.get("model_info", {})
+            if isinstance(model_info, dict):
+                for k, v in model_info.items():
+                    if k.endswith(".context_length") and isinstance(v, int) and v > 0:
+                        max_ctx = v
+                        break
+            if not max_ctx:
+                details_ctx = data.get("details", {}).get("context_length")
+                if isinstance(details_ctx, int) and details_ctx > 0:
+                    max_ctx = details_ctx
+
+            srv = data.get("serving_context_length")
+            if isinstance(srv, int) and srv > 0:
+                serving_ctx = srv
+            else:
+                params = str(data.get("parameters", ""))
+                m = re.search(r"num_ctx\s+(\d+)", params)
+                if m:
+                    serving_ctx = int(m.group(1))
+                else:
+                    serving_ctx = max_ctx or 4096
+            if not max_ctx:
+                max_ctx = serving_ctx
+        except Exception:
+            serving_ctx = 4096
+            max_ctx = 4096
+        self._send_to_queue("model_info", (model, serving_ctx, max_ctx))
+
+    def _on_model_info_loaded(self, payload: object) -> None:
+        model, serving_ctx, max_ctx = payload  # type: ignore[misc]
+        self._model_info_cache[model] = (serving_ctx, max_ctx)
+        if model != self.model_var.get().strip():
+            return
+        self._model_serving_ctx = serving_ctx
+        self._model_max_ctx = max_ctx
+
+        auto_label = f"Auto ({serving_ctx:,})" if serving_ctx else "Auto"
+        presets = [
+            1024, 2048, 4096, 6144, 8192, 10240, 12288, 16384,
+            20480, 24576, 28672, 32768, 40960, 49152, 65536,
+            81920, 98304, 114688, 131072, 163840, 196608, 229376, 262144,
+        ]
+        opts = [auto_label]
+        for p in presets:
+            if not max_ctx or p <= max_ctx:
+                opts.append(f"{p:,}")
+        if max_ctx and max_ctx not in presets:
+            opts.append(f"{max_ctx:,}")
+        self.ctx_combo.set_values(opts)
+
+        if self._ctx_override is None:
+            self.ctx_var.set(auto_label)
+        else:
+            self.ctx_var.set(f"{self._ctx_override:,}")
+        self._update_ctx_display()
+
+    def _active_ctx_limit(self) -> int:
+        if self._ctx_override is not None:
+            return self._ctx_override
+        return self._model_serving_ctx
+
+    def _on_ctx_changed(self, return_focus: bool = False) -> None:
+        raw = self.ctx_var.get().strip()
+        auto_label = f"Auto ({self._model_serving_ctx:,})" if self._model_serving_ctx else "Auto"
+        if not raw or raw.lower().startswith("auto"):
+            self._ctx_override = None
+            self.ctx_var.set(auto_label)
+        else:
+            cleaned = raw.replace(",", "").replace("_", "").strip().lower()
+            try:
+                if cleaned.endswith("k"):
+                    val = int(round(float(cleaned[:-1].strip()) * 1024))
+                else:
+                    val = int(cleaned)
+                if val < 256:
+                    val = 256
+                if self._model_max_ctx and val > self._model_max_ctx:
+                    val = self._model_max_ctx
+                self._ctx_override = val
+                self.ctx_var.set(f"{val:,}")
+            except ValueError:
+                self.ctx_var.set(auto_label if self._ctx_override is None else f"{self._ctx_override:,}")
+        self._update_ctx_display()
+        self._save_config()
+        if return_focus:
+            self.prompt_text.focus_set()
+
+    def _on_temp_changed(self, return_focus: bool = False) -> None:
+        raw = self.temp_var.get().strip()
+        if not raw or raw.lower().startswith("auto"):
+            self._temp_override = None
+            self.temp_var.set("Auto")
+        else:
+            try:
+                val = max(0.0, min(2.0, float(raw)))
+                self._temp_override = val
+                self.temp_var.set(f"{val:g}")
+            except ValueError:
+                self.temp_var.set("Auto" if self._temp_override is None else f"{self._temp_override:g}")
+        self._save_config()
+        if return_focus:
+            self.prompt_text.focus_set()
+
+    def _update_ctx_display(self) -> None:
+        session_name = self.session_var.get()
+        used = int(self.session_ctx_used.get(session_name, 0))
+        limit = self._active_ctx_limit()
+        if limit > 0:
+            pct = min(999, round((used / limit) * 100))
+            self.ctx_label_var.set(f"Ctx: {used:,} / {limit:,} ({pct}%)")
+            ratio = min(1.0, used / limit)
+        else:
+            self.ctx_label_var.set(f"Ctx: {used:,} / --")
+            ratio = 0.0
+        self._draw_ctx_bar(ratio)
+
+    def _draw_ctx_bar(self, ratio: float) -> None:
+        if not hasattr(self, "ctx_bar"):
+            return
+        c = self.ctx_bar
+        c.delete("all")
+        w = int(c["width"])
+        h = int(c["height"])
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        border = self._computed_colors.get("border_subtle", self._theme["muted"])
+        if ratio >= 0.9:
+            fill = self._computed_colors.get("danger", "#e06c75")
+        elif ratio >= 0.75:
+            fill = self._computed_colors.get("warn", "#e5c07b")
+        else:
+            fill = self._theme["accent"]
+
+        c.configure(bg=bg)
+        c.create_rectangle(0, 1, w - 1, h - 2, fill=panel, outline=border, width=1)
+        if ratio > 0:
+            fill_w = max(3, int((w - 2) * min(1.0, ratio)))
+            c.create_rectangle(1, 2, fill_w, h - 3, fill=fill, outline="")
+
+    def _on_submit_shortcut(self, _event: object) -> str:
+        self._on_generate()
+        return "break"
+
+    def _on_generate(self) -> None:
+        ThemedDropdown.close_any()
+        self._on_ctx_changed()
+        self._on_temp_changed()
+        model = self.model_var.get().strip()
+        prompt = self.prompt_text.get("1.0", "end").strip()
+
+        if not model:
+            messagebox.showwarning("Model required", "Please select a model.")
+            return
+        if not prompt:
+            messagebox.showwarning("Prompt required", "Please enter a prompt.")
+            return
+
+        self.prompt_text.delete("1.0", "end")
+        self.prompt_text.mark_set("insert", "1.0")
+        self.prompt_text.see("1.0")
+
+        self._last_turn_had_metrics = False
+        self.tps_var.set("… tk/s")
+        self.status_var.set(f"Generating with {model}...")
+        self._autoname_session_from_prompt(prompt)
+        session_name = self.session_var.get()
+        history = list(self.session_messages.get(session_name, []))
+        self.prompt_text.focus_set()
+        threading.Thread(
+            target=self._generate_with_optional_search,
+            args=(
+                model,
+                prompt,
+                self.api_base,
+                self.auto_search_var.get(),
+                session_name,
+                history,
+                self._ctx_override,
+                self._temp_override,
+            ),
+            daemon=True,
+        ).start()
+
+    def _generate_with_optional_search(
+        self,
+        model: str,
+        prompt: str,
+        api_base: str,
+        use_search: bool,
+        session_name: str,
+        history: list[dict[str, str]],
+        num_ctx: int | None,
+        temperature: float | None,
+    ) -> None:
+        combined_prompt = prompt
+        if use_search:
+            try:
+                results = self._fetch_ddg_results(prompt)
+                if results:
+                    lines = ["[web search results]"]
+                    for i, (title, url) in enumerate(results[:5], start=1):
+                        lines.append(f"{i}. {title}\n{url}")
+                    search_block = "\n".join(lines)
+                    combined_prompt = f"{search_block}\n\n{prompt}"
+                    self._send_to_queue("append", f"\n[using web search results]\n{search_block}\n\n")
+                    self._send_to_queue("status", "Search results added to prompt")
+                else:
+                    self._send_to_queue("append", "\n[web] No results found; proceeding without search context.\n")
+            except Exception as exc:
+                self._send_to_queue("append", f"\n[web] Search failed: {exc}\nProceeding without search context.\n")
+
+        self._send_to_queue("append", f"\n\n[model: {model}]\n> {combined_prompt}\n\n")
+
+        messages = list(history) + [{"role": "user", "content": combined_prompt}]
+        payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
+        options: dict[str, object] = {}
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
+        if temperature is not None:
+            options["temperature"] = temperature
+        if options:
+            payload["options"] = options
+
+        url = f"{api_base}/api/chat"
+        data = json.dumps(payload).encode("utf-8")
+        req = request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+
+        first_token_ts: float | None = None
+        last_tps_emit = 0.0
+        stream_chunks = 0
+        assistant_chunks: list[str] = []
+        in_thinking = False
+
+        try:
+            with request.urlopen(req, timeout=600) as resp:
+                for raw_line in resp:
+                    try:
+                        line = raw_line.decode("utf-8").strip()
+                        if not line:
+                            continue
+                        chunk = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+
+                    msg = chunk.get("message") or {}
+                    thinking = msg.get("thinking") or ""
+                    content = msg.get("content") or ""
+
+                    if thinking:
+                        if first_token_ts is None:
+                            first_token_ts = time.monotonic()
+                        if not in_thinking:
+                            in_thinking = True
+                            self._send_to_queue("append", "[thinking]\n")
+                        self._send_to_queue("append", thinking)
+                        stream_chunks += 1
+
+                    if content:
+                        if first_token_ts is None:
+                            first_token_ts = time.monotonic()
+                        if in_thinking:
+                            in_thinking = False
+                            self._send_to_queue("append", "\n[/thinking]\n\n")
+                        self._send_to_queue("append", content)
+                        assistant_chunks.append(content)
+                        stream_chunks += 1
+
+                    if first_token_ts is not None and stream_chunks > 1:
+                        now = time.monotonic()
+                        if now - last_tps_emit >= 0.15:
+                            elapsed = now - first_token_ts
+                            if elapsed > 0.05:
+                                self._send_to_queue("tps", f"{stream_chunks / elapsed:.1f} tk/s")
+                                last_tps_emit = now
+
+                    if chunk.get("done"):
+                        if in_thinking:
+                            in_thinking = False
+                            self._send_to_queue("append", "\n[/thinking]\n")
+                        eval_count = int(chunk.get("eval_count") or 0)
+                        eval_dur_ns = int(chunk.get("eval_duration") or 0)
+                        prompt_eval_count = int(chunk.get("prompt_eval_count") or 0)
+                        prompt_eval_dur_ns = int(chunk.get("prompt_eval_duration") or 0)
+                        total_dur_ns = int(chunk.get("total_duration") or 0)
+
+                        eval_tps = (eval_count / (eval_dur_ns / 1e9)) if (eval_count > 0 and eval_dur_ns > 0) else 0.0
+                        prompt_tps = (
+                            (prompt_eval_count / (prompt_eval_dur_ns / 1e9))
+                            if (prompt_eval_count > 0 and prompt_eval_dur_ns > 0)
+                            else 0.0
+                        )
+                        ctx_used = prompt_eval_count + eval_count
+                        self._send_to_queue(
+                            "metrics",
+                            {
+                                "session": session_name,
+                                "user_text": combined_prompt,
+                                "assistant_text": "".join(assistant_chunks),
+                                "eval_count": eval_count,
+                                "eval_tps": eval_tps,
+                                "prompt_eval_count": prompt_eval_count,
+                                "prompt_tps": prompt_tps,
+                                "total_sec": total_dur_ns / 1e9 if total_dur_ns > 0 else 0.0,
+                                "ctx_used": ctx_used,
+                            },
+                        )
+                        break
+            self._send_to_queue("done", None)
+        except error.URLError as exc:
+            self._send_to_queue("append", f"\n[error] Request failed: {exc}\n")
+            self._send_to_queue("done", exc)
+        except Exception as exc:  # Catch-all to avoid crashing the UI thread
+            self._send_to_queue("append", f"\n[error] Unexpected error: {exc}\n")
+            self._send_to_queue("done", exc)
+
+    def _on_metrics(self, info: object) -> None:
+        if not isinstance(info, dict):
+            return
+        self._last_turn_had_metrics = True
+        session = str(info.get("session", ""))
+        user_text = str(info.get("user_text", ""))
+        assistant_text = str(info.get("assistant_text", ""))
+        eval_count = int(info.get("eval_count", 0))
+        eval_tps = float(info.get("eval_tps", 0.0))
+        prompt_eval_count = int(info.get("prompt_eval_count", 0))
+        prompt_tps = float(info.get("prompt_tps", 0.0))
+        total_sec = float(info.get("total_sec", 0.0))
+        ctx_used = int(info.get("ctx_used", 0))
+
+        if session and session in self.sessions:
+            msgs = self.session_messages.setdefault(session, [])
+            if user_text:
+                msgs.append({"role": "user", "content": user_text})
+            if assistant_text:
+                msgs.append({"role": "assistant", "content": assistant_text})
+            if ctx_used > 0:
+                self.session_ctx_used[session] = ctx_used
+
+        if eval_tps > 0:
+            self.tps_var.set(f"{eval_tps:.1f} tk/s")
+        else:
+            self.tps_var.set("-- tk/s")
+
+        self._update_ctx_display()
+
+        parts = ["Done"]
+        if eval_count > 0:
+            parts.append(f"{eval_count:,} tok @ {eval_tps:.1f} tk/s" if eval_tps > 0 else f"{eval_count:,} tok")
+        if prompt_eval_count > 0:
+            p_str = f"prompt: {prompt_eval_count:,} tok"
+            if prompt_tps > 0:
+                p_str += f" ({prompt_tps:.0f} tk/s)"
+            parts.append(p_str)
+        if total_sec > 0:
+            parts.append(f"{total_sec:.1f}s")
+        self.status_var.set(" • ".join(parts))
+        self._save_config()
+
+    # ---------------------------
+    # Markdown rendering
+    # ---------------------------
+
+    def _insert_inline_markdown(self, text: str, base_tags: tuple[str, ...], thinking: bool = False) -> None:
+        t = self.output_text
+        code_tag = "md_think_code" if thinking else "md_inline_code"
+        bold_tag = "md_think_bold" if thinking else "md_bold"
+        italic_tag = "md_think_italic" if thinking else "md_italic"
+        bi_tag = "md_think_bold" if thinking else "md_bold_italic"
+        strike_tag = "md_think_strike" if thinking else "md_strike"
+
+        pos = 0
+        for m in _INLINE_MD_RE.finditer(text):
+            if m.start() > pos:
+                t.insert("end", text[pos:m.start()], base_tags)
+            tok = m.group(0)
+            if m.group(1):  # `inline code`
+                t.insert("end", tok[1:-1], base_tags + (code_tag,))
+            elif m.group(2):  # [label](url)
+                lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+                if lm:
+                    label, url = lm.group(1), lm.group(2)
+                    self._link_counter += 1
+                    link_tag = f"md_link_{self._link_counter}"
+                    t.tag_configure(link_tag, foreground=self._theme["accent"], underline=True)
+                    t.tag_bind(link_tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                    t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                    t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+                    t.insert("end", label, base_tags + ("md_link", link_tag))
+                else:
+                    t.insert("end", tok, base_tags)
+            elif m.group(3):  # ***bold italic***
+                t.insert("end", tok[3:-3], base_tags + (bi_tag,))
+            elif m.group(4) or m.group(5):  # **bold** / __bold__
+                t.insert("end", tok[2:-2], base_tags + (bold_tag,))
+            elif m.group(6):  # ~~strike~~
+                t.insert("end", tok[2:-2], base_tags + (strike_tag,))
+            elif m.group(7) or m.group(8):  # *italic* / _italic_
+                t.insert("end", tok[1:-1], base_tags + (italic_tag,))
+            pos = m.end()
+        if pos < len(text):
+            t.insert("end", text[pos:], base_tags)
+
+    def _render_markdown(self, raw_text: str, scroll_to_end: bool = False) -> None:
+        t = self.output_text
+        # Remember scroll position before re-rendering
+        at_bottom = scroll_to_end or (t.yview()[1] >= 0.96)
+        saved_top = t.yview()[0]
+
+        t.configure(state="normal")
+        # Clean up dynamic link tags from prior render
+        for tag in t.tag_names():
+            if tag.startswith("md_link_"):
+                t.tag_delete(tag)
+        self._link_counter = 0
+        t.delete("1.0", "end")
+
+        content = raw_text.lstrip("\n")
+        if not content:
+            t.configure(state="disabled")
+            return
+
+        lines = content.splitlines()
+        i = 0
+        n = len(lines)
+        in_code = False
+        in_thinking = False
+        expect_user_prompt = False
+
+        while i < n:
+            line = lines[i]
+            stripped = line.strip()
+
+            # Thinking block markers
+            if not in_code and stripped == "[thinking]":
+                in_thinking = True
+                t.insert("end", "Thinking…\n", ("md_think_hdr",))
+                i += 1
+                continue
+            if not in_code and stripped == "[/thinking]":
+                in_thinking = False
+                t.insert("end", "\n", ("md_body",))
+                i += 1
+                continue
+
+            body_tag = "md_think_body" if in_thinking else "md_body"
+            bullet_tag = "md_think_bullet" if in_thinking else "md_bullet"
+
+            # Fenced code blocks
+            if stripped.startswith("```"):
+                if not in_code:
+                    in_code = True
+                    lang = stripped[3:].strip()
+                    if lang:
+                        t.insert("end", f" {lang} \n", ("md_code_lang",))
+                else:
+                    in_code = False
+                    t.insert("end", "\n", (body_tag,))
+                i += 1
+                continue
+
+            if in_code:
+                t.insert("end", line + "\n", ("md_code_block",))
+                i += 1
+                continue
+
+            # Error lines
+            if not in_thinking and stripped.startswith("[error]"):
+                t.insert("end", line + "\n", ("md_error",))
+                i += 1
+                continue
+
+            # Turn header: [model: ...] followed by > user prompt
+            if not in_thinking and stripped.startswith("[model:") and stripped.endswith("]"):
+                t.insert("end", stripped + "\n", ("md_model_hdr",))
+                expect_user_prompt = True
+                i += 1
+                continue
+
+            if not in_thinking and expect_user_prompt and line.startswith("> "):
+                t.insert("end", line[2:] + "\n", ("md_user_prompt",))
+                i += 1
+                # Multi-line user prompt continues until blank line
+                while i < n and lines[i].strip() != "":
+                    t.insert("end", lines[i] + "\n", ("md_user_prompt",))
+                    i += 1
+                expect_user_prompt = False
+                continue
+            elif stripped != "":
+                expect_user_prompt = False
+
+            # Horizontal rule
+            if re.match(r"^(\-{3,}|\*{3,}|_{3,})$", stripped):
+                t.insert("end", "─" * 48 + "\n", ("md_hr",))
+                i += 1
+                continue
+
+            # Headings (# .. ####)
+            hm = re.match(r"^(#{1,4})\s+(.*)$", line)
+            if hm:
+                level = len(hm.group(1))
+                htag = "md_think_h" if in_thinking else f"md_h{level}"
+                self._insert_inline_markdown(hm.group(2).strip(), (htag,), thinking=in_thinking)
+                t.insert("end", "\n", (htag,))
+                i += 1
+                continue
+
+            # Markdown table block
+            if "|" in line and i + 1 < n and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i + 1]):
+                table_lines: list[list[str]] = []
+                while i < n and "|" in lines[i] and lines[i].strip():
+                    raw_row = lines[i].strip().strip("|")
+                    cells = [c.strip() for c in raw_row.split("|")]
+                    table_lines.append(cells)
+                    i += 1
+                if len(table_lines) >= 2:
+                    # Drop separator row (index 1) and compute column widths
+                    header = table_lines[0]
+                    body_rows = table_lines[2:]
+                    ncols = max(len(r) for r in [header] + body_rows)
+                    widths = [0] * ncols
+                    for r in [header] + body_rows:
+                        for c_idx in range(ncols):
+                            cell = r[c_idx] if c_idx < len(r) else ""
+                            widths[c_idx] = max(widths[c_idx], len(cell))
+
+                    def _fmt_row(row: list[str]) -> str:
+                        padded = [
+                            (row[c_idx] if c_idx < len(row) else "").ljust(widths[c_idx])
+                            for c_idx in range(ncols)
+                        ]
+                        return " │ ".join(padded)
+
+                    t.insert("end", _fmt_row(header) + "\n", ("md_table_hdr",))
+                    t.insert("end", "─┼─".join("─" * w for w in widths) + "\n", ("md_table_row",))
+                    for r in body_rows:
+                        t.insert("end", _fmt_row(r) + "\n", ("md_table_row",))
+                    t.insert("end", "\n", (body_tag,))
+                continue
+
+            # Blockquote
+            if line.lstrip().startswith("> "):
+                qtext = line.lstrip()[2:]
+                qtag = "md_think_body" if in_thinking else "md_quote"
+                self._insert_inline_markdown(qtext, (qtag,), thinking=in_thinking)
+                t.insert("end", "\n", (qtag,))
+                i += 1
+                continue
+
+            # Unordered list (- / * / +)
+            um = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+            if um:
+                indent_lvl = min(2, len(um.group(1)) // 2)
+                ltag = f"md_think_list_{indent_lvl}" if in_thinking else f"md_list_{indent_lvl}"
+                t.insert("end", "• ", (ltag, bullet_tag))
+                self._insert_inline_markdown(um.group(2), (ltag,), thinking=in_thinking)
+                t.insert("end", "\n", (ltag,))
+                i += 1
+                continue
+
+            # Ordered list (1. )
+            om = re.match(r"^(\s*)(\d+\.)\s+(.*)$", line)
+            if om:
+                indent_lvl = min(2, len(om.group(1)) // 2)
+                ltag = f"md_think_list_{indent_lvl}" if in_thinking else f"md_list_{indent_lvl}"
+                t.insert("end", f"{om.group(2)} ", (ltag, bullet_tag))
+                self._insert_inline_markdown(om.group(3), (ltag,), thinking=in_thinking)
+                t.insert("end", "\n", (ltag,))
+                i += 1
+                continue
+
+            # Blank line
+            if not stripped:
+                t.insert("end", "\n", (body_tag,))
+                i += 1
+                continue
+
+            # Regular paragraph line
+            self._insert_inline_markdown(line, (body_tag,), thinking=in_thinking)
+            t.insert("end", "\n", (body_tag,))
+            i += 1
+
+        if at_bottom:
+            t.see("end")
+        else:
+            t.yview_moveto(saved_top)
+        t.configure(state="disabled")
+
+    def _schedule_render(self, immediate: bool = False, scroll_to_end: bool = False) -> None:
+        if immediate:
+            if self._render_after_id is not None:
+                try:
+                    self.after_cancel(self._render_after_id)
+                except Exception:
+                    pass
+                self._render_after_id = None
+            session_name = self.session_var.get()
+            self._render_markdown(self.sessions.get(session_name, ""), scroll_to_end=scroll_to_end)
+            return
+
+        if self._render_after_id is None:
+            def _do() -> None:
+                self._render_after_id = None
+                session_name = self.session_var.get()
+                self._render_markdown(self.sessions.get(session_name, ""), scroll_to_end=False)
+
+            self._render_after_id = self.after(120, _do)
+
+    def _append_output(self, text: str) -> None:
+        session_name = self.session_var.get()
+        if not session_name:
+            return
+        existing = self.sessions.get(session_name, "")
+        if not existing.strip():
+            existing = ""
+            text = text.lstrip("\n")
+        self.sessions[session_name] = existing + text
+        self._schedule_render(immediate=False)
+
+    def _clear_output(self) -> None:
+        session_name = self.session_var.get()
+        if session_name:
+            self.sessions[session_name] = ""
+            self.session_messages[session_name] = []
+            self.session_ctx_used[session_name] = 0
+        self._render_markdown("", scroll_to_end=False)
+        self.tps_var.set("-- tk/s")
+        self._update_ctx_display()
+        self.status_var.set("Ready (context cleared)")
+        self._save_config()
+
+    def _on_generation_finished(self, error_obj: object) -> None:
+        # Flush final Markdown render immediately on completion
+        self._schedule_render(immediate=True)
+        if error_obj:
+            self.tps_var.set("-- tk/s")
+            self.status_var.set("Generation failed")
+        elif not self._last_turn_had_metrics:
+            self.status_var.set("Generation complete")
+
+    def _parse_ddg_results(self, html: str) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        # Extract anchors with result__a class.
+        for href, title in re.findall(r'result__a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html):
+            clean_title = unescape(re.sub("<.*?>", "", title)).strip()
+            if not clean_title:
+                continue
+            normalized = self._normalize_ddg_link(unescape(href))
+            items.append((clean_title, normalized))
+            if len(items) >= 8:
+                break
+        return items
+
+    def _normalize_ddg_link(self, href: str) -> str:
+        # DuckDuckGo redirect links look like //duckduckgo.com/l/?uddg=<encoded>
+        if "duckduckgo.com/l/?" in href:
+            parsed = parse.urlparse(href)
+            qs = parse.parse_qs(parsed.query)
+            if "uddg" in qs and qs["uddg"]:
+                return parse.unquote(qs["uddg"][0])
+        # Add https if protocol-relative
+        if href.startswith("//"):
+            return "https:" + href
+        return href
+
+    def _fetch_ddg_results(self, query: str) -> list[tuple[str, str]]:
+        q = parse.quote_plus(query)
+        url = f"https://duckduckgo.com/html/?q={q}&kl=us-en"
+        req = request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        # Use unverified context to avoid local MITM/self-signed failures.
+        insecure_ctx = ssl._create_unverified_context()
+        with request.urlopen(req, timeout=15, context=insecure_ctx) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+        return self._parse_ddg_results(html)
+
+    # ---------------------------
+    # Session management & config
+    # ---------------------------
+
+    def _load_config(self) -> None:
+        if CONFIG_PATH.exists():
+            try:
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                self.api_base = data.get("api_base", DEFAULT_API_BASE)
+                self.api_var.set(self.api_base)
+                self.sessions = data.get("sessions", {})
+                if not isinstance(self.sessions, dict):
+                    self.sessions = {}
+                else:
+                    self.sessions = {
+                        k: (v.lstrip("\n") if isinstance(v, str) else "")
+                        for k, v in self.sessions.items()
+                    }
+                saved_theme = data.get("theme", {})
+                for k in DEFAULT_THEME:
+                    if k in saved_theme:
+                        self._theme[k] = saved_theme[k]
+                self._follow_omarchy_theme = bool(data.get("follow_omarchy_theme", False))
+                saved_font = data.get("font_size", DEFAULT_FONT_SIZE)
+                if isinstance(saved_font, (int, float)):
+                    self._font_size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(saved_font)))
+                saved_panes = data.get("pane_positions", {})
+                if isinstance(saved_panes, dict):
+                    self._pane_positions = {
+                        k: int(v) for k, v in saved_panes.items() if isinstance(v, (int, float))
+                    }
+                saved_msgs = data.get("session_messages", {})
+                if isinstance(saved_msgs, dict):
+                    self.session_messages = {
+                        k: v for k, v in saved_msgs.items() if isinstance(v, list)
+                    }
+                saved_ctx = data.get("session_ctx_used", {})
+                if isinstance(saved_ctx, dict):
+                    self.session_ctx_used = {
+                        k: int(v) for k, v in saved_ctx.items() if isinstance(v, (int, float))
+                    }
+                saved_ctx_override = data.get("ctx_override")
+                if isinstance(saved_ctx_override, int) and saved_ctx_override >= 256:
+                    self._ctx_override = saved_ctx_override
+                    self.ctx_var.set(f"{saved_ctx_override:,}")
+                saved_temp_override = data.get("temp_override")
+                if isinstance(saved_temp_override, (int, float)):
+                    self._temp_override = float(saved_temp_override)
+                    self.temp_var.set(f"{self._temp_override:g}")
+            except Exception:
+                self.api_base = DEFAULT_API_BASE
+                self.sessions = {}
+        else:
+            # First run: default to following Omarchy's active theme if present
+            if _load_omarchy_current_theme() is not None:
+                self._follow_omarchy_theme = True
+
+        if not self.sessions:
+            self.sessions = {"Session 1": ""}
+        # Top session in the ordered list is always the default on launch.
+        self.session_var.set(next(iter(self.sessions.keys())))
+
+    def _save_config(self) -> None:
+        payload = {
+            "api_base": self.api_base,
+            "sessions": self.sessions,
+            "session_messages": self.session_messages,
+            "session_ctx_used": self.session_ctx_used,
+            "active_session": self.session_var.get(),
+            "theme": self._theme,
+            "follow_omarchy_theme": self._follow_omarchy_theme,
+            "font_size": self._font_size,
+            "ui_scaling": self._ui_scaling,
+            "pane_positions": self._pane_positions,
+            "ctx_override": self._ctx_override,
+            "temp_override": self._temp_override,
+        }
+        try:
+            CONFIG_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            # Avoid crashing on save failure; best effort.
+            pass
+
+    def _populate_sessions(self) -> None:
+        self._reordering = True
+        try:
+            self.session_list.delete(0, "end")
+            for name in self.sessions:
+                self.session_list.insert("end", name)
+            target = self.session_var.get()
+            if target in self.sessions:
+                idx = list(self.sessions.keys()).index(target)
+                self.session_list.selection_set(idx)
+                self.session_list.activate(idx)
+                self.session_list.see(idx)
+                self._load_session_text(target)
+            else:
+                self.session_list.selection_set(0)
+                self.session_list.activate(0)
+                self.session_var.set(self.session_list.get(0))
+                self._load_session_text(self.session_var.get())
+        finally:
+            self._reordering = False
+
+    def _on_session_selected(self, _: object) -> None:
+        if self._reordering:
+            return
+        selection = self.session_list.curselection()
+        if not selection:
+            return
+        new_session = self.session_list.get(selection[0])
+        if new_session == self.session_var.get():
+            return
+        self.session_var.set(new_session)
+        self._load_session_text(new_session)
+        self._save_config()
+
+    def _move_session(self, from_idx: int, to_idx: int, save: bool = True) -> bool:
+        keys = list(self.sessions.keys())
+        if not (0 <= from_idx < len(keys)) or not (0 <= to_idx < len(keys)) or from_idx == to_idx:
+            return False
+
+        moved_name = keys.pop(from_idx)
+        keys.insert(to_idx, moved_name)
+        self.sessions = {k: self.sessions[k] for k in keys}
+
+        self._reordering = True
+        try:
+            self.session_list.delete(0, "end")
+            for name in keys:
+                self.session_list.insert("end", name)
+            self.session_list.selection_clear(0, "end")
+            self.session_list.selection_set(to_idx)
+            self.session_list.activate(to_idx)
+            self.session_list.see(to_idx)
+            self.session_var.set(moved_name)
+        finally:
+            self._reordering = False
+
+        if save:
+            self._save_config()
+            if to_idx == 0:
+                self.status_var.set(f"Default session set to '{moved_name}'")
+            else:
+                self.status_var.set(f"Moved '{moved_name}'")
+        return True
+
+    def _move_selected_session(self, delta: int) -> str:
+        selection = self.session_list.curselection()
+        if not selection:
+            return "break"
+        idx = selection[0]
+        self._move_session(idx, idx + delta, save=True)
+        return "break"
+
+    def _on_session_drag_start(self, event: tk.Event) -> None:
+        if self.session_list.size() <= 1:
+            self._drag_start_idx = None
+            return
+        idx = self.session_list.nearest(event.y)
+        self._drag_start_idx = idx
+        self._drag_changed = False
+
+    def _on_session_drag_motion(self, event: tk.Event) -> None:
+        if self._drag_start_idx is None:
+            return
+        target_idx = self.session_list.nearest(event.y)
+        if target_idx != self._drag_start_idx:
+            if self._move_session(self._drag_start_idx, target_idx, save=False):
+                self._drag_start_idx = target_idx
+                self._drag_changed = True
+
+    def _on_session_drag_end(self, _event: tk.Event) -> None:
+        if self._drag_changed and self._drag_start_idx is not None:
+            self._save_config()
+            name = self.session_var.get()
+            if self._drag_start_idx == 0:
+                self.status_var.set(f"Default session set to '{name}'")
+            else:
+                self.status_var.set(f"Moved '{name}'")
+        self._drag_start_idx = None
+        self._drag_changed = False
+
+    def _load_session_text(self, session_name: str) -> None:
+        content = self.sessions.get(session_name, "").lstrip("\n")
+        self._render_markdown(content, scroll_to_end=True)
+        self.output_text.see("end")
+        self.after_idle(lambda: self.output_text.yview_moveto(1.0))
+        self._update_ctx_display()
+
+    def _new_session(self) -> None:
+        name = simpledialog.askstring("New Session", "Name for the session:", parent=self)
+        if not name:
+            return
+        if name in self.sessions:
+            messagebox.showinfo("Exists", "A session with that name already exists.")
+            return
+        self.sessions[name] = ""
+        self.session_messages[name] = []
+        self.session_ctx_used[name] = 0
+        self.session_var.set(name)
+        self._populate_sessions()
+        self._save_config()
+
+    def _delete_session(self) -> None:
+        if len(self.sessions) <= 1:
+            messagebox.showinfo("Keep at least one", "You must have at least one session.")
+            return
+        selection = self.session_list.curselection()
+        if not selection:
+            return
+        name = self.session_list.get(selection[0])
+        if messagebox.askyesno("Delete Session", f"Delete '{name}'? This clears its history."):
+            self.sessions.pop(name, None)
+            self.session_messages.pop(name, None)
+            self.session_ctx_used.pop(name, None)
+            # Pick top session
+            self.session_var.set(next(iter(self.sessions.keys())))
+            self._populate_sessions()
+            self._save_config()
+
+    def _update_api_base(self) -> None:
+        new_api = self.api_var.get().strip().rstrip("/")
+        if not new_api:
+            messagebox.showwarning("API required", "API URL cannot be empty.")
+            return
+        self.api_base = new_api
+        self.status_var.set(f"API set to {self.api_base}")
+        self._save_config()
+        self._refresh_models()
+
+    def _apply_theme_live(self) -> None:
+        """Re-run style setup and update all non-ttk widgets immediately."""
+        self._setup_style()
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        accent_fg = self._computed_colors["accent_fg"]
+        sash_color = self._computed_colors["sash"]
+
+        self.configure(bg=bg)
+        for pane in (self.main_pane, self.chat_pane):
+            pane.configure(bg=sash_color)
+        self.prompt_text.configure(
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            font=self._fonts["mono"],
+        )
+        self.output_text.configure(
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            font=self._fonts["ui"],
+        )
+        self._configure_markdown_tags()
+        self._schedule_render(immediate=True)
+
+        self.session_list.configure(
+            bg=panel,
+            fg=text,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            font=self._fonts["ui"],
+        )
+        for dd in (self.model_combo, self.ctx_combo, self.temp_combo):
+            dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
+        self.api_entry.configure(font=self._fonts["ui"])
+        self._update_ctx_display()
+        self._update_gpu_label_style()
+
+    def _open_theme_dialog(self) -> None:
+        """Open a floating theme & font editor with Omarchy theme sync and live preview."""
+        ThemedDropdown.close_any()
+        win = tk.Toplevel(self)
+        win.title("Theme & Font")
+        win.configure(bg=self._theme["bg"])
+        win.resizable(False, False)
+
+        color_defs = [
+            ("bg",     "Background"),
+            ("panel",  "Panels / Fields"),
+            ("text",   "Text"),
+            ("accent", "Accent"),
+            ("muted",  "Muted / Labels"),
+        ]
+
+        omarchy_themes = _discover_omarchy_themes()
+        current_omarchy = _load_omarchy_current_theme()
+
+        working = dict(self._theme)
+        swatches: dict[str, tk.Label] = {}
+        hex_labels: dict[str, tk.Label] = {}
+        font_size_var = tk.IntVar(value=self._font_size)
+        follow_var = tk.BooleanVar(value=self._follow_omarchy_theme)
+        ui_sz = self._font_size
+        accent_fg = self._computed_colors["accent_fg"]
+
+        def refresh_swatches() -> None:
+            for k, sw in swatches.items():
+                sw.configure(bg=working[k])
+                hex_labels[k].configure(text=working[k])
+
+        def preview_working(disable_auto_sync: bool = False) -> None:
+            if disable_auto_sync and follow_var.get():
+                follow_var.set(False)
+                self._follow_omarchy_theme = False
+            self._theme.update(working)
+            self._apply_theme_live()
+            self._save_config()
+
+        tk.Label(
+            win,
+            text="Theme & Font Editor",
+            bg=self._theme["bg"],
+            fg=self._theme["accent"],
+            font=("sans-serif", ui_sz + 1, "bold"),
+            pady=8,
+        ).pack()
+
+        # Font size controls
+        font_row = tk.Frame(win, bg=self._theme["bg"])
+        font_row.pack(fill="x", padx=16, pady=(2, 8))
+        tk.Label(
+            font_row,
+            text="Font Size (Ctrl +/-/0):",
+            bg=self._theme["bg"],
+            fg=self._theme["text"],
+            font=("sans-serif", ui_sz),
+        ).pack(side="left", padx=(0, 8))
+
+        def step_font(delta: int) -> None:
+            new_val = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, font_size_var.get() + delta))
+            font_size_var.set(new_val)
+            self._set_font_size(new_val)
+
+        tk.Button(
+            font_row, text="−", bg=self._theme["panel"], fg=self._theme["text"],
+            relief="flat", font=("sans-serif", ui_sz, "bold"), width=3,
+            cursor="hand2", command=lambda: step_font(-1),
+        ).pack(side="left")
+        tk.Label(
+            font_row, textvariable=font_size_var, bg=self._theme["bg"], fg=self._theme["accent"],
+            font=("monospace", ui_sz, "bold"), width=4,
+        ).pack(side="left", padx=4)
+        tk.Button(
+            font_row, text="+", bg=self._theme["panel"], fg=self._theme["text"],
+            relief="flat", font=("sans-serif", ui_sz, "bold"), width=3,
+            cursor="hand2", command=lambda: step_font(1),
+        ).pack(side="left")
+
+        # Omarchy live sync section
+        if current_omarchy is not None:
+            om_name, om_colors = current_omarchy
+            om_row = tk.Frame(win, bg=self._theme["bg"])
+            om_row.pack(fill="x", padx=16, pady=(2, 6))
+
+            def sync_current_omarchy() -> None:
+                latest = _load_omarchy_current_theme()
+                colors_to_use = latest[1] if latest else om_colors
+                working.update(colors_to_use)
+                refresh_swatches()
+                self._omarchy_generation = _read_omarchy_generation()
+                preview_working(disable_auto_sync=False)
+                self.status_var.set(f"Applied Omarchy theme: {latest[0] if latest else om_name}")
+
+            def on_toggle_follow() -> None:
+                self._follow_omarchy_theme = follow_var.get()
+                if self._follow_omarchy_theme:
+                    sync_current_omarchy()
+                else:
+                    self._save_config()
+
+            tk.Button(
+                om_row,
+                text=f"Sync Omarchy ({om_name})",
+                bg=self._theme["accent"],
+                fg=accent_fg,
+                relief="flat",
+                font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1), "bold"),
+                padx=10,
+                pady=5,
+                cursor="hand2",
+                command=sync_current_omarchy,
+            ).pack(side="left")
+            tk.Checkbutton(
+                om_row,
+                text="Auto-sync live",
+                variable=follow_var,
+                command=on_toggle_follow,
+                bg=self._theme["bg"],
+                fg=self._theme["text"],
+                selectcolor=self._theme["panel"],
+                activebackground=self._theme["bg"],
+                activeforeground=self._theme["accent"],
+                font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1)),
+            ).pack(side="left", padx=(10, 0))
+
+        # Theme pickers (Omarchy + Built-in) using Hyprland-safe ThemedDropdown
+        pickers = tk.Frame(win, bg=self._theme["bg"])
+        pickers.pack(fill="x", padx=16, pady=(4, 8))
+        pick_font = ("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1))
+
+        if omarchy_themes:
+            tk.Label(
+                pickers, text="Omarchy Themes:", bg=self._theme["bg"], fg=self._theme["muted"],
+                font=pick_font, width=16, anchor="w",
+            ).grid(row=0, column=0, pady=4, sticky="w")
+            om_var = tk.StringVar(value=current_omarchy[0] if current_omarchy else "")
+
+            def on_omarchy_pick(chosen: str) -> None:
+                if chosen in omarchy_themes:
+                    working.update(omarchy_themes[chosen])
+                    refresh_swatches()
+                    preview_working(disable_auto_sync=True)
+                    self.status_var.set(f"Theme: {chosen}")
+
+            om_dd = ThemedDropdown(
+                pickers,
+                textvariable=om_var,
+                values=list(omarchy_themes.keys()),
+                readonly=True,
+                width=22,
+                font=pick_font,
+                theme=self._theme,
+                computed=self._computed_colors,
+                on_select=on_omarchy_pick,
+                max_visible=8,
+            )
+            om_dd.grid(row=0, column=1, padx=(6, 0), pady=4, sticky="ew")
+
+        tk.Label(
+            pickers, text="Extra Themes:", bg=self._theme["bg"], fg=self._theme["muted"],
+            font=pick_font, width=16, anchor="w",
+        ).grid(row=1, column=0, pady=4, sticky="w")
+        bi_var = tk.StringVar(value="")
+
+        def on_builtin_pick(chosen: str) -> None:
+            if chosen in BUILTIN_THEMES:
+                working.update(BUILTIN_THEMES[chosen])
+                refresh_swatches()
+                preview_working(disable_auto_sync=True)
+                self.status_var.set(f"Theme: {chosen}")
+
+        bi_dd = ThemedDropdown(
+            pickers,
+            textvariable=bi_var,
+            values=list(BUILTIN_THEMES.keys()),
+            readonly=True,
+            width=22,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=on_builtin_pick,
+            max_visible=8,
+        )
+        bi_dd.grid(row=1, column=1, padx=(6, 0), pady=4, sticky="ew")
+
+        # Custom color swatches
+        grid = tk.Frame(win, bg=self._theme["bg"])
+        grid.pack(padx=16, pady=4)
+
+        for i, (key, label) in enumerate(color_defs):
+            tk.Label(
+                grid, text=label, bg=self._theme["bg"], fg=self._theme["text"],
+                font=("sans-serif", ui_sz), width=18, anchor="w",
+            ).grid(row=i, column=0, pady=4)
+            swatch = tk.Label(grid, bg=working[key], width=4, relief="ridge", cursor="hand2")
+            swatch.grid(row=i, column=1, padx=(8, 4))
+            hex_lbl = tk.Label(
+                grid, text=working[key], bg=self._theme["bg"],
+                fg=self._theme["muted"], font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1)), width=9,
+            )
+            hex_lbl.grid(row=i, column=2)
+            swatches[key] = swatch
+            hex_labels[key] = hex_lbl
+
+            def pick(k=key, sw=swatch, hl=hex_lbl, w=working):
+                result = colorchooser.askcolor(color=w[k], title=f"Choose {k}", parent=win)
+                if result and result[1]:
+                    w[k] = result[1]
+                    sw.configure(bg=result[1])
+                    hl.configure(text=result[1])
+                    preview_working(disable_auto_sync=True)
+
+            swatch.bind("<Button-1>", lambda e, fn=pick: fn())
+            hex_lbl.bind("<Button-1>", lambda e, fn=pick: fn())
+
+        def apply_and_save() -> None:
+            self._theme.update(working)
+            self._follow_omarchy_theme = follow_var.get()
+            self._font_size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, font_size_var.get()))
+            self._apply_theme_live()
+            self._save_config()
+            win.configure(bg=self._theme["bg"])
+
+        def reset_defaults() -> None:
+            latest = _load_omarchy_current_theme()
+            working.update(latest[1] if latest else DEFAULT_THEME)
+            font_size_var.set(DEFAULT_FONT_SIZE)
+            refresh_swatches()
+            self._font_size = DEFAULT_FONT_SIZE
+            preview_working(disable_auto_sync=False)
+
+        btn_row = tk.Frame(win, bg=self._theme["bg"])
+        btn_row.pack(padx=16, pady=(8, 14))
+        tk.Button(
+            btn_row, text="Apply", bg=self._theme["accent"],
+            fg=accent_fg, relief="flat", font=("sans-serif", ui_sz, "bold"),
+            padx=14, pady=6, cursor="hand2", command=apply_and_save,
+        ).pack(side="left")
+        tk.Button(
+            btn_row, text="Reset Defaults", bg=self._theme["panel"],
+            fg=self._theme["text"], relief="flat", font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1)),
+            padx=10, pady=6, cursor="hand2", command=reset_defaults,
+        ).pack(side="left", padx=8)
+        tk.Button(
+            btn_row, text="Close", bg=self._theme["panel"],
+            fg=self._theme["muted"], relief="flat", font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1)),
+            padx=10, pady=6, cursor="hand2", command=win.destroy,
+        ).pack(side="left")
+
+    def _on_close(self) -> None:
+        self._capture_pane_positions()
+        self._save_config()
+        self.destroy()
+
+    def _autoname_session_from_prompt(self, prompt: str) -> None:
+        """Rename the current session based on the first prompt if it's still a default name."""
+        current = self.session_var.get()
+        if not current:
+            return
+        existing_text = self.sessions.get(current, "")
+        # Only rename if no prior content and the name looks like the default.
+        if existing_text.strip():
+            return
+        if not current.lower().startswith("session"):
+            return
+        words = prompt.strip().split()
+        if not words:
+            return
+        base_title = " ".join(words[:5])[:40].rstrip(".;,:-")
+        if not base_title:
+            return
+        new_name = base_title
+        suffix = 2
+        while new_name in self.sessions:
+            new_name = f"{base_title} ({suffix})"
+            suffix += 1
+        # Preserve session order when renaming in place.
+        self.sessions = {
+            (new_name if k == current else k): v for k, v in self.sessions.items()
+        }
+        if current in self.session_messages:
+            self.session_messages[new_name] = self.session_messages.pop(current)
+        if current in self.session_ctx_used:
+            self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
+        self.session_var.set(new_name)
+        self._populate_sessions()
+        self._save_config()
+
+
+def main() -> None:
+    app = OllamaGUI()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
