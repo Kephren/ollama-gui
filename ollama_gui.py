@@ -1414,6 +1414,25 @@ class OllamaGUI(Window):
             bordercolor=[("active", accent), ("pressed", accent)],
             foreground=[("active", accent), ("pressed", accent_fg)],
         )
+        neutral_btn_bg = _blend_hex(panel, muted, 0.28)
+        neutral_btn_hover = _blend_hex(panel, text, 0.22)
+        neutral_btn_pressed = _blend_hex(panel, bg, 0.25)
+        style.configure(
+            "Secondary.TButton",
+            background=neutral_btn_bg,
+            foreground=text,
+            bordercolor=border_subtle,
+            focusthickness=1,
+            relief="flat",
+            padding=(12, 6),
+            font=bold_font,
+        )
+        style.map(
+            "Secondary.TButton",
+            background=[("active", neutral_btn_hover), ("pressed", neutral_btn_pressed)],
+            foreground=[("active", text), ("pressed", text)],
+            bordercolor=[("active", muted), ("pressed", muted)],
+        )
         style.configure(
             "Success.TButton",
             background=success,
@@ -4756,7 +4775,7 @@ class OllamaGUI(Window):
             btn_row,
             text="\uf00d  Cancel",
             command=win.destroy,
-            style="Danger.TButton",
+            style="Secondary.TButton",
         ).pack(side="left")
         ttk.Button(
             btn_row,
@@ -4832,13 +4851,60 @@ class OllamaGUI(Window):
         return "break"
 
     def _delete_session(self) -> None:
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
         if len(self.sessions) <= 1:
             messagebox.showinfo("Keep at least one", "You must have at least one session.")
             return
         name = self._selected_session_name()
         if not name or name not in self.sessions:
             return
-        if messagebox.askyesno("Delete Session", f"Delete '{name}'? This clears its history."):
+
+        bg = self._theme["bg"]
+        text = self._theme["text"]
+        muted = self._theme["muted"]
+        warn = self._computed_colors["warn"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+
+        msg_count = len(self.session_messages.get(name, []))
+        ctx_tok = int(self.session_ctx_used.get(name, 0))
+        has_text = bool(self.sessions.get(name, "").strip())
+        if msg_count > 0:
+            tok_part = f" (~{ctx_tok:,} tok)" if ctx_tok > 0 else ""
+            impact = f"This permanently deletes the transcript and {msg_count} messages{tok_part}.\nThis action cannot be undone."
+        elif has_text:
+            impact = "This permanently deletes the session transcript.\nThis action cannot be undone."
+        else:
+            impact = "This session is empty, but deleting it cannot be undone."
+
+        win = tk.Toplevel(self)
+        win.title("Delete Session")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        tk.Label(
+            win,
+            text=f"\uf071  Delete '{name}'?",
+            bg=bg,
+            fg=warn,
+            font=("sans-serif", ui_sz + 1, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 6))
+
+        tk.Label(
+            win,
+            text=impact,
+            bg=bg,
+            fg=text,
+            justify="left",
+            font=("sans-serif", small_sz),
+        ).pack(anchor="w", padx=16, pady=(0, 14))
+
+        def _confirm_delete() -> None:
+            win.destroy()
+            if name not in self.sessions or len(self.sessions) <= 1:
+                return
             self.sessions.pop(name, None)
             self.session_messages.pop(name, None)
             self.session_ctx_used.pop(name, None)
@@ -4849,6 +4915,33 @@ class OllamaGUI(Window):
             self.session_var.set(next(iter(self.sessions.keys())))
             self._populate_sessions()
             self._save_config()
+            self.status_var.set(f"\uf1f8  Deleted '{name}'")
+
+        btn_row = tk.Frame(win, bg=bg)
+        btn_row.pack(fill="x", padx=16, pady=(2, 14))
+        cancel_btn = ttk.Button(
+            btn_row,
+            text="\uf00d  Cancel",
+            command=win.destroy,
+            style="Secondary.TButton",
+        )
+        cancel_btn.pack(side="left")
+        ttk.Button(
+            btn_row,
+            text="\uf1f8  Delete",
+            command=_confirm_delete,
+            style="Danger.TButton",
+        ).pack(side="right")
+
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.bind("<Return>", lambda _e: win.destroy() if win.focus_get() is cancel_btn else None)
+
+        win.update_idletasks()
+        px = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_reqwidth()) // 2)
+        py = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_reqheight()) // 2)
+        win.geometry(f"+{px}+{py}")
+        win.grab_set()
+        cancel_btn.focus_set()
 
     def _update_api_base(self) -> None:
         new_api = self.api_var.get().strip().rstrip("/")
