@@ -1015,20 +1015,22 @@ class OllamaGUI(Window):
             foreground=[("pressed", accent_fg)],
             bordercolor=[("active", accent), ("pressed", accent)],
         )
+        bold_font = ("sans-serif", ui_size, "bold")
+        dark_fg = _blend_hex(bg, "#000000", 0.55) if _relative_luminance(bg) < 0.4 else "#111111"
         style.configure(
             "Accent.TButton",
             background=accent,
-            foreground=text,
+            foreground=dark_fg,
             bordercolor=accent,
             focusthickness=1,
             relief="flat",
             padding=(12, 6),
-            font=base_font,
+            font=bold_font,
         )
         style.map(
             "Accent.TButton",
             background=[("active", hover_accent), ("pressed", pressed_accent)],
-            foreground=[("active", text), ("pressed", text)],
+            foreground=[("active", dark_fg), ("pressed", dark_fg)],
             bordercolor=[("active", hover_accent), ("pressed", pressed_accent)],
         )
         style.configure(
@@ -1066,17 +1068,17 @@ class OllamaGUI(Window):
         style.configure(
             "Danger.TButton",
             background=danger,
-            foreground=text,
+            foreground=dark_fg,
             bordercolor=danger,
             focusthickness=1,
             relief="flat",
             padding=(12, 6),
-            font=base_font,
+            font=bold_font,
         )
         style.map(
             "Danger.TButton",
             background=[("active", _blend_hex(danger, text, 0.14)), ("pressed", _blend_hex(danger, bg, 0.20))],
-            foreground=[("active", text), ("pressed", text)],
+            foreground=[("active", dark_fg), ("pressed", dark_fg)],
             bordercolor=[("active", danger), ("pressed", danger)],
         )
         style.configure(
@@ -1147,9 +1149,30 @@ class OllamaGUI(Window):
             background=[("active", accent), ("pressed", accent)],
             arrowcolor=[("active", text)],
         )
-        self._fonts = {"ui": base_font, "mono": mono_font}
+        try:
+            row_h = max(24, tkfont.Font(root=self, family="sans-serif", size=ui_size).metrics("linespace") + 8)
+        except Exception:
+            row_h = 30
+        style.layout("Sessions.Treeview", [("Sessions.Treeview.treearea", {"sticky": "nswe"})])
+        style.configure(
+            "Sessions.Treeview",
+            background=panel,
+            fieldbackground=panel,
+            foreground=text,
+            borderwidth=0,
+            relief="flat",
+            font=base_font,
+            rowheight=row_h,
+        )
+        style.map(
+            "Sessions.Treeview",
+            background=[("selected", accent)],
+            foreground=[("selected", dark_fg)],
+        )
+        self._fonts = {"ui": base_font, "ui_bold": bold_font, "mono": mono_font}
         self._computed_colors = {
             "accent_fg": accent_fg,
+            "dark_fg": dark_fg,
             "sash": _blend_hex(bg, muted, 0.28),
             "border_subtle": border_subtle,
             "success": success,
@@ -1501,23 +1524,22 @@ class OllamaGUI(Window):
         rename_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
         self._attach_tooltip(rename_btn, "Rename selected session (F2 / double-click)")
 
-        self.session_list = tk.Listbox(
+        self.session_list = ttk.Treeview(
             session_frame,
-            width=12,
+            show="tree",
+            selectmode="browse",
+            style="Sessions.Treeview",
             height=6,
-            bg=panel,
-            fg=text,
-            selectbackground=accent,
-            selectforeground=text,
-            relief="flat",
-            highlightthickness=0,
-            borderwidth=0,
-            activestyle="none",
-            exportselection=False,
-            font=self._fonts["ui"],
+        )
+        self.session_list.column("#0", width=100, minwidth=60, stretch=True)
+        self.session_list.tag_configure(
+            "active_session",
+            font=self._fonts["ui_bold"],
+            background=accent,
+            foreground=self._computed_colors["dark_fg"],
         )
         self.session_list.pack(side="top", fill="both", expand=True, padx=6, pady=6)
-        self.session_list.bind("<<ListboxSelect>>", self._on_session_selected)
+        self.session_list.bind("<<TreeviewSelect>>", self._on_session_selected)
         self.session_list.bind("<ButtonPress-1>", self._on_session_drag_start)
         self.session_list.bind("<B1-Motion>", self._on_session_drag_motion)
         self.session_list.bind("<ButtonRelease-1>", self._on_session_drag_end)
@@ -3457,37 +3479,54 @@ class OllamaGUI(Window):
             # Avoid crashing on save failure; best effort.
             pass
 
+    def _selected_session_name(self) -> str:
+        sel = self.session_list.selection()
+        if sel:
+            return str(self.session_list.item(sel[0], "text"))
+        return self.session_var.get()
+
+    def _apply_active_session_tag(self, active_name: str) -> None:
+        for iid in self.session_list.get_children():
+            name = str(self.session_list.item(iid, "text"))
+            if name == active_name:
+                self.session_list.item(iid, tags=("active_session",))
+                self.session_list.selection_set(iid)
+                self.session_list.focus(iid)
+                self.session_list.see(iid)
+            else:
+                self.session_list.item(iid, tags=())
+
     def _populate_sessions(self) -> None:
         self._reordering = True
         try:
-            self.session_list.delete(0, "end")
+            for iid in self.session_list.get_children():
+                self.session_list.delete(iid)
             for name in self.sessions:
-                self.session_list.insert("end", name)
+                self.session_list.insert("", "end", text=name)
             target = self.session_var.get()
-            if target in self.sessions:
-                idx = list(self.sessions.keys()).index(target)
-                self.session_list.selection_set(idx)
-                self.session_list.activate(idx)
-                self.session_list.see(idx)
-                self._load_session_text(target)
-            else:
-                self.session_list.selection_set(0)
-                self.session_list.activate(0)
-                self.session_var.set(self.session_list.get(0))
-                self._load_session_text(self.session_var.get())
+            if target not in self.sessions:
+                target = next(iter(self.sessions.keys()))
+                self.session_var.set(target)
+            self._apply_active_session_tag(target)
+            self._load_session_text(target)
         finally:
             self._reordering = False
 
     def _on_session_selected(self, _: object) -> None:
         if self._reordering:
             return
-        selection = self.session_list.curselection()
-        if not selection:
+        sel = self.session_list.selection()
+        if not sel:
             return
-        new_session = self.session_list.get(selection[0])
+        new_session = str(self.session_list.item(sel[0], "text"))
         if new_session == self.session_var.get():
             return
         self.session_var.set(new_session)
+        self._reordering = True
+        try:
+            self._apply_active_session_tag(new_session)
+        finally:
+            self._reordering = False
         self._load_session_text(new_session)
         self._save_config()
 
@@ -3502,14 +3541,12 @@ class OllamaGUI(Window):
 
         self._reordering = True
         try:
-            self.session_list.delete(0, "end")
+            for iid in self.session_list.get_children():
+                self.session_list.delete(iid)
             for name in keys:
-                self.session_list.insert("end", name)
-            self.session_list.selection_clear(0, "end")
-            self.session_list.selection_set(to_idx)
-            self.session_list.activate(to_idx)
-            self.session_list.see(to_idx)
+                self.session_list.insert("", "end", text=name)
             self.session_var.set(moved_name)
+            self._apply_active_session_tag(moved_name)
         finally:
             self._reordering = False
 
@@ -3522,25 +3559,34 @@ class OllamaGUI(Window):
         return True
 
     def _move_selected_session(self, delta: int) -> str:
-        selection = self.session_list.curselection()
-        if not selection:
+        name = self._selected_session_name()
+        keys = list(self.sessions.keys())
+        if name not in keys:
             return "break"
-        idx = selection[0]
+        idx = keys.index(name)
         self._move_session(idx, idx + delta, save=True)
         return "break"
 
     def _on_session_drag_start(self, event: tk.Event) -> None:
-        if self.session_list.size() <= 1:
+        children = self.session_list.get_children()
+        if len(children) <= 1:
             self._drag_start_idx = None
             return
-        idx = self.session_list.nearest(event.y)
-        self._drag_start_idx = idx
+        row_id = self.session_list.identify_row(event.y)
+        if not row_id or row_id not in children:
+            self._drag_start_idx = None
+            return
+        self._drag_start_idx = children.index(row_id)
         self._drag_changed = False
 
     def _on_session_drag_motion(self, event: tk.Event) -> None:
         if self._drag_start_idx is None:
             return
-        target_idx = self.session_list.nearest(event.y)
+        children = self.session_list.get_children()
+        row_id = self.session_list.identify_row(event.y)
+        if not row_id or row_id not in children:
+            return
+        target_idx = children.index(row_id)
         if target_idx != self._drag_start_idx:
             if self._move_session(self._drag_start_idx, target_idx, save=False):
                 self._drag_start_idx = target_idx
@@ -3581,8 +3627,7 @@ class OllamaGUI(Window):
         self._save_config()
 
     def _duplicate_session(self) -> None:
-        selection = self.session_list.curselection()
-        source = self.session_list.get(selection[0]) if selection else self.session_var.get()
+        source = self._selected_session_name()
         if not source or source not in self.sessions:
             return
 
@@ -3629,8 +3674,7 @@ class OllamaGUI(Window):
         return "break"
 
     def _rename_session(self) -> str:
-        selection = self.session_list.curselection()
-        current = self.session_list.get(selection[0]) if selection else self.session_var.get()
+        current = self._selected_session_name()
         if not current or current not in self.sessions:
             return "break"
 
@@ -3672,10 +3716,9 @@ class OllamaGUI(Window):
         if len(self.sessions) <= 1:
             messagebox.showinfo("Keep at least one", "You must have at least one session.")
             return
-        selection = self.session_list.curselection()
-        if not selection:
+        name = self._selected_session_name()
+        if not name or name not in self.sessions:
             return
-        name = self.session_list.get(selection[0])
         if messagebox.askyesno("Delete Session", f"Delete '{name}'? This clears its history."):
             self.sessions.pop(name, None)
             self.session_messages.pop(name, None)
@@ -3728,13 +3771,13 @@ class OllamaGUI(Window):
         self._configure_markdown_tags()
         self._schedule_render(immediate=True)
 
-        self.session_list.configure(
-            bg=panel,
-            fg=text,
-            selectbackground=accent,
-            selectforeground=text,
-            font=self._fonts["ui"],
+        self.session_list.tag_configure(
+            "active_session",
+            font=self._fonts["ui_bold"],
+            background=accent,
+            foreground=self._computed_colors["dark_fg"],
         )
+        self._apply_active_session_tag(self.session_var.get())
         for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
         self.api_entry.configure(font=self._fonts["ui"])
