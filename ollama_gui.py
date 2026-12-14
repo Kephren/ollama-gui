@@ -1227,21 +1227,32 @@ class OllamaGUI(Window):
 
         session_buttons = ttk.Frame(session_frame)
         session_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
-        ttk.Button(session_buttons, text="+", command=self._new_session, style="SuccessOutline.TButton", width=2).pack(
-            side="left", expand=True, fill="x"
+        new_btn = ttk.Button(session_buttons, text="+", command=self._new_session, style="SuccessOutline.TButton", width=2)
+        new_btn.pack(side="left", expand=True, fill="x")
+        self._attach_tooltip(new_btn, "New session")
+        dup_btn = ttk.Button(
+            session_buttons, text="\uf24d", command=self._duplicate_session, style="SymbolOutline.TButton", width=2
         )
-        ttk.Button(session_buttons, text="−", command=self._delete_session, style="DangerOutline.TButton", width=2).pack(
-            side="left", expand=True, fill="x", padx=(4, 0)
+        dup_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self._attach_tooltip(dup_btn, "Duplicate selected session")
+        del_btn = ttk.Button(
+            session_buttons, text="−", command=self._delete_session, style="DangerOutline.TButton", width=2
         )
+        del_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self._attach_tooltip(del_btn, "Delete selected session")
 
         session_order_buttons = ttk.Frame(session_frame)
         session_order_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 4))
-        ttk.Button(
+        up_btn = ttk.Button(
             session_order_buttons, text="↑", command=lambda: self._move_selected_session(-1), style="Arrow.TButton", width=2
-        ).pack(side="left", expand=True, fill="x")
-        ttk.Button(
+        )
+        up_btn.pack(side="left", expand=True, fill="x")
+        self._attach_tooltip(up_btn, "Move session up (Alt+Up)")
+        down_btn = ttk.Button(
             session_order_buttons, text="↓", command=lambda: self._move_selected_session(1), style="Arrow.TButton", width=2
-        ).pack(side="left", expand=True, fill="x", padx=(4, 0))
+        )
+        down_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self._attach_tooltip(down_btn, "Move session down (Alt+Down)")
 
         self.session_list = tk.Listbox(
             session_frame,
@@ -3329,6 +3340,47 @@ class OllamaGUI(Window):
         self.session_var.set(name)
         self._populate_sessions()
         self._save_config()
+
+    def _duplicate_session(self) -> None:
+        selection = self.session_list.curselection()
+        source = self.session_list.get(selection[0]) if selection else self.session_var.get()
+        if not source or source not in self.sessions:
+            return
+
+        default_name = f"{source} (copy)"
+        suffix = 2
+        while default_name in self.sessions:
+            default_name = f"{source} (copy {suffix})"
+            suffix += 1
+
+        new_name = simpledialog.askstring(
+            "Duplicate Session",
+            f"Name for copy of '{source}':",
+            initialvalue=default_name,
+            parent=self,
+        )
+        if not new_name:
+            return
+        new_name = new_name.strip()
+        if not new_name:
+            return
+        if new_name in self.sessions:
+            messagebox.showinfo("Exists", "A session with that name already exists.")
+            return
+
+        # Insert duplicated session directly below the source session
+        rebuilt: dict[str, str] = {}
+        for k, v in self.sessions.items():
+            rebuilt[k] = v
+            if k == source:
+                rebuilt[new_name] = v
+        self.sessions = rebuilt
+        self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
+        self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
+        self.session_var.set(new_name)
+        self._populate_sessions()
+        self._save_config()
+        self.status_var.set(f"Duplicated '{source}' → '{new_name}'")
 
     def _delete_session(self) -> None:
         if len(self.sessions) <= 1:
