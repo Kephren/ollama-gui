@@ -42,6 +42,8 @@ DEFAULT_UI_SCALING = 2.13  # ~1.6x HiDPI (96 DPI * 1.6 / 72)
 DEFAULT_FONT_SIZE = 11
 MIN_FONT_SIZE = 7
 MAX_FONT_SIZE = 32
+AUTO_COMPRESS_THRESHOLD = 0.85
+COMPRESS_KEEP_TAIL = 2
 
 DEFAULT_THEME = {
     "bg":     "#1e1e1e",
@@ -653,6 +655,7 @@ class OllamaGUI(Window):
         self.session_messages: dict[str, list[dict[str, str]]] = {}
         self.session_ctx_used: dict[str, int] = {}
         self.auto_search_var = tk.BooleanVar(value=False)
+        self.auto_compress_var = tk.BooleanVar(value=True)
         # Queue used to marshal messages from worker threads back to the UI thread.
         self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -667,6 +670,8 @@ class OllamaGUI(Window):
         self._temp_override: float | None = None
         self._model_info_cache: dict[str, tuple[int, int]] = {}
         self._last_turn_had_metrics = False
+        self._busy = False
+        self._just_compressed = False
         self._ps_polling = False
         self._gpu_pct: int | None = None
         self._gpu_tooltip_text = "No model loaded in Ollama"
@@ -1099,6 +1104,17 @@ class OllamaGUI(Window):
         t.tag_configure("md_table_code", font=("monospace", mono_sz), foreground=accent, background=inline_bg)
         t.tag_configure("md_table_link", font=("monospace", mono_sz, "underline"), foreground=accent, background=code_bg)
 
+        t.tag_configure(
+            "md_compressed",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1), "italic"),
+            foreground=self._computed_colors["success"],
+            background=quote_bg,
+            lmargin1=10,
+            lmargin2=10,
+            rmargin=10,
+            spacing1=6,
+            spacing3=6,
+        )
         t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
 
     def _build_layout(self) -> None:
@@ -1255,9 +1271,24 @@ class OllamaGUI(Window):
         ttk.Button(controls_frame, text="Clear Output", command=self._clear_output, style="TButton").pack(
             side="left"
         )
+        compact_btn = ttk.Button(controls_frame, text="Compact", command=self._on_compact_now, style="TButton")
+        compact_btn.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(compact_btn, "Summarize older context now to free context window space")
         ttk.Checkbutton(
             controls_frame, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
-        ).pack(side="left", padx=10)
+        ).pack(side="left", padx=(10, 4))
+        auto_comp_cb = ttk.Checkbutton(
+            controls_frame,
+            text="Auto compress",
+            variable=self.auto_compress_var,
+            command=self._save_config,
+            style="TCheckbutton",
+        )
+        auto_comp_cb.pack(side="left", padx=(6, 4))
+        self._attach_tooltip(
+            auto_comp_cb,
+            f"Automatically summarize older turns when context reaches {int(AUTO_COMPRESS_THRESHOLD * 100)}%",
+        )
         submit_btn = ttk.Button(controls_frame, text="Submit", command=self._on_generate, style="Accent.TButton")
         submit_btn.pack(side="right")
         self._attach_tooltip(submit_btn, "Submit prompt (Ctrl+Enter)")
@@ -1593,6 +1624,8 @@ class OllamaGUI(Window):
                 self._on_ps_loaded(payload)
             elif message_type == "tps":
                 self.tps_var.set(payload)
+            elif message_type == "compressed":
+                self._on_compressed(payload)
             elif message_type == "metrics":
                 self._on_metrics(payload)
             elif message_type == "append":
@@ -1601,6 +1634,8 @@ class OllamaGUI(Window):
                 self.status_var.set(payload)
             elif message_type == "done":
                 self._on_generation_finished(payload)
+            elif message_type == "compact_done":
+                self._on_compact_finished(payload)
 
         # Keep processing messages regularly.
         self.after(100, self._process_queue)
@@ -1816,6 +1851,9 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._on_ctx_changed()
         self._on_temp_changed()
+        if self._busy:
+            self.status_var.set("Busy — wait for current request to finish")
+            return
         model = self.model_var.get().strip()
         prompt = self.prompt_text.get("1.0", "end").strip()
 
@@ -1830,12 +1868,18 @@ class OllamaGUI(Window):
         self.prompt_text.mark_set("insert", "1.0")
         self.prompt_text.see("1.0")
 
+        self._busy = True
+        self._just_compressed = False
         self._last_turn_had_metrics = False
         self.tps_var.set("… tk/s")
         self.status_var.set(f"Generating with {model}...")
         self._autoname_session_from_prompt(prompt)
         session_name = self.session_var.get()
+        self._active_gen_session = session_name
+        self._active_gen_model = model
         history = list(self.session_messages.get(session_name, []))
+        last_ctx_used = int(self.session_ctx_used.get(session_name, 0))
+        ctx_limit = self._active_ctx_limit()
         self.prompt_text.focus_set()
         threading.Thread(
             target=self._generate_with_optional_search,
@@ -1848,9 +1892,224 @@ class OllamaGUI(Window):
                 history,
                 self._ctx_override,
                 self._temp_override,
+                self.auto_compress_var.get(),
+                last_ctx_used,
+                ctx_limit,
             ),
             daemon=True,
         ).start()
+
+    def _on_compact_now(self) -> None:
+        if self._busy:
+            self.status_var.set("Busy — wait for current request to finish")
+            return
+        model = self.model_var.get().strip()
+        if not model:
+            messagebox.showwarning("Model required", "Please select a model.")
+            return
+        session_name = self.session_var.get()
+        history = list(self.session_messages.get(session_name, []))
+        if len(history) < 2:
+            self.status_var.set("Nothing to compact yet (need at least 1 completed turn)")
+            return
+        self._start_background_compact(session_name, model, history, reason="manual")
+
+    def _start_background_compact(
+        self,
+        session_name: str,
+        model: str,
+        history: list[dict[str, str]],
+        reason: str = "auto",
+    ) -> None:
+        self._busy = True
+        old_ctx = int(self.session_ctx_used.get(session_name, 0))
+        keep_tail = COMPRESS_KEEP_TAIL if len(history) > COMPRESS_KEEP_TAIL else 0
+        self.status_var.set(f"Compressing context ({len(history) - keep_tail} messages)...")
+        threading.Thread(
+            target=self._compact_only_thread,
+            args=(self.api_base, model, session_name, history, self._ctx_override, old_ctx, keep_tail, reason),
+            daemon=True,
+        ).start()
+
+    def _compress_messages_sync(
+        self,
+        api_base: str,
+        model: str,
+        history: list[dict[str, str]],
+        num_ctx: int | None,
+        keep_tail: int,
+    ) -> tuple[list[dict[str, str]], int, int] | None:
+        """Summarize older messages using Ollama and return (new_history, est_tokens, summarized_count)."""
+        if not history:
+            return None
+        if keep_tail > 0 and len(history) > keep_tail:
+            to_summarize = history[:-keep_tail]
+            tail = history[-keep_tail:]
+        else:
+            to_summarize = list(history)
+            tail = []
+
+        if not to_summarize:
+            return None
+
+        parts: list[str] = []
+        for msg in to_summarize:
+            role = msg.get("role", "user")
+            content = str(msg.get("content", "")).strip()
+            if not content:
+                continue
+            if role == "system":
+                parts.append(f"[Prior Summary]\n{content}")
+            elif role == "user":
+                parts.append(f"User: {content}")
+            else:
+                parts.append(f"Assistant: {content}")
+
+        transcript = "\n\n".join(parts)
+        if not transcript.strip():
+            return None
+
+        # Guard against sending a transcript larger than the active context window
+        max_chars = int((num_ctx or self._model_serving_ctx or 8192) * 3.0)
+        if len(transcript) > max_chars:
+            transcript = transcript[-max_chars:]
+
+        sys_prompt = (
+            "You are a precise conversation compactor. Summarize the conversation below into a dense, "
+            "structured memory recap so the assistant can seamlessly continue without losing important context.\n"
+            "Preserve: user goals, preferences, constraints, key facts/decisions, exact filenames/commands/code "
+            "details, numbers, and any open threads. Omit filler and pleasantries. Be concise."
+        )
+        req_messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"Summarize this conversation history:\n\n{transcript}"},
+        ]
+
+        def _call(disable_think: bool) -> tuple[str, int]:
+            payload: dict[str, object] = {
+                "model": model,
+                "messages": req_messages,
+                "stream": False,
+                "options": {
+                    "temperature": 0.2,
+                    **({"num_ctx": num_ctx} if num_ctx is not None else {}),
+                },
+            }
+            if disable_think:
+                payload["think"] = False
+            req = request.Request(
+                f"{api_base}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with request.urlopen(req, timeout=600) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            msg = data.get("message") or {}
+            summary = str(msg.get("content") or "").strip()
+            eval_count = int(data.get("eval_count") or 0)
+            return summary, eval_count
+
+        summary_text = ""
+        summary_tokens = 0
+        try:
+            summary_text, summary_tokens = _call(disable_think=True)
+            if not summary_text:
+                summary_text, summary_tokens = _call(disable_think=False)
+        except Exception:
+            try:
+                summary_text, summary_tokens = _call(disable_think=False)
+            except Exception:
+                return None
+
+        if not summary_text:
+            return None
+
+        summary_msg = {
+            "role": "system",
+            "content": f"Summary of earlier conversation in this session:\n\n{summary_text}",
+        }
+        new_history = [summary_msg, *tail]
+        if summary_tokens <= 0:
+            summary_tokens = max(1, len(summary_text) // 4)
+        tail_tokens = sum(max(1, len(str(m.get("content", ""))) // 4) for m in tail)
+        est_tokens = summary_tokens + tail_tokens
+        return new_history, est_tokens, len(to_summarize)
+
+    def _compact_only_thread(
+        self,
+        api_base: str,
+        model: str,
+        session_name: str,
+        history: list[dict[str, str]],
+        num_ctx: int | None,
+        old_ctx: int,
+        keep_tail: int,
+        reason: str,
+    ) -> None:
+        result = self._compress_messages_sync(api_base, model, history, num_ctx, keep_tail)
+        if result is None:
+            self._send_to_queue("compact_done", {"ok": False, "reason": reason})
+            return
+        new_history, est_tokens, summarized_count = result
+        self._send_to_queue(
+            "compressed",
+            {
+                "session": session_name,
+                "new_history": new_history,
+                "old_ctx": old_ctx,
+                "new_ctx": est_tokens,
+                "summarized_count": summarized_count,
+                "reason": reason,
+            },
+        )
+        self._send_to_queue(
+            "compact_done",
+            {
+                "ok": True,
+                "old_ctx": old_ctx,
+                "new_ctx": est_tokens,
+                "summarized_count": summarized_count,
+                "reason": reason,
+            },
+        )
+
+    def _on_compressed(self, info: object) -> None:
+        if not isinstance(info, dict):
+            return
+        session = str(info.get("session", ""))
+        new_history = info.get("new_history")
+        old_ctx = int(info.get("old_ctx", 0))
+        new_ctx = int(info.get("new_ctx", 0))
+        summarized_count = int(info.get("summarized_count", 0))
+        reason = str(info.get("reason", "auto"))
+
+        if session and session in self.sessions and isinstance(new_history, list):
+            self._just_compressed = True
+            self.session_messages[session] = new_history
+            self.session_ctx_used[session] = new_ctx
+            label = "Auto-compressed" if reason == "auto" else "Compressed"
+            tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
+            notice = f"\n\n[compressed] {label} {summarized_count} earlier messages ({tok_note})\n"
+            existing = self.sessions.get(session, "")
+            self.sessions[session] = existing + notice
+            if session == self.session_var.get():
+                self._schedule_render(immediate=True, scroll_to_end=True)
+                self._update_ctx_display()
+            self._save_config()
+
+    def _on_compact_finished(self, info: object) -> None:
+        self._busy = False
+        if not isinstance(info, dict) or not info.get("ok"):
+            self.status_var.set("Context compression failed")
+            return
+        old_ctx = int(info.get("old_ctx", 0))
+        new_ctx = int(info.get("new_ctx", 0))
+        cnt = int(info.get("summarized_count", 0))
+        reason = str(info.get("reason", "auto"))
+        prefix = "Auto-compressed" if reason == "auto" else "Compressed"
+        tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
+        self.status_var.set(f"{prefix} {cnt} messages ({tok_note})")
 
     def _generate_with_optional_search(
         self,
@@ -1862,6 +2121,9 @@ class OllamaGUI(Window):
         history: list[dict[str, str]],
         num_ctx: int | None,
         temperature: float | None,
+        auto_compress: bool,
+        last_ctx_used: int,
+        ctx_limit: int,
     ) -> None:
         combined_prompt = prompt
         if use_search:
@@ -1879,6 +2141,34 @@ class OllamaGUI(Window):
                     self._send_to_queue("append", "\n[web] No results found; proceeding without search context.\n")
             except Exception as exc:
                 self._send_to_queue("append", f"\n[web] Search failed: {exc}\nProceeding without search context.\n")
+
+        # Proactive auto-compression if adding this prompt would cross the threshold
+        if (
+            auto_compress
+            and ctx_limit > 0
+            and len(history) >= COMPRESS_KEEP_TAIL + 2
+            and (last_ctx_used + max(1, len(combined_prompt) // 4)) >= int(ctx_limit * AUTO_COMPRESS_THRESHOLD)
+        ):
+            self._send_to_queue(
+                "status",
+                f"Context near limit — auto-compressing {len(history) - COMPRESS_KEEP_TAIL} earlier messages...",
+            )
+            comp = self._compress_messages_sync(api_base, model, history, num_ctx, COMPRESS_KEEP_TAIL)
+            if comp is not None:
+                history, est_tokens, summarized_count = comp
+                self._just_compressed = True
+                self._send_to_queue(
+                    "compressed",
+                    {
+                        "session": session_name,
+                        "new_history": history,
+                        "old_ctx": last_ctx_used,
+                        "new_ctx": est_tokens,
+                        "summarized_count": summarized_count,
+                        "reason": "auto",
+                    },
+                )
+                self._send_to_queue("status", f"Generating with {model}...")
 
         self._send_to_queue("append", f"\n\n[model: {model}]\n> {combined_prompt}\n\n")
 
@@ -2215,6 +2505,12 @@ class OllamaGUI(Window):
                 i += 1
                 continue
 
+            # Context compression notice
+            if not in_thinking and stripped.startswith("[compressed]"):
+                t.insert("end", stripped.replace("[compressed]", "⚡", 1).strip() + "\n", ("md_compressed",))
+                i += 1
+                continue
+
             # Turn header: [model: ...] followed by > user prompt
             if not in_thinking and stripped.startswith("[model:") and stripped.endswith("]"):
                 t.insert("end", stripped + "\n", ("md_model_hdr",))
@@ -2394,13 +2690,32 @@ class OllamaGUI(Window):
         self._save_config()
 
     def _on_generation_finished(self, error_obj: object) -> None:
+        self._busy = False
         # Flush final Markdown render immediately on completion
         self._schedule_render(immediate=True)
+        self._trigger_ps_poll()
         if error_obj:
             self.tps_var.set("-- tk/s")
             self.status_var.set("Generation failed")
-        elif not self._last_turn_had_metrics:
+            return
+        if not self._last_turn_had_metrics:
             self.status_var.set("Generation complete")
+
+        # Post-turn auto-compression if this turn pushed context >= threshold
+        session = getattr(self, "_active_gen_session", "") or self.session_var.get()
+        limit = self._active_ctx_limit()
+        used = int(self.session_ctx_used.get(session, 0))
+        msgs = list(self.session_messages.get(session, []))
+        model = getattr(self, "_active_gen_model", "") or self.model_var.get().strip()
+        if (
+            self.auto_compress_var.get()
+            and not self._just_compressed
+            and model
+            and limit > 0
+            and used >= int(limit * AUTO_COMPRESS_THRESHOLD)
+            and len(msgs) >= COMPRESS_KEEP_TAIL + 2
+        ):
+            self._start_background_compact(session, model, msgs, reason="auto")
 
     def _parse_ddg_results(self, html: str) -> list[tuple[str, str]]:
         items: list[tuple[str, str]] = []
@@ -2486,6 +2801,7 @@ class OllamaGUI(Window):
                 if isinstance(saved_temp_override, (int, float)):
                     self._temp_override = float(saved_temp_override)
                     self.temp_var.set(f"{self._temp_override:g}")
+                self.auto_compress_var.set(bool(data.get("auto_compress", True)))
             except Exception:
                 self.api_base = DEFAULT_API_BASE
                 self.sessions = {}
@@ -2513,6 +2829,7 @@ class OllamaGUI(Window):
             "pane_positions": self._pane_positions,
             "ctx_override": self._ctx_override,
             "temp_override": self._temp_override,
+            "auto_compress": self.auto_compress_var.get(),
         }
         try:
             CONFIG_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
