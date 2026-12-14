@@ -4,7 +4,7 @@ Simple native desktop UI for the local Ollama server using Tkinter (built into P
 
 User-local patched override (~/.local/bin/ollama-gui) featuring:
 - HiDPI scaling, system font matching, configurable font size, and Ctrl++/Ctrl+-/Ctrl+0 zoom
-- Markdown rendering in the Response area (headings, bold/italic, lists, tables, code blocks, links)
+- CommonMark + GFM + LaTeX Markdown AST rendering (`markdown-it-py`) in the Response area
 - Hyprland/XWayland-safe dropdowns (mouse + full keyboard nav: Ctrl+M / Ctrl+K / Ctrl+T / Ctrl+L)
 - Live tk/s speed and context consumption telemetry (with num_ctx & temperature controls)
 - Multi-turn /api/chat sessions with drag/arrow reordering (top session = default)
@@ -30,6 +30,11 @@ from urllib import error, parse, request
 
 import ttkbootstrap as ttk
 from ttkbootstrap.window import Window
+
+try:
+    from markdown_it import MarkdownIt
+except ImportError:
+    MarkdownIt = None
 
 
 DEFAULT_API_BASE = "http://localhost:11434"
@@ -848,46 +853,355 @@ def _latex_to_unicode(expr: str) -> str:
     return s
 
 
-_INLINE_LATEX_CMD_RE = re.compile(
-    r"(\\\([^\n]*?\\[A-Za-z][^\n]*?\\\))"
-    r"|(\$\s*\\[A-Za-z][^$\n]*?\$)"
-)
+# ---------------------------
+# CommonMark + GFM + LaTeX math AST parser (markdown-it-py)
+# ---------------------------
 
-_INLINE_LATEX_ANY_RE = re.compile(
-    r"(\\\([^\n]+?\\\))"
-    r"|(\$\$[^\n]+?\$\$)"
-    r"|(\$\s*\\[A-Za-z][^$\n]*?\$)"
-    r"|(\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9]))"
-)
+_BR_TAG_RE = re.compile(r"^<br\s*/?>$", flags=re.IGNORECASE)
+_ALERT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$", flags=re.IGNORECASE)
+_LATEX_CMD_START_RE = re.compile(r"^\s*\\[A-Za-z]")
 
 
-def _convert_latex_in_str(text: str, commands_only: bool = False) -> str:
-    """Convert inline LaTeX math spans inside a string to Unicode."""
-    pat = _INLINE_LATEX_CMD_RE if commands_only else _INLINE_LATEX_ANY_RE
-
-    def _repl(m: re.Match[str]) -> str:
-        tok = m.group(0)
-        if tok.startswith("\\(") or tok.startswith("$$"):
-            return _latex_to_unicode(tok[2:-2])
-        return _latex_to_unicode(tok[1:-1])
-
-    return pat.sub(_repl, text)
+def _is_backslash_escaped(src: str, idx: int) -> bool:
+    bs = 0
+    k = idx - 1
+    while k >= 0 and src[k] == "\\":
+        bs += 1
+        k -= 1
+    return (bs % 2) == 1
 
 
-_INLINE_MD_RE = re.compile(
-    r"(`[^`\n]+`)"                                         # 1: inline code
-    r"|(\\\([^\n]+?\\\))"                                  # 2: \(...\) inline LaTeX
-    r"|(\$\$[^\n]+?\$\$)"                                  # 3: $$...$$ inline LaTeX
-    r"|(\$\s*\\[A-Za-z][^$\n]*?\$"                         # 4: $ \cmd $ or $...$ inline LaTeX
-    r"|\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9]))"
-    r"|(\[[^\]\n]+\]\([^\)\n]+\))"                         # 5: [text](url)
-    r"|(\*\*\*[^*\n]+?\*\*\*)"                             # 6: ***bold italic***
-    r"|(\*\*[^*\n]+?\*\*)"                                 # 7: **bold**
-    r"|(__[^_\n]+?__)"                                     # 8: __bold__
-    r"|(~~[^~\n]+?~~)"                                     # 9: ~~strike~~
-    r"|(\*[^*\s][^*\n]*?\*|\*[^*\s]\*)"                    # 10: *italic*
-    r"|((?<![A-Za-z0-9_])_[^_\s][^_\n]*?_(?![A-Za-z0-9_]))"  # 11: _italic_
-)
+def _md_math_block_rule(state: object, start_line: int, end_line: int, silent: bool) -> bool:
+    """markdown-it-py block rule for $$...$$ and \\[...\\] display math."""
+    if state.sCount[start_line] - state.blkIndent >= 4:
+        return False
+    pos = state.bMarks[start_line] + state.tShift[start_line]
+    maximum = state.eMarks[start_line]
+    first_line = state.src[pos:maximum].strip()
+
+    if first_line.startswith("$$"):
+        open_d, close_d = "$$", "$$"
+    elif first_line.startswith("\\["):
+        open_d, close_d = "\\[", "\\]"
+    else:
+        return False
+
+    # Single-line display math: $$ ... $$ or \[ ... \]
+    if len(first_line) > 4 and first_line.endswith(close_d):
+        if not silent:
+            tok = state.push("math_block", "math", 0)
+            tok.block = True
+            tok.content = first_line[2:-2].strip()
+            tok.map = [start_line, start_line + 1]
+        state.line = start_line + 1
+        return True
+
+    # Multi-line display math
+    lines_buf: list[str] = []
+    first_rest = first_line[2:].strip()
+    if first_rest:
+        lines_buf.append(first_rest)
+
+    next_line = start_line + 1
+    found_close = False
+    while next_line < end_line:
+        p = state.bMarks[next_line] + state.tShift[next_line]
+        m = state.eMarks[next_line]
+        raw_cur = state.src[p:m]
+        cur = raw_cur.strip()
+        if cur == close_d:
+            found_close = True
+            next_line += 1
+            break
+        if cur.endswith(close_d) and not cur.endswith("\\" + close_d):
+            before = cur[:-2].strip()
+            if before:
+                lines_buf.append(before)
+            found_close = True
+            next_line += 1
+            break
+        lines_buf.append(raw_cur)
+        next_line += 1
+
+    if not found_close and first_line != open_d:
+        return False
+
+    if not silent:
+        tok = state.push("math_block", "math", 0)
+        tok.block = True
+        tok.content = "\n".join(lines_buf)
+        tok.map = [start_line, next_line]
+    state.line = next_line
+    return True
+
+
+def _md_math_inline_rule(state: object, silent: bool) -> bool:
+    """markdown-it-py inline rule for \\(...\\), $$...$$, and $...$ math."""
+    pos = state.pos
+    pos_max = state.posMax
+    src = state.src
+
+    # \( ... \) inline LaTeX
+    if src.startswith("\\(", pos):
+        idx = pos + 2
+        while idx < pos_max:
+            found = src.find("\\)", idx, pos_max)
+            if found == -1:
+                return False
+            if not _is_backslash_escaped(src, found):
+                inner = src[pos + 2 : found]
+                if inner.strip():
+                    if not silent:
+                        tok = state.push("math_inline", "math", 0)
+                        tok.content = inner
+                    state.pos = found + 2
+                    return True
+                return False
+            idx = found + 2
+        return False
+
+    if src[pos] != "$":
+        return False
+
+    # $$ ... $$ inline LaTeX
+    if pos + 1 < pos_max and src[pos + 1] == "$":
+        idx = pos + 2
+        while idx < pos_max:
+            found = src.find("$$", idx, pos_max)
+            if found == -1:
+                return False
+            if "\n" in src[pos + 2 : found]:
+                return False
+            if not _is_backslash_escaped(src, found):
+                inner = src[pos + 2 : found]
+                if inner.strip():
+                    if not silent:
+                        tok = state.push("math_inline", "math", 0)
+                        tok.content = inner
+                    state.pos = found + 2
+                    return True
+                return False
+            idx = found + 2
+        return False
+
+    # Single $ ... $ inline LaTeX (currency-safe: ignores "$5 and $10", "$5-$10")
+    idx = pos + 1
+    while idx < pos_max:
+        ch = src[idx]
+        if ch == "\n":
+            return False
+        if ch == "$" and not _is_backslash_escaped(src, idx):
+            if idx + 1 < pos_max and src[idx + 1] == "$":
+                return False
+            inner = src[pos + 1 : idx]
+            if not inner.strip():
+                return False
+            if not _LATEX_CMD_START_RE.match(inner):
+                if inner[0].isspace() or inner[-1].isspace():
+                    return False
+                if idx + 1 < pos_max and src[idx + 1].isdigit():
+                    return False
+            if not silent:
+                tok = state.push("math_inline", "math", 0)
+                tok.content = inner
+            state.pos = idx + 1
+            return True
+        idx += 1
+    return False
+
+
+def _create_md_parser() -> object | None:
+    if MarkdownIt is None:
+        return None
+    md = MarkdownIt("commonmark").enable(["table", "strikethrough"])
+    md.block.ruler.after(
+        "blockquote",
+        "math_block",
+        _md_math_block_rule,
+        {"alt": ["paragraph", "reference", "blockquote", "list"]},
+    )
+    md.inline.ruler.before("escape", "math_inline", _md_math_inline_rule)
+    return md
+
+
+_MD_PARSER = _create_md_parser()
+
+
+def _flatten_inline_tokens(children: list[object] | None) -> list[tuple[str, dict[str, object]]]:
+    """Flatten a markdown-it-py inline token list into styled (text, style) spans."""
+    if not children:
+        return []
+    spans: list[tuple[str, dict[str, object]]] = []
+    bold = 0
+    italic = 0
+    strike = 0
+    link_href: str | None = None
+
+    def _style(**extra: object) -> dict[str, object]:
+        st: dict[str, object] = {
+            "bold": bold > 0,
+            "italic": italic > 0,
+            "strike": strike > 0,
+            "code": False,
+            "math": False,
+            "link": link_href,
+        }
+        st.update(extra)
+        return st
+
+    for tok in children:
+        ttype = tok.type
+        if ttype == "strong_open":
+            bold += 1
+        elif ttype == "strong_close":
+            bold = max(0, bold - 1)
+        elif ttype == "em_open":
+            italic += 1
+        elif ttype == "em_close":
+            italic = max(0, italic - 1)
+        elif ttype == "s_open":
+            strike += 1
+        elif ttype == "s_close":
+            strike = max(0, strike - 1)
+        elif ttype == "link_open":
+            href = tok.attrs.get("href", "") if isinstance(tok.attrs, dict) else ""
+            link_href = str(href) if href else None
+        elif ttype == "link_close":
+            link_href = None
+        elif ttype == "text":
+            if tok.content:
+                spans.append((tok.content, _style()))
+        elif ttype == "code_inline":
+            if tok.content:
+                spans.append((tok.content, _style(code=True)))
+        elif ttype == "math_inline":
+            rendered = _latex_to_unicode(tok.content)
+            if rendered:
+                spans.append((rendered, _style(math=True)))
+        elif ttype in ("softbreak", "hardbreak"):
+            spans.append(("\n", _style(is_break=True)))
+        elif ttype == "html_inline":
+            if _BR_TAG_RE.match(tok.content.strip()):
+                spans.append(("\n", _style(is_break=True)))
+            elif tok.content:
+                spans.append((tok.content, _style()))
+        elif ttype == "image":
+            alt = tok.content or (tok.attrs.get("alt", "") if isinstance(tok.attrs, dict) else "") or "image"
+            src_url = tok.attrs.get("src", "") if isinstance(tok.attrs, dict) else ""
+            spans.append((str(alt), _style(link=str(src_url) if src_url else link_href)))
+        elif tok.content:
+            spans.append((tok.content, _style()))
+
+    return spans
+
+
+def _split_transcript_segments(content: str) -> list[tuple[str, str]]:
+    """Split a session transcript into UI control markers and CommonMark/thinking chunks.
+
+    Respects fenced code blocks so literal markers inside model code examples are never
+    misinterpreted as UI markers.
+    """
+    lines = content.splitlines()
+    n = len(lines)
+    i = 0
+    segments: list[tuple[str, str]] = []
+    buf: list[str] = []
+    in_thinking = False
+    expect_user_prompt = False
+    fence_char = ""
+    fence_len = 0
+
+    def _flush() -> None:
+        if buf:
+            text = "\n".join(buf)
+            if text.strip():
+                segments.append(("thinking_md" if in_thinking else "md", text))
+            buf.clear()
+
+    def _update_fence(raw_line: str) -> None:
+        nonlocal fence_char, fence_len
+        # Strip optional blockquote prefixes so fenced code inside quotes is tracked too
+        s = re.sub(r"^\s*(?:>\s?)*", "", raw_line)
+        fm = re.match(r"^\s{0,3}(`{3,}|~{3,})", s)
+        if not fm:
+            return
+        run = fm.group(1)
+        ch = run[0]
+        if not fence_char:
+            # CommonMark: backtick fence info string cannot contain backticks
+            rest = s[fm.end():]
+            if ch == "`" and "`" in rest:
+                return
+            fence_char = ch
+            fence_len = len(run)
+        elif ch == fence_char and len(run) >= fence_len and not s[fm.end():].strip():
+            fence_char = ""
+            fence_len = 0
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if not fence_char:
+            if stripped == "[thinking]":
+                _flush()
+                in_thinking = True
+                expect_user_prompt = False
+                segments.append(("thinking_start", ""))
+                i += 1
+                continue
+            if stripped == "[/thinking]":
+                _flush()
+                in_thinking = False
+                expect_user_prompt = False
+                segments.append(("thinking_end", ""))
+                i += 1
+                continue
+
+            if not in_thinking:
+                if stripped.startswith("[error]"):
+                    _flush()
+                    expect_user_prompt = False
+                    segments.append(("error", line))
+                    i += 1
+                    continue
+                if stripped.startswith("[compressed]"):
+                    _flush()
+                    expect_user_prompt = False
+                    segments.append(("compressed", stripped))
+                    i += 1
+                    continue
+                if stripped.startswith("[stopped]"):
+                    _flush()
+                    expect_user_prompt = False
+                    segments.append(("stopped", stripped))
+                    i += 1
+                    continue
+                if stripped.startswith("[model:") and stripped.endswith("]"):
+                    _flush()
+                    segments.append(("model_hdr", stripped))
+                    expect_user_prompt = True
+                    i += 1
+                    continue
+                if expect_user_prompt and line.startswith("> "):
+                    _flush()
+                    prompt_lines = [line[2:]]
+                    i += 1
+                    while i < n and lines[i].strip() != "":
+                        prompt_lines.append(lines[i])
+                        i += 1
+                    segments.append(("user_prompt", "\n".join(prompt_lines)))
+                    expect_user_prompt = False
+                    continue
+                if stripped != "":
+                    expect_user_prompt = False
+
+        _update_fence(line)
+        buf.append(line)
+        i += 1
+
+    _flush()
+    return segments
 
 
 class OllamaGUI(Window):
@@ -3169,77 +3483,36 @@ class OllamaGUI(Window):
         self._save_config()
 
     # ---------------------------
-    # Markdown rendering
+    # Markdown rendering (markdown-it-py AST)
     # ---------------------------
 
-    @staticmethod
-    def _md_visible_len(text: str) -> int:
-        def _repl(m: re.Match[str]) -> str:
-            tok = m.group(0)
-            if m.group(1):
-                return _convert_latex_in_str(tok[1:-1], commands_only=True)
-            if m.group(2) or m.group(3):
-                return _latex_to_unicode(tok[2:-2])
-            if m.group(4):
-                return _latex_to_unicode(tok[1:-1])
-            if m.group(5):
-                lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
-                return lm.group(1) if lm else tok
-            if m.group(6):
-                return _convert_latex_in_str(tok[3:-3])
-            if m.group(7) or m.group(8) or m.group(9):
-                return _convert_latex_in_str(tok[2:-2])
-            if m.group(10) or m.group(11):
-                return _convert_latex_in_str(tok[1:-1])
-            return tok
+    def _make_link_tag(self, url: str) -> str:
+        t = self.output_text
+        self._link_counter += 1
+        link_tag = f"md_link_{self._link_counter}"
+        t.tag_configure(link_tag, foreground=self._theme["accent"], underline=True)
+        t.tag_bind(
+            link_tag,
+            "<ButtonRelease-1>",
+            lambda _e, u=url: None if t.tag_ranges("sel") else webbrowser.open(u),
+        )
+        t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+        t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+        return link_tag
 
-        return len(_INLINE_MD_RE.sub(_repl, text))
-
-    @staticmethod
-    def _split_table_row(line: str) -> list[str]:
-        """Split a Markdown table row on unescaped pipes outside inline code spans."""
-        s = line.strip()
-        if s.startswith("|"):
-            s = s[1:]
-        if s.endswith("|") and not s.endswith("\\|"):
-            s = s[:-1]
-        cells: list[str] = []
-        buf: list[str] = []
-        in_code = False
-        idx = 0
-        while idx < len(s):
-            ch = s[idx]
-            if ch == "\\" and idx + 1 < len(s) and s[idx + 1] == "|":
-                buf.append("|")
-                idx += 2
-                continue
-            if ch == "`":
-                in_code = not in_code
-                buf.append(ch)
-                idx += 1
-                continue
-            if ch == "|" and not in_code:
-                cells.append("".join(buf).strip())
-                buf = []
-                idx += 1
-                continue
-            buf.append(ch)
-            idx += 1
-        cells.append("".join(buf).strip())
-        return cells
-
-    def _insert_inline_markdown(
+    def _emit_inline_spans(
         self,
-        text: str,
+        spans: list[tuple[str, dict[str, object]]],
         base_tags: tuple[str, ...],
         thinking: bool = False,
         monospace: bool = False,
         table_header: bool = False,
-        in_quote: bool = False,
+        in_heading: bool = False,
     ) -> None:
         t = self.output_text
         if monospace:
             code_tag = "md_table_code"
+            code_bold_tag = "md_table_code"
             bold_tag = "md_table_hdr_bold" if table_header else "md_table_bold"
             italic_tag = "md_table_italic"
             bi_tag = "md_table_hdr_bold" if table_header else "md_table_bold_italic"
@@ -3247,6 +3520,7 @@ class OllamaGUI(Window):
             link_base = "md_table_link"
         elif thinking:
             code_tag = "md_think_code"
+            code_bold_tag = "md_think_code"
             bold_tag = "md_think_bold"
             italic_tag = "md_think_italic"
             bi_tag = "md_think_bold"
@@ -3254,65 +3528,450 @@ class OllamaGUI(Window):
             link_base = "md_link"
         else:
             code_tag = "md_inline_code"
+            code_bold_tag = "md_inline_code_bold"
             bold_tag = "md_bold"
             italic_tag = "md_italic"
             bi_tag = "md_bold_italic"
             strike_tag = "md_strike"
             link_base = "md_link"
 
-        pos = 0
-        for m in _INLINE_MD_RE.finditer(text):
-            if m.start() > pos:
-                t.insert("end", text[pos:m.start()], base_tags)
-            tok = m.group(0)
-            if m.group(1):  # `inline code`
-                inner_code = _convert_latex_in_str(tok[1:-1], commands_only=True)
-                if in_quote and "**" in inner_code:
-                    # Models often quote prompts in `... **emphasis** ...` inside blockquotes.
-                    cpos = 0
-                    for bm in re.finditer(r"\*\*([^*\s](?:[^*\n]*?[^*\s])?)\*\*", inner_code):
-                        if bm.start() > cpos:
-                            t.insert("end", inner_code[cpos:bm.start()], base_tags + (code_tag,))
-                        t.insert("end", bm.group(1), base_tags + ("md_inline_code_bold",))
-                        cpos = bm.end()
-                    if cpos < len(inner_code):
-                        t.insert("end", inner_code[cpos:], base_tags + (code_tag,))
+        link_tag_cache: dict[str, str] = {}
+
+        for text, st in spans:
+            if not text:
+                continue
+            extra: list[str] = []
+            is_bold = bool(st.get("bold"))
+            is_italic = bool(st.get("italic"))
+            is_strike = bool(st.get("strike"))
+            is_code = bool(st.get("code"))
+            is_math = bool(st.get("math"))
+            href = st.get("link")
+
+            if is_code:
+                extra.append(code_bold_tag if is_bold else code_tag)
+            elif is_math:
+                if not monospace and not in_heading:
+                    if is_bold and is_italic:
+                        extra.append(bi_tag)
+                    elif is_bold:
+                        extra.append(bold_tag)
+                    elif is_italic:
+                        extra.append(italic_tag)
+                    else:
+                        extra.append("md_math")
+            elif not in_heading:
+                if is_bold and is_italic:
+                    extra.append(bi_tag)
+                elif is_bold:
+                    extra.append(bold_tag)
+                elif is_italic:
+                    extra.append(italic_tag)
+            elif is_italic:
+                extra.append(italic_tag)
+
+            if is_strike:
+                extra.append(strike_tag)
+
+            if isinstance(href, str) and href:
+                ltag = link_tag_cache.get(href)
+                if ltag is None:
+                    ltag = self._make_link_tag(href)
+                    link_tag_cache[href] = ltag
+                extra.extend((link_base, ltag))
+
+            t.insert("end", text, base_tags + tuple(extra))
+
+    @staticmethod
+    def _split_spans_into_lines(
+        spans: list[tuple[str, dict[str, object]]],
+    ) -> list[list[tuple[str, dict[str, object]]]]:
+        """Split flattened inline spans on line breaks (<br> / hardbreak) for multi-line table cells."""
+        lines: list[list[tuple[str, dict[str, object]]]] = [[]]
+        for text, st in spans:
+            if "\n" not in text:
+                lines[-1].append((text, st))
+                continue
+            parts = text.split("\n")
+            for idx, part in enumerate(parts):
+                if idx > 0:
+                    lines.append([])
+                if part:
+                    lines[-1].append((part, st))
+
+        # Trim leading/trailing spaces on each visual sub-line so columns align crisply
+        cleaned: list[list[tuple[str, dict[str, object]]]] = []
+        for row_spans in lines:
+            row_copy = list(row_spans)
+            while row_copy:
+                txt, st = row_copy[0]
+                if st.get("code"):
+                    break
+                trimmed = txt.lstrip()
+                if trimmed:
+                    row_copy[0] = (trimmed, st)
+                    break
+                row_copy.pop(0)
+            while row_copy:
+                txt, st = row_copy[-1]
+                if st.get("code"):
+                    break
+                trimmed = txt.rstrip()
+                if trimmed:
+                    row_copy[-1] = (trimmed, st)
+                    break
+                row_copy.pop()
+            cleaned.append(row_copy)
+        return cleaned
+
+    def _render_md_table(self, tokens: list[object], start_idx: int, thinking: bool = False) -> int:
+        """Consume a table_open..table_close token slice and render an aligned monospace table."""
+        t = self.output_text
+        i = start_idx + 1
+        n = len(tokens)
+        in_thead = False
+        header_rows: list[list[list[list[tuple[str, dict[str, object]]]]]] = []
+        body_rows: list[list[list[list[tuple[str, dict[str, object]]]]]] = []
+        alignments: list[str] = []
+        current_row: list[list[list[tuple[str, dict[str, object]]]]] = []
+        current_cell_spans: list[tuple[str, dict[str, object]]] = []
+        in_cell = False
+
+        while i < n:
+            tok = tokens[i]
+            ttype = tok.type
+            if ttype == "table_close":
+                i += 1
+                break
+            if ttype == "thead_open":
+                in_thead = True
+            elif ttype == "thead_close":
+                in_thead = False
+            elif ttype == "tr_open":
+                current_row = []
+            elif ttype == "tr_close":
+                if in_thead:
+                    header_rows.append(current_row)
                 else:
-                    t.insert("end", inner_code, base_tags + (code_tag,))
-            elif m.group(2) or m.group(3):  # \(...\) or $$...$$ inline LaTeX
-                rendered = _latex_to_unicode(tok[2:-2])
-                t.insert("end", rendered, base_tags if monospace else base_tags + ("md_math",))
-            elif m.group(4):  # $...$ inline LaTeX
-                rendered = _latex_to_unicode(tok[1:-1])
-                t.insert("end", rendered, base_tags if monospace else base_tags + ("md_math",))
-            elif m.group(5):  # [label](url)
-                lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
-                if lm:
-                    label, url = lm.group(1), lm.group(2)
-                    self._link_counter += 1
-                    link_tag = f"md_link_{self._link_counter}"
-                    t.tag_configure(link_tag, foreground=self._theme["accent"], underline=True)
-                    t.tag_bind(
-                        link_tag,
-                        "<ButtonRelease-1>",
-                        lambda _e, u=url: None if t.tag_ranges("sel") else webbrowser.open(u),
-                    )
-                    t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
-                    t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
-                    t.insert("end", label, base_tags + (link_base, link_tag))
+                    body_rows.append(current_row)
+            elif ttype in ("th_open", "td_open"):
+                in_cell = True
+                current_cell_spans = []
+                if in_thead:
+                    style = str(tok.attrs.get("style", "")) if isinstance(tok.attrs, dict) else ""
+                    if "right" in style:
+                        alignments.append("right")
+                    elif "center" in style:
+                        alignments.append("center")
+                    else:
+                        alignments.append("left")
+            elif ttype in ("th_close", "td_close"):
+                current_row.append(self._split_spans_into_lines(current_cell_spans))
+                in_cell = False
+            elif ttype == "inline" and in_cell:
+                current_cell_spans.extend(_flatten_inline_tokens(tok.children))
+            i += 1
+
+        all_rows = header_rows + body_rows
+        if not all_rows:
+            return i
+
+        ncols = max((len(r) for r in all_rows), default=0)
+        if ncols == 0:
+            return i
+        while len(alignments) < ncols:
+            alignments.append("left")
+
+        widths = [1] * ncols
+        for row in all_rows:
+            for c_idx in range(min(ncols, len(row))):
+                for sub_spans in row[c_idx]:
+                    vis_len = sum(len(txt) for txt, _ in sub_spans)
+                    widths[c_idx] = max(widths[c_idx], vis_len)
+
+        def _emit_row(
+            row: list[list[list[tuple[str, dict[str, object]]]]],
+            row_tag: str,
+            is_header: bool,
+        ) -> None:
+            height = max((len(row[c]) if c < len(row) else 1 for c in range(ncols)), default=1)
+            for sub_i in range(height):
+                for c_idx in range(ncols):
+                    if c_idx > 0:
+                        t.insert("end", " │ ", (row_tag,))
+                    cell_subs = row[c_idx] if c_idx < len(row) else []
+                    sub_spans = cell_subs[sub_i] if sub_i < len(cell_subs) else []
+                    vis_len = sum(len(txt) for txt, _ in sub_spans)
+                    pad = max(0, widths[c_idx] - vis_len)
+                    align = alignments[c_idx]
+                    if align == "right":
+                        left_pad, right_pad = pad, 0
+                    elif align == "center":
+                        left_pad = pad // 2
+                        right_pad = pad - left_pad
+                    else:
+                        left_pad, right_pad = 0, pad
+                    if left_pad > 0:
+                        t.insert("end", " " * left_pad, (row_tag,))
+                    if sub_spans:
+                        self._emit_inline_spans(
+                            sub_spans,
+                            (row_tag,),
+                            thinking=thinking,
+                            monospace=True,
+                            table_header=is_header,
+                        )
+                    if right_pad > 0:
+                        t.insert("end", " " * right_pad, (row_tag,))
+                t.insert("end", "\n", (row_tag,))
+
+        for hrow in header_rows:
+            _emit_row(hrow, "md_table_hdr", is_header=True)
+        if header_rows:
+            t.insert("end", "─┼─".join("─" * w for w in widths) + "\n", ("md_table_row",))
+        for brow in body_rows:
+            _emit_row(brow, "md_table_row", is_header=False)
+        return i
+
+    def _render_md_ast(self, md_text: str, thinking: bool = False) -> None:
+        """Render a CommonMark + GFM + LaTeX Markdown chunk using markdown-it-py's token AST."""
+        t = self.output_text
+        body_tag = "md_think_body" if thinking else "md_body"
+        qtag = "md_think_body" if thinking else "md_quote"
+        bullet_tag = "md_think_bullet" if thinking else "md_bullet"
+
+        if _MD_PARSER is None:
+            t.insert("end", md_text + ("\n" if not md_text.endswith("\n") else ""), (body_tag,))
+            return
+
+        tokens = _MD_PARSER.parse(md_text)
+        n = len(tokens)
+        i = 0
+        quote_depth = 0
+        list_stack: list[dict[str, object]] = []
+        pending_list_prefix: tuple[str, int] | None = None
+        first_block_in_quote = False
+        need_block_gap = False
+
+        def _maybe_gap() -> None:
+            nonlocal need_block_gap
+            if not need_block_gap:
+                return
+            need_block_gap = False
+            if quote_depth > 0:
+                t.insert("end", "\n", (qtag,))
+            elif not list_stack:
+                t.insert("end", "\n", (body_tag,))
+
+        while i < n:
+            tok = tokens[i]
+            ttype = tok.type
+
+            if ttype == "blockquote_open":
+                if quote_depth == 0:
+                    _maybe_gap()
+                quote_depth += 1
+                first_block_in_quote = True
+                i += 1
+                continue
+
+            if ttype == "blockquote_close":
+                quote_depth = max(0, quote_depth - 1)
+                first_block_in_quote = False
+                if quote_depth == 0:
+                    need_block_gap = True
+                i += 1
+                continue
+
+            if ttype == "bullet_list_open":
+                if not list_stack:
+                    _maybe_gap()
+                list_stack.append({"kind": "bullet", "num": 1})
+                first_block_in_quote = False
+                i += 1
+                continue
+
+            if ttype == "ordered_list_open":
+                if not list_stack:
+                    _maybe_gap()
+                start_val = 1
+                if isinstance(tok.attrs, dict) and "start" in tok.attrs:
+                    try:
+                        start_val = int(tok.attrs["start"])
+                    except (TypeError, ValueError):
+                        start_val = 1
+                list_stack.append({"kind": "ordered", "num": start_val})
+                first_block_in_quote = False
+                i += 1
+                continue
+
+            if ttype in ("bullet_list_close", "ordered_list_close"):
+                if list_stack:
+                    list_stack.pop()
+                if not list_stack:
+                    need_block_gap = True
+                i += 1
+                continue
+
+            if ttype == "list_item_open":
+                if list_stack:
+                    top = list_stack[-1]
+                    if top["kind"] == "bullet":
+                        marker = "• "
+                    else:
+                        marker = f"{top['num']}. "
+                        top["num"] = int(top["num"]) + 1
+                    indent_lvl = min(2, max(0, len(list_stack) - 1))
+                    pending_list_prefix = (marker, indent_lvl)
+                i += 1
+                continue
+
+            if ttype == "list_item_close":
+                pending_list_prefix = None
+                i += 1
+                continue
+
+            if ttype == "heading_open":
+                _maybe_gap()
+                first_block_in_quote = False
+                try:
+                    level = min(4, max(1, int(tok.tag[1:])))
+                except (ValueError, IndexError):
+                    level = 3
+                if quote_depth > 0:
+                    htags: tuple[str, ...] = (qtag, "md_quote_hdr")
+                elif thinking:
+                    htags = ("md_think_h",)
                 else:
-                    t.insert("end", tok, base_tags)
-            elif m.group(6):  # ***bold italic***
-                t.insert("end", _convert_latex_in_str(tok[3:-3]), base_tags + (bi_tag,))
-            elif m.group(7) or m.group(8):  # **bold** / __bold__
-                t.insert("end", _convert_latex_in_str(tok[2:-2]), base_tags + (bold_tag,))
-            elif m.group(9):  # ~~strike~~
-                t.insert("end", _convert_latex_in_str(tok[2:-2]), base_tags + (strike_tag,))
-            elif m.group(10) or m.group(11):  # *italic* / _italic_
-                t.insert("end", _convert_latex_in_str(tok[1:-1]), base_tags + (italic_tag,))
-            pos = m.end()
-        if pos < len(text):
-            t.insert("end", text[pos:], base_tags)
+                    htags = (f"md_h{level}",)
+
+                i += 1
+                if i < n and tokens[i].type == "inline":
+                    spans = _flatten_inline_tokens(tokens[i].children)
+                    self._emit_inline_spans(spans, htags, thinking=thinking, in_heading=True)
+                    i += 1
+                if i < n and tokens[i].type == "heading_close":
+                    i += 1
+                t.insert("end", "\n", htags)
+                need_block_gap = False
+                continue
+
+            if ttype == "paragraph_open":
+                is_hidden = bool(tok.hidden)
+                if not is_hidden:
+                    _maybe_gap()
+
+                if quote_depth > 0:
+                    p_tags: tuple[str, ...] = (qtag,)
+                elif list_stack:
+                    indent_lvl = min(2, max(0, len(list_stack) - 1))
+                    ltag = f"md_think_list_{indent_lvl}" if thinking else f"md_list_{indent_lvl}"
+                    p_tags = (ltag,)
+                else:
+                    p_tags = (body_tag,)
+
+                if pending_list_prefix is not None:
+                    marker, indent_lvl = pending_list_prefix
+                    pending_list_prefix = None
+                    if quote_depth > 0:
+                        prefix = "  " * indent_lvl + marker
+                        t.insert("end", prefix, (qtag, bullet_tag))
+                    else:
+                        t.insert("end", marker, p_tags + (bullet_tag,))
+
+                i += 1
+                spans: list[tuple[str, dict[str, object]]] = []
+                if i < n and tokens[i].type == "inline":
+                    spans = _flatten_inline_tokens(tokens[i].children)
+                    i += 1
+                close_hidden = is_hidden
+                if i < n and tokens[i].type == "paragraph_close":
+                    close_hidden = bool(tokens[i].hidden)
+                    i += 1
+
+                # GitHub-style callout header inside blockquotes: > [!NOTE] ...
+                if quote_depth > 0 and first_block_in_quote and spans:
+                    first_txt, first_st = spans[0]
+                    if not first_st.get("code") and not first_st.get("math"):
+                        am = _ALERT_RE.match(first_txt.strip())
+                        if am:
+                            kind = am.group(1).upper()
+                            rest = (am.group(2) or "").strip()
+                            t.insert("end", kind, (qtag, "md_quote_hdr"))
+                            remaining = list(spans[1:])
+                            if rest:
+                                t.insert("end", ": ", (qtag, "md_quote_hdr"))
+                                remaining.insert(0, (rest, first_st))
+                            elif remaining and remaining[0][0] == "\n":
+                                t.insert("end", "\n", (qtag, "md_quote_hdr"))
+                                remaining.pop(0)
+                            elif remaining:
+                                t.insert("end", ": ", (qtag, "md_quote_hdr"))
+                            spans = remaining
+                first_block_in_quote = False
+
+                self._emit_inline_spans(spans, p_tags, thinking=thinking)
+                t.insert("end", "\n", p_tags)
+                need_block_gap = not close_hidden
+                continue
+
+            if ttype in ("fence", "code_block"):
+                _maybe_gap()
+                first_block_in_quote = False
+                info = (tok.info or "").strip().split()[0] if tok.info else ""
+                if info:
+                    t.insert("end", f" {info} \n", ("md_code_lang",))
+                code_body = tok.content
+                if code_body and not code_body.endswith("\n"):
+                    code_body += "\n"
+                t.insert("end", code_body, ("md_code_block",))
+                need_block_gap = True
+                i += 1
+                continue
+
+            if ttype == "math_block":
+                _maybe_gap()
+                first_block_in_quote = False
+                rendered = "\n".join(_latex_to_unicode(ml) for ml in tok.content.splitlines() if ml.strip())
+                if rendered:
+                    t.insert("end", rendered + "\n", ("md_math_block",))
+                    need_block_gap = True
+                i += 1
+                continue
+
+            if ttype == "hr":
+                _maybe_gap()
+                first_block_in_quote = False
+                if quote_depth > 0:
+                    t.insert("end", "─" * 40 + "\n", (qtag, "md_hr"))
+                else:
+                    t.insert("end", "─" * 48 + "\n", ("md_hr",))
+                need_block_gap = True
+                i += 1
+                continue
+
+            if ttype == "table_open":
+                _maybe_gap()
+                first_block_in_quote = False
+                i = self._render_md_table(tokens, i, thinking=thinking)
+                need_block_gap = True
+                continue
+
+            if ttype == "html_block":
+                first_block_in_quote = False
+                raw_html = tok.content
+                if _BR_TAG_RE.match(raw_html.strip()):
+                    t.insert("end", "\n", (qtag if quote_depth > 0 else body_tag,))
+                else:
+                    _maybe_gap()
+                    if raw_html and not raw_html.endswith("\n"):
+                        raw_html += "\n"
+                    t.insert("end", raw_html, (qtag if quote_depth > 0 else body_tag,))
+                    need_block_gap = True
+                i += 1
+                continue
+
+            i += 1
 
     def _render_markdown(self, raw_text: str, scroll_to_end: bool = False) -> None:
         t = self.output_text
@@ -3343,266 +4002,29 @@ class OllamaGUI(Window):
             t.configure(state="disabled")
             return
 
-        lines = content.splitlines()
-        i = 0
-        n = len(lines)
-        in_code = False
-        in_quote_code = False
-        in_thinking = False
-        expect_user_prompt = False
-
-        while i < n:
-            line = lines[i]
-            stripped = line.strip()
-
-            # Thinking block markers
-            if not in_code and stripped == "[thinking]":
-                in_thinking = True
-                t.insert("end", "Thinking…\n", ("md_think_hdr",))
-                i += 1
-                continue
-            if not in_code and stripped == "[/thinking]":
-                in_thinking = False
+        segments = _split_transcript_segments(content)
+        for seg_idx, (kind, payload) in enumerate(segments):
+            if kind == "model_hdr":
+                if seg_idx > 0:
+                    t.insert("end", "\n", ("md_body",))
+                t.insert("end", payload + "\n", ("md_model_hdr",))
+            elif kind == "user_prompt":
+                t.insert("end", payload + "\n", ("md_user_prompt",))
                 t.insert("end", "\n", ("md_body",))
-                i += 1
-                continue
-
-            body_tag = "md_think_body" if in_thinking else "md_body"
-            bullet_tag = "md_think_bullet" if in_thinking else "md_bullet"
-
-            # Fenced code blocks
-            if stripped.startswith("```"):
-                if not in_code:
-                    in_code = True
-                    in_quote_code = False
-                    lang = stripped[3:].strip()
-                    if lang:
-                        t.insert("end", f" {lang} \n", ("md_code_lang",))
-                else:
-                    in_code = False
-                    in_quote_code = False
-                    t.insert("end", "\n", (body_tag,))
-                i += 1
-                continue
-
-            if in_code:
-                code_line = line
-                if in_quote_code:
-                    qcm = re.match(r"^\s*(?:>\s?)+", code_line)
-                    if qcm:
-                        code_line = code_line[qcm.end():]
-                    if code_line.strip().startswith("```"):
-                        in_code = False
-                        in_quote_code = False
-                        t.insert("end", "\n", ("md_quote",))
-                        i += 1
-                        continue
-                t.insert("end", code_line + "\n", ("md_code_block",))
-                i += 1
-                continue
-
-            # Display math blocks ($$ ... $$ or \[ ... \])
-            if stripped in ("$$", "\\["):
-                end_delim = "$$" if stripped == "$$" else "\\]"
-                math_lines: list[str] = []
-                i += 1
-                while i < n and lines[i].strip() != end_delim:
-                    math_lines.append(lines[i])
-                    i += 1
-                if i < n and lines[i].strip() == end_delim:
-                    i += 1
-                rendered = "\n".join(_latex_to_unicode(ml) for ml in math_lines if ml.strip())
-                if rendered:
-                    t.insert("end", rendered + "\n", ("md_math_block",))
-                continue
-            if (stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 4) or (
-                stripped.startswith("\\[") and stripped.endswith("\\]") and len(stripped) > 4
-            ):
-                rendered = _latex_to_unicode(stripped[2:-2])
-                t.insert("end", rendered + "\n", ("md_math_block",))
-                i += 1
-                continue
-
-            # Error lines
-            if not in_thinking and stripped.startswith("[error]"):
-                t.insert("end", line + "\n", ("md_error",))
-                i += 1
-                continue
-
-            # Context compression notice
-            if not in_thinking and stripped.startswith("[compressed]"):
-                t.insert("end", stripped.replace("[compressed]", "⚡", 1).strip() + "\n", ("md_compressed",))
-                i += 1
-                continue
-
-            # Stopped / loop-breaker notice
-            if not in_thinking and stripped.startswith("[stopped]"):
-                t.insert("end", stripped.replace("[stopped]", "■", 1).strip() + "\n", ("md_stopped",))
-                i += 1
-                continue
-
-            # Turn header: [model: ...] followed by > user prompt
-            if not in_thinking and stripped.startswith("[model:") and stripped.endswith("]"):
-                t.insert("end", stripped + "\n", ("md_model_hdr",))
-                expect_user_prompt = True
-                i += 1
-                continue
-
-            if not in_thinking and expect_user_prompt and line.startswith("> "):
-                t.insert("end", line[2:] + "\n", ("md_user_prompt",))
-                i += 1
-                # Multi-line user prompt continues until blank line
-                while i < n and lines[i].strip() != "":
-                    t.insert("end", lines[i] + "\n", ("md_user_prompt",))
-                    i += 1
-                expect_user_prompt = False
-                continue
-            elif stripped != "":
-                expect_user_prompt = False
-
-            # Horizontal rule
-            if re.match(r"^(\-{3,}|\*{3,}|_{3,})$", stripped):
-                t.insert("end", "─" * 48 + "\n", ("md_hr",))
-                i += 1
-                continue
-
-            # Headings (# .. ####)
-            hm = re.match(r"^(#{1,4})\s+(.*)$", line)
-            if hm:
-                level = len(hm.group(1))
-                htag = "md_think_h" if in_thinking else f"md_h{level}"
-                self._insert_inline_markdown(hm.group(2).strip(), (htag,), thinking=in_thinking)
-                t.insert("end", "\n", (htag,))
-                i += 1
-                continue
-
-            # Markdown table block
-            if "|" in line and i + 1 < n and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i + 1]):
-                table_lines: list[list[str]] = []
-                while i < n and "|" in lines[i] and lines[i].strip():
-                    table_lines.append(self._split_table_row(lines[i]))
-                    i += 1
-                if len(table_lines) >= 2:
-                    # Drop separator row (index 1) and split <br> into multi-line subrows
-                    header = table_lines[0]
-                    body_rows = table_lines[2:]
-                    ncols = max(len(r) for r in [header] + body_rows)
-
-                    def _split_br(cell: str) -> list[str]:
-                        return [p.strip() for p in re.split(r"<br\s*/?>", cell, flags=re.IGNORECASE)]
-
-                    all_expanded = [
-                        [_split_br(r[c] if c < len(r) else "") for c in range(ncols)]
-                        for r in [header] + body_rows
-                    ]
-                    widths = [1] * ncols
-                    for exp_row in all_expanded:
-                        for c_idx in range(ncols):
-                            for sub in exp_row[c_idx]:
-                                widths[c_idx] = max(widths[c_idx], self._md_visible_len(sub))
-
-                    def _emit_table_row(exp_row: list[list[str]], row_tag: str, is_header: bool) -> None:
-                        height = max(len(subs) for subs in exp_row)
-                        for sub_i in range(height):
-                            for c_idx in range(ncols):
-                                if c_idx > 0:
-                                    t.insert("end", " │ ", (row_tag,))
-                                sub_text = exp_row[c_idx][sub_i] if sub_i < len(exp_row[c_idx]) else ""
-                                if sub_text:
-                                    self._insert_inline_markdown(
-                                        sub_text,
-                                        (row_tag,),
-                                        thinking=in_thinking,
-                                        monospace=True,
-                                        table_header=is_header,
-                                    )
-                                pad = widths[c_idx] - self._md_visible_len(sub_text)
-                                if pad > 0:
-                                    t.insert("end", " " * pad, (row_tag,))
-                            t.insert("end", "\n", (row_tag,))
-
-                    _emit_table_row(all_expanded[0], "md_table_hdr", is_header=True)
-                    t.insert("end", "─┼─".join("─" * w for w in widths) + "\n", ("md_table_row",))
-                    for exp_row in all_expanded[1:]:
-                        _emit_table_row(exp_row, "md_table_row", is_header=False)
-                    t.insert("end", "\n", (body_tag,))
-                continue
-
-            # Blockquote (supports bare ">", nested "> >", headings, lists, HRs, alerts, fenced code, and inline MD)
-            qm = re.match(r"^\s*(?:>\s?)+", line)
-            if qm:
-                qtext = line[qm.end():]
-                qtag = "md_think_body" if in_thinking else "md_quote"
-                q_stripped = qtext.strip()
-                if q_stripped.startswith("```"):
-                    in_code = True
-                    in_quote_code = True
-                    lang = q_stripped[3:].strip()
-                    if lang:
-                        t.insert("end", f" {lang} \n", ("md_code_lang",))
-                elif not q_stripped:
-                    t.insert("end", "\n", (qtag,))
-                elif re.match(r"^(\-{3,}|\*{3,}|_{3,})$", q_stripped):
-                    t.insert("end", "─" * 40 + "\n", (qtag, "md_hr"))
-                elif (am := re.match(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", q_stripped, flags=re.IGNORECASE)):
-                    kind = am.group(1).upper()
-                    rest = am.group(2).strip()
-                    t.insert("end", kind, (qtag, "md_quote_hdr"))
-                    if rest:
-                        t.insert("end", ": ", (qtag, "md_quote_hdr"))
-                        self._insert_inline_markdown(rest, (qtag,), thinking=in_thinking, in_quote=True)
-                    t.insert("end", "\n", (qtag,))
-                elif (qhm := re.match(r"^(#{1,4})\s+(.*)$", qtext)):
-                    self._insert_inline_markdown(qhm.group(2).strip(), (qtag, "md_quote_hdr"), thinking=in_thinking, in_quote=True)
-                    t.insert("end", "\n", (qtag, "md_quote_hdr"))
-                elif (qum := re.match(r"^(\s*)[-*+]\s+(.*)$", qtext)):
-                    prefix = "  " * min(2, len(qum.group(1)) // 2) + "• "
-                    t.insert("end", prefix, (qtag, bullet_tag))
-                    self._insert_inline_markdown(qum.group(2), (qtag,), thinking=in_thinking, in_quote=True)
-                    t.insert("end", "\n", (qtag,))
-                elif (qom := re.match(r"^(\s*)(\d+\.)\s+(.*)$", qtext)):
-                    prefix = "  " * min(2, len(qom.group(1)) // 2) + f"{qom.group(2)} "
-                    t.insert("end", prefix, (qtag, bullet_tag))
-                    self._insert_inline_markdown(om_txt := qom.group(3), (qtag,), thinking=in_thinking, in_quote=True)
-                    t.insert("end", "\n", (qtag,))
-                else:
-                    self._insert_inline_markdown(qtext, (qtag,), thinking=in_thinking, in_quote=True)
-                    t.insert("end", "\n", (qtag,))
-                i += 1
-                continue
-
-            # Unordered list (- / * / +)
-            um = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
-            if um:
-                indent_lvl = min(2, len(um.group(1)) // 2)
-                ltag = f"md_think_list_{indent_lvl}" if in_thinking else f"md_list_{indent_lvl}"
-                t.insert("end", "• ", (ltag, bullet_tag))
-                self._insert_inline_markdown(um.group(2), (ltag,), thinking=in_thinking)
-                t.insert("end", "\n", (ltag,))
-                i += 1
-                continue
-
-            # Ordered list (1. )
-            om = re.match(r"^(\s*)(\d+\.)\s+(.*)$", line)
-            if om:
-                indent_lvl = min(2, len(om.group(1)) // 2)
-                ltag = f"md_think_list_{indent_lvl}" if in_thinking else f"md_list_{indent_lvl}"
-                t.insert("end", f"{om.group(2)} ", (ltag, bullet_tag))
-                self._insert_inline_markdown(om.group(3), (ltag,), thinking=in_thinking)
-                t.insert("end", "\n", (ltag,))
-                i += 1
-                continue
-
-            # Blank line
-            if not stripped:
-                t.insert("end", "\n", (body_tag,))
-                i += 1
-                continue
-
-            # Regular paragraph line
-            self._insert_inline_markdown(line, (body_tag,), thinking=in_thinking)
-            t.insert("end", "\n", (body_tag,))
-            i += 1
+            elif kind == "thinking_start":
+                t.insert("end", "Thinking…\n", ("md_think_hdr",))
+            elif kind == "thinking_md":
+                self._render_md_ast(payload, thinking=True)
+            elif kind == "thinking_end":
+                t.insert("end", "\n", ("md_body",))
+            elif kind == "error":
+                t.insert("end", payload + "\n", ("md_error",))
+            elif kind == "compressed":
+                t.insert("end", payload.replace("[compressed]", "⚡", 1).strip() + "\n", ("md_compressed",))
+            elif kind == "stopped":
+                t.insert("end", payload.replace("[stopped]", "■", 1).strip() + "\n", ("md_stopped",))
+            elif kind == "md":
+                self._render_md_ast(payload, thinking=False)
 
         t.tag_raise("sel")
         if at_bottom:

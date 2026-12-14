@@ -20,7 +20,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ │ ComfyUI     │ │ │                                                                         │█│ │
 │ │ Research    │ │ │                                                                         │▼│ │
 │ │ Scratch     │ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│ └─────────────┘ │ [Clear Output] [Compact] [ ] Auto web search [✓] Auto compress [ ] Raw [Send] │
+│ └─────────────┘ │ [Clear Output] [ ] Raw [ ] Auto web search       [✓] Thinking [Compact] [Send] │
 │  [ ↑ ][ ↓ ][ ✎ ]│                                                                               │
 │  [ + ][ ❐ ][ − ]│ Response                               ⚡ Auto-compressed 6 msgs (72k → ~1.1k) │
 │                 │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
@@ -53,7 +53,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
-│ [Clear Output] [Compact] [ ] Auto web search [✓] Auto compress [ ] Raw                   [Stop] │
+│ [Clear Output] [ ] Raw [ ] Auto web search                       [✓] Thinking [Compact] [Stop]  │
 │                                                                                                 │
 │ Response                                                                                        │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
@@ -90,12 +90,12 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 ## Features & Fixes
 
 ### Rich Markdown, LaTeX & Thinking Rendering
-- **Live Markdown formatting** in the Response pane (throttled while streaming, flushed on completion, preserved raw in `~/.ollama_gui.json`):
-  - Headings (`#`–`####`), **bold**, *italic*, ***bold italic***, ~~strikethrough~~, `inline code`, fenced code blocks (with language tag & recessed background), bullet & numbered lists, horizontal rules, and clickable `[links](url)`.
-  - **Tables:** Aligned monospace columns computed from **visible** character length (ignoring Markdown delimiters), full inline Markdown/LaTeX inside header & body cells, escaped pipes (`\|`) and pipes inside inline code, plus multi-line `<br>` cell splitting.
-  - **Blockquotes:** Full Markdown inside `> ` blocks — nested quotes (`> >`), headings, lists, horizontal rules, GitHub callout alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), fenced code blocks, and bold emphasis inside backtick-quoted spans.
-  - **LaTeX math to Unicode:** Converts inline `$...$`, `\(...\)`, and display `$$...$$` / `\[...\]` into Unicode (arrows like `$\rightarrow$` → `→`, Greek alphabet, fractions, roots, operators/relations, superscripts/subscripts) while leaving currency (`$5 and $10`, `$5-$10`) and code spans untouched.
-  - **Brighter Markdown-formatted `[thinking]` blocks:** Distinct tinted italic card with full Markdown formatting inside model reasoning traces.
+- **CommonMark + GFM AST renderer (`markdown-it-py`)** in the Response pane (throttled while streaming, flushed on completion, preserved raw in `~/.ollama_gui.json`):
+  - Full CommonMark + GFM token AST: headings (`#`–`####`), arbitrary nested **bold**, *italic*, ***bold italic***, ~~strikethrough~~, literal `inline code` (and **`bold code`**), fenced code blocks (with language tag & recessed background), nested bullet & ordered lists, horizontal rules, and clickable `[links](url)`.
+  - **Tables:** Aligned monospace columns computed from exact rendered character widths, column alignment (`:---`, `:---:`, `---:`), full inline Markdown/LaTeX inside header & body cells, plus multi-line `<br>` cell splitting.
+  - **Blockquotes:** Full nested AST rendering inside `> ` blocks — nested quotes (`> >`), headings, lists, horizontal rules, GitHub callout alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), and fenced code blocks.
+  - **LaTeX math to Unicode:** Integrated into the `markdown-it-py` block & inline parser — converts inline `$...$`, `\(...\)`, and display `$$...$$` / `\[...\]` into Unicode (arrows like `$\rightarrow$` → `→`, Greek alphabet, fractions, roots, operators/relations, superscripts/subscripts) while leaving currency (`$5 and $10`, `$5-$10`) and code spans strictly untouched.
+  - **Thinking toggle & formatted `[thinking]` blocks (`☑ Thinking`):** Capability-aware toggle (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
   - **Raw view toggle (`☑ Raw` / `Ctrl+Shift+R`):** Instantly switch between formatted Markdown and untouched raw monospace text while keeping your scroll position.
 
 ### Context Management & Real Auto-Compression
@@ -176,7 +176,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 ## Requirements & Install (Arch Linux)
 
 ```sh
-sudo pacman -S python tk python-ttkbootstrap wl-clipboard
+sudo pacman -S python tk python-ttkbootstrap python-markdown-it-py wl-clipboard
 ```
 
 Symlink into `~/.local/bin` and `~/.local/share/applications`:
