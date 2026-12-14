@@ -46,6 +46,8 @@ MIN_FONT_SIZE = 7
 MAX_FONT_SIZE = 32
 AUTO_COMPRESS_THRESHOLD = 0.85
 COMPRESS_KEEP_TAIL = 2
+DEFAULT_REPEAT_PENALTY = 1.15
+REPEAT_LAST_N = 128
 
 DEFAULT_THEME = {
     "bg":     "#1e1e1e",
@@ -648,6 +650,7 @@ class OllamaGUI(Window):
         self.model_var = tk.StringVar(value="")
         self.ctx_var = tk.StringVar(value="Auto")
         self.temp_var = tk.StringVar(value="Auto")
+        self.rep_var = tk.StringVar(value=f"{DEFAULT_REPEAT_PENALTY:g}")
         self.tps_var = tk.StringVar(value="-- tk/s")
         self.gpu_var = tk.StringVar(value="GPU --")
         self.ctx_label_var = tk.StringVar(value="Ctx: 0 / --")
@@ -670,10 +673,13 @@ class OllamaGUI(Window):
         self._model_max_ctx: int = 0
         self._ctx_override: int | None = None
         self._temp_override: float | None = None
+        self._repeat_penalty_override: float | None = DEFAULT_REPEAT_PENALTY
         self._model_info_cache: dict[str, tuple[int, int]] = {}
         self._last_turn_had_metrics = False
         self._busy = False
         self._just_compressed = False
+        self._cancel_event = threading.Event()
+        self._active_resp: object | None = None
         self._ps_polling = False
         self._gpu_pct: int | None = None
         self._gpu_tooltip_text = "No model loaded in Ollama"
@@ -826,6 +832,22 @@ class OllamaGUI(Window):
             "SuccessOutline.TButton",
             background=[("active", success_hover), ("pressed", success)],
             foreground=[("pressed", _contrast_fg(success))],
+        )
+        style.configure(
+            "Danger.TButton",
+            background=danger,
+            foreground=_contrast_fg(danger),
+            bordercolor=danger,
+            focusthickness=1,
+            relief="flat",
+            padding=(12, 6),
+            font=base_font,
+        )
+        style.map(
+            "Danger.TButton",
+            background=[("active", _blend_hex(danger, text, 0.14)), ("pressed", _blend_hex(danger, bg, 0.20))],
+            foreground=[("active", _contrast_fg(danger)), ("pressed", _contrast_fg(danger))],
+            bordercolor=[("active", danger), ("pressed", danger)],
         )
         style.configure(
             "DangerOutline.TButton",
@@ -1117,6 +1139,17 @@ class OllamaGUI(Window):
             spacing1=6,
             spacing3=6,
         )
+        t.tag_configure(
+            "md_stopped",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1), "bold italic"),
+            foreground=self._computed_colors["warn"],
+            background=quote_bg,
+            lmargin1=10,
+            lmargin2=10,
+            rmargin=10,
+            spacing1=6,
+            spacing3=6,
+        )
         t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
 
     def _build_layout(self) -> None:
@@ -1294,9 +1327,9 @@ class OllamaGUI(Window):
             auto_comp_cb,
             f"Automatically summarize older turns when context reaches {int(AUTO_COMPRESS_THRESHOLD * 100)}%",
         )
-        submit_btn = ttk.Button(controls_frame, text="Submit", command=self._on_generate, style="Accent.TButton")
-        submit_btn.pack(side="right")
-        self._attach_tooltip(submit_btn, "Submit prompt (Ctrl+Enter)")
+        self.submit_btn = ttk.Button(controls_frame, text="Submit", command=self._on_generate, style="Accent.TButton")
+        self.submit_btn.pack(side="right")
+        self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Submit prompt (Ctrl+Enter)")
 
         # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
         model_frame = ttk.Frame(bottom_chat)
@@ -1354,6 +1387,25 @@ class OllamaGUI(Window):
             min_popup_width=100,
         )
         self.temp_combo.pack(side="left", padx=(0, 8))
+
+        rep_icon = ttk.Label(model_frame, text="\uf079", style="Symbol.TLabel")
+        rep_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(rep_icon, "Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops")
+        self.rep_combo = ThemedDropdown(
+            model_frame,
+            textvariable=self.rep_var,
+            values=("Auto", "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"),
+            readonly=False,
+            width=5,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: self._on_rep_changed(return_focus=True),
+            on_commit=lambda from_enter=False: self._on_rep_changed(return_focus=from_enter),
+            max_visible=10,
+            min_popup_width=96,
+        )
+        self.rep_combo.pack(side="left", padx=(0, 8))
 
         refresh_btn = ttk.Button(
             model_frame, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=3
@@ -1500,6 +1552,9 @@ class OllamaGUI(Window):
         self.bind_all("<Control-K>", lambda _e: self._focus_dropdown(self.ctx_combo, open_list=False))
         self.bind_all("<Control-t>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
         self.bind_all("<Control-T>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
+        self.bind_all("<Control-r>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
+        self.bind_all("<Control-R>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
+        self.bind_all("<Control-period>", lambda _e: self._on_stop_generation())
         self.bind_all("<Control-l>", lambda _e: self._focus_prompt())
         self.bind_all("<Control-L>", lambda _e: self._focus_prompt())
         self.bind_all("<Escape>", self._on_global_escape)
@@ -1843,6 +1898,71 @@ class OllamaGUI(Window):
         if return_focus:
             self.prompt_text.focus_set()
 
+    def _on_rep_changed(self, return_focus: bool = False) -> None:
+        raw = self.rep_var.get().strip()
+        if not raw or raw.lower().startswith("auto"):
+            self._repeat_penalty_override = None
+            self.rep_var.set("Auto")
+        else:
+            try:
+                val = max(0.5, min(2.0, float(raw)))
+                self._repeat_penalty_override = val
+                self.rep_var.set(f"{val:g}")
+            except ValueError:
+                self.rep_var.set(
+                    "Auto" if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
+                )
+        self._save_config()
+        if return_focus:
+            self.prompt_text.focus_set()
+
+    def _set_busy_ui(self, busy: bool) -> None:
+        self._busy = busy
+        if hasattr(self, "submit_btn"):
+            if busy:
+                self.submit_btn.configure(text="Stop", style="Danger.TButton", command=self._on_stop_generation)
+            else:
+                self.submit_btn.configure(text="Submit", style="Accent.TButton", command=self._on_generate)
+
+    def _on_stop_generation(self) -> str:
+        if not self._busy:
+            return "break"
+        self._cancel_event.set()
+        self.status_var.set("Stopping generation...")
+        resp = self._active_resp
+        self._active_resp = None
+        if resp is not None:
+            try:
+                resp.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        return "break"
+
+    @staticmethod
+    def _detect_repetition_loop(tail: str) -> bool:
+        """Detect runaway repetition loops (4x identical 16..300-char block or 5x identical line)."""
+        if len(tail) < 160:
+            return False
+        # 1. Exact 4x consecutive repeating suffix block (period 16..300 chars)
+        max_p = min(300, len(tail) // 4)
+        for p in range(16, max_p + 1):
+            unit = tail[-p:]
+            stripped = unit.strip()
+            if len(stripped) < 12:
+                continue
+            # Ignore decorative dividers like ---- or ==== or ****
+            if len(set(stripped)) <= 2:
+                continue
+            if tail[-4 * p :] == unit * 4:
+                return True
+        # 2. 5 consecutive identical non-empty lines (>= 15 chars)
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if len(lines) >= 5:
+            last5 = lines[-5:]
+            if len(last5[0]) >= 15 and len(set(last5[0])) > 2 and len(set(last5)) == 1:
+                return True
+        return False
+
     def _on_temp_changed(self, return_focus: bool = False) -> None:
         raw = self.temp_var.get().strip()
         if not raw or raw.lower().startswith("auto"):
@@ -1858,6 +1978,71 @@ class OllamaGUI(Window):
         self._save_config()
         if return_focus:
             self.prompt_text.focus_set()
+
+    def _on_rep_changed(self, return_focus: bool = False) -> None:
+        raw = self.rep_var.get().strip()
+        if not raw or raw.lower().startswith("auto"):
+            self._repeat_penalty_override = None
+            self.rep_var.set("Auto")
+        else:
+            try:
+                val = max(0.5, min(2.0, float(raw)))
+                self._repeat_penalty_override = val
+                self.rep_var.set(f"{val:g}")
+            except ValueError:
+                self.rep_var.set(
+                    "Auto" if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
+                )
+        self._save_config()
+        if return_focus:
+            self.prompt_text.focus_set()
+
+    def _set_busy_ui(self, busy: bool) -> None:
+        self._busy = busy
+        if hasattr(self, "submit_btn"):
+            if busy:
+                self.submit_btn.configure(text="Stop", style="Danger.TButton", command=self._on_stop_generation)
+            else:
+                self.submit_btn.configure(text="Submit", style="Accent.TButton", command=self._on_generate)
+
+    def _on_stop_generation(self) -> str:
+        if not self._busy:
+            return "break"
+        self._cancel_event.set()
+        self.status_var.set("Stopping generation...")
+        resp = self._active_resp
+        self._active_resp = None
+        if resp is not None:
+            try:
+                resp.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        return "break"
+
+    @staticmethod
+    def _detect_repetition_loop(tail: str) -> bool:
+        """Detect runaway repetition loops (4x identical 16..300-char block or 5x identical line)."""
+        if len(tail) < 160:
+            return False
+        # 1. Exact 4x consecutive repeating suffix block (period 16..300 chars)
+        max_p = min(300, len(tail) // 4)
+        for p in range(16, max_p + 1):
+            unit = tail[-p:]
+            stripped = unit.strip()
+            if len(stripped) < 12:
+                continue
+            # Ignore decorative dividers like ---- or ==== or ****
+            if len(set(stripped)) <= 2:
+                continue
+            if tail[-4 * p :] == unit * 4:
+                return True
+        # 2. 5 consecutive identical non-empty lines (>= 15 chars)
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if len(lines) >= 5:
+            last5 = lines[-5:]
+            if len(last5[0]) >= 15 and len(set(last5[0])) > 2 and len(set(last5)) == 1:
+                return True
+        return False
 
     def _update_ctx_display(self) -> None:
         session_name = self.session_var.get()
@@ -1903,8 +2088,9 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._on_ctx_changed()
         self._on_temp_changed()
+        self._on_rep_changed()
         if self._busy:
-            self.status_var.set("Busy — wait for current request to finish")
+            self.status_var.set("Busy — click Stop (Ctrl+.) to cancel")
             return
         model = self.model_var.get().strip()
         prompt = self.prompt_text.get("1.0", "end").strip()
@@ -1920,7 +2106,9 @@ class OllamaGUI(Window):
         self.prompt_text.mark_set("insert", "1.0")
         self.prompt_text.see("1.0")
 
-        self._busy = True
+        self._cancel_event.clear()
+        self._active_resp = None
+        self._set_busy_ui(True)
         self._just_compressed = False
         self._last_turn_had_metrics = False
         self.tps_var.set("… tk/s")
@@ -1944,6 +2132,7 @@ class OllamaGUI(Window):
                 history,
                 self._ctx_override,
                 self._temp_override,
+                self._repeat_penalty_override,
                 self.auto_compress_var.get(),
                 last_ctx_used,
                 ctx_limit,
@@ -1973,7 +2162,8 @@ class OllamaGUI(Window):
         history: list[dict[str, str]],
         reason: str = "auto",
     ) -> None:
-        self._busy = True
+        self._cancel_event.clear()
+        self._set_busy_ui(True)
         old_ctx = int(self.session_ctx_used.get(session_name, 0))
         keep_tail = COMPRESS_KEEP_TAIL if len(history) > COMPRESS_KEEP_TAIL else 0
         self.status_var.set(f"Compressing context ({len(history) - keep_tail} messages)...")
@@ -2151,7 +2341,7 @@ class OllamaGUI(Window):
             self._save_config()
 
     def _on_compact_finished(self, info: object) -> None:
-        self._busy = False
+        self._set_busy_ui(False)
         if not isinstance(info, dict) or not info.get("ok"):
             self.status_var.set("Context compression failed")
             return
@@ -2173,6 +2363,7 @@ class OllamaGUI(Window):
         history: list[dict[str, str]],
         num_ctx: int | None,
         temperature: float | None,
+        repeat_penalty: float | None,
         auto_compress: bool,
         last_ctx_used: int,
         ctx_limit: int,
@@ -2193,6 +2384,10 @@ class OllamaGUI(Window):
                     self._send_to_queue("append", "\n[web] No results found; proceeding without search context.\n")
             except Exception as exc:
                 self._send_to_queue("append", f"\n[web] Search failed: {exc}\nProceeding without search context.\n")
+
+        if self._cancel_event.is_set():
+            self._send_to_queue("done", "cancelled")
+            return
 
         # Proactive auto-compression if adding this prompt would cross the threshold
         if (
@@ -2222,6 +2417,10 @@ class OllamaGUI(Window):
                 )
                 self._send_to_queue("status", f"Generating with {model}...")
 
+        if self._cancel_event.is_set():
+            self._send_to_queue("done", "cancelled")
+            return
+
         self._send_to_queue("append", f"\n\n[model: {model}]\n> {combined_prompt}\n\n")
 
         messages = list(history) + [{"role": "user", "content": combined_prompt}]
@@ -2231,6 +2430,9 @@ class OllamaGUI(Window):
             options["num_ctx"] = num_ctx
         if temperature is not None:
             options["temperature"] = temperature
+        if repeat_penalty is not None:
+            options["repeat_penalty"] = repeat_penalty
+            options["repeat_last_n"] = REPEAT_LAST_N
         if options:
             payload["options"] = options
 
@@ -2242,11 +2444,17 @@ class OllamaGUI(Window):
         last_tps_emit = 0.0
         stream_chunks = 0
         assistant_chunks: list[str] = []
+        loop_tail = ""
         in_thinking = False
+        stopped_reason: str | None = None
 
         try:
             with request.urlopen(req, timeout=600) as resp:
+                self._active_resp = resp
                 for raw_line in resp:
+                    if self._cancel_event.is_set():
+                        stopped_reason = "cancelled"
+                        break
                     try:
                         line = raw_line.decode("utf-8").strip()
                         if not line:
@@ -2266,6 +2474,7 @@ class OllamaGUI(Window):
                             in_thinking = True
                             self._send_to_queue("append", "[thinking]\n")
                         self._send_to_queue("append", thinking)
+                        loop_tail = (loop_tail + thinking)[-2400:]
                         stream_chunks += 1
 
                     if content:
@@ -2273,10 +2482,28 @@ class OllamaGUI(Window):
                             first_token_ts = time.monotonic()
                         if in_thinking:
                             in_thinking = False
+                            loop_tail = ""
                             self._send_to_queue("append", "\n[/thinking]\n\n")
                         self._send_to_queue("append", content)
                         assistant_chunks.append(content)
+                        loop_tail = (loop_tail + content)[-2400:]
                         stream_chunks += 1
+
+                    # Automatic repetition-loop circuit breaker (checked every 16 chunks)
+                    if stream_chunks >= 24 and stream_chunks % 16 == 0 and self._detect_repetition_loop(loop_tail):
+                        stopped_reason = "loop"
+                        if in_thinking:
+                            in_thinking = False
+                            self._send_to_queue("append", "\n[/thinking]\n")
+                        self._send_to_queue(
+                            "append",
+                            "\n\n[stopped] Repetition loop detected — stopped automatically.\n",
+                        )
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        break
 
                     if first_token_ts is not None and stream_chunks > 1:
                         now = time.monotonic()
@@ -2318,13 +2545,37 @@ class OllamaGUI(Window):
                             },
                         )
                         break
-            self._send_to_queue("done", None)
+
+            self._active_resp = None
+            if stopped_reason == "cancelled":
+                if in_thinking:
+                    self._send_to_queue("append", "\n[/thinking]\n")
+                self._send_to_queue("append", "\n\n[stopped] Generation cancelled.\n")
+                self._send_to_queue("done", "cancelled")
+            elif stopped_reason == "loop":
+                self._send_to_queue("done", "loop")
+            else:
+                self._send_to_queue("done", None)
         except error.URLError as exc:
-            self._send_to_queue("append", f"\n[error] Request failed: {exc}\n")
-            self._send_to_queue("done", exc)
+            self._active_resp = None
+            if self._cancel_event.is_set():
+                if in_thinking:
+                    self._send_to_queue("append", "\n[/thinking]\n")
+                self._send_to_queue("append", "\n\n[stopped] Generation cancelled.\n")
+                self._send_to_queue("done", "cancelled")
+            else:
+                self._send_to_queue("append", f"\n[error] Request failed: {exc}\n")
+                self._send_to_queue("done", exc)
         except Exception as exc:  # Catch-all to avoid crashing the UI thread
-            self._send_to_queue("append", f"\n[error] Unexpected error: {exc}\n")
-            self._send_to_queue("done", exc)
+            self._active_resp = None
+            if self._cancel_event.is_set():
+                if in_thinking:
+                    self._send_to_queue("append", "\n[/thinking]\n")
+                self._send_to_queue("append", "\n\n[stopped] Generation cancelled.\n")
+                self._send_to_queue("done", "cancelled")
+            else:
+                self._send_to_queue("append", f"\n[error] Unexpected error: {exc}\n")
+                self._send_to_queue("done", exc)
 
     def _on_metrics(self, info: object) -> None:
         if not isinstance(info, dict):
@@ -2563,6 +2814,12 @@ class OllamaGUI(Window):
                 i += 1
                 continue
 
+            # Stopped / loop-breaker notice
+            if not in_thinking and stripped.startswith("[stopped]"):
+                t.insert("end", stripped.replace("[stopped]", "■", 1).strip() + "\n", ("md_stopped",))
+                i += 1
+                continue
+
             # Turn header: [model: ...] followed by > user prompt
             if not in_thinking and stripped.startswith("[model:") and stripped.endswith("]"):
                 t.insert("end", stripped + "\n", ("md_model_hdr",))
@@ -2742,10 +2999,18 @@ class OllamaGUI(Window):
         self._save_config()
 
     def _on_generation_finished(self, error_obj: object) -> None:
-        self._busy = False
+        self._set_busy_ui(False)
         # Flush final Markdown render immediately on completion
         self._schedule_render(immediate=True)
         self._trigger_ps_poll()
+        if error_obj == "cancelled":
+            self.status_var.set("Stopped by user")
+            self._save_config()
+            return
+        if error_obj == "loop":
+            self.status_var.set("Stopped: repetition loop detected")
+            self._save_config()
+            return
         if error_obj:
             self.tps_var.set("-- tk/s")
             self.status_var.set("Generation failed")
@@ -2853,6 +3118,14 @@ class OllamaGUI(Window):
                 if isinstance(saved_temp_override, (int, float)):
                     self._temp_override = float(saved_temp_override)
                     self.temp_var.set(f"{self._temp_override:g}")
+                if "repeat_penalty_override" in data:
+                    saved_rep = data.get("repeat_penalty_override")
+                    if isinstance(saved_rep, (int, float)):
+                        self._repeat_penalty_override = float(saved_rep)
+                        self.rep_var.set(f"{self._repeat_penalty_override:g}")
+                    else:
+                        self._repeat_penalty_override = None
+                        self.rep_var.set("Auto")
                 self.auto_compress_var.set(bool(data.get("auto_compress", True)))
             except Exception:
                 self.api_base = DEFAULT_API_BASE
@@ -2881,6 +3154,7 @@ class OllamaGUI(Window):
             "pane_positions": self._pane_positions,
             "ctx_override": self._ctx_override,
             "temp_override": self._temp_override,
+            "repeat_penalty_override": self._repeat_penalty_override,
             "auto_compress": self.auto_compress_var.get(),
         }
         try:
@@ -3076,7 +3350,7 @@ class OllamaGUI(Window):
             selectforeground=accent_fg,
             font=self._fonts["ui"],
         )
-        for dd in (self.model_combo, self.ctx_combo, self.temp_combo):
+        for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
         self.api_entry.configure(font=self._fonts["ui"])
         self._update_ctx_display()
@@ -3334,6 +3608,13 @@ class OllamaGUI(Window):
         ).pack(side="left")
 
     def _on_close(self) -> None:
+        self._cancel_event.set()
+        if self._active_resp is not None:
+            try:
+                self._active_resp.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._active_resp = None
         self._capture_pane_positions()
         self._save_config()
         self.destroy()
