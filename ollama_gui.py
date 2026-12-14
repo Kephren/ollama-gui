@@ -5319,10 +5319,17 @@ class OllamaGUI(Window):
             btn_row, text="Clear", bg=panel, fg=muted, relief="flat",
             font=("sans-serif", small_sz), padx=10, pady=6, cursor="hand2", command=_clear_all,
         ).pack(side="left", padx=(8, 0))
-        tk.Button(
-            btn_row, text="Close", bg=panel, fg=muted, relief="flat",
-            font=("sans-serif", small_sz), padx=12, pady=6, cursor="hand2", command=win.destroy,
-        ).pack(side="right")
+        close_btn = ttk.Button(
+            btn_row,
+            text="\uf00d  Close",
+            command=win.destroy,
+            style="Secondary.TButton",
+        )
+        close_btn.pack(side="right")
+
+        win.bind("<Escape>", lambda _e: win.destroy())
+        close_btn.focus_set()
+        win.after_idle(close_btn.focus_set)
 
     def _open_theme_dialog(self) -> None:
         """Open a floating theme & font editor with Omarchy theme sync and live preview."""
@@ -5569,11 +5576,23 @@ class OllamaGUI(Window):
             fg=self._theme["text"], relief="flat", font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1)),
             padx=10, pady=6, cursor="hand2", command=reset_defaults,
         ).pack(side="left", padx=8)
-        tk.Button(
-            btn_row, text="Close", bg=self._theme["panel"],
-            fg=self._theme["muted"], relief="flat", font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 1)),
-            padx=10, pady=6, cursor="hand2", command=win.destroy,
-        ).pack(side="left")
+        close_btn = ttk.Button(
+            btn_row,
+            text="\uf00d  Close",
+            command=win.destroy,
+            style="Secondary.TButton",
+        )
+        close_btn.pack(side="left")
+
+        def _on_theme_escape(_e: tk.Event) -> str:
+            if ThemedDropdown.close_any():
+                return "break"
+            win.destroy()
+            return "break"
+
+        win.bind("<Escape>", _on_theme_escape)
+        close_btn.focus_set()
+        win.after_idle(close_btn.focus_set)
 
     def _on_close(self) -> None:
         self._cancel_event.set()
