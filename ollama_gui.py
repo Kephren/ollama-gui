@@ -893,6 +893,7 @@ class OllamaGUI(Window):
         self.auto_search_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         self.raw_mode_var = tk.BooleanVar(value=False)
+        self.thinking_var = tk.BooleanVar(value=True)
         # Queue used to marshal messages from worker threads back to the UI thread.
         self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -904,10 +905,11 @@ class OllamaGUI(Window):
         self._sidebar_collapsed = False
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
+        self._model_supports_thinking: bool = False
         self._ctx_override: int | None = None
         self._temp_override: float | None = None
         self._repeat_penalty_override: float | None = DEFAULT_REPEAT_PENALTY
-        self._model_info_cache: dict[str, tuple[int, int]] = {}
+        self._model_info_cache: dict[str, tuple[int, int, bool]] = {}
         self._last_turn_had_metrics = False
         self._busy = False
         self._just_compressed = False
@@ -1005,7 +1007,7 @@ class OllamaGUI(Window):
         style.map(
             "TCheckbutton",
             background=[("active", bg)],
-            foreground=[("active", accent)],
+            foreground=[("disabled", muted), ("active", accent)],
         )
         style.configure(
             "TButton",
@@ -1653,26 +1655,10 @@ class OllamaGUI(Window):
 
         controls_frame = ttk.Frame(bottom_chat)
         controls_frame.pack(side="top", fill="x", pady=(4, 6))
+
+        # Left-justified: Clear Output | Raw | Auto Web Search
         ttk.Button(controls_frame, text="Clear Output", command=self._clear_output, style="TButton").pack(
             side="left"
-        )
-        compact_btn = ttk.Button(controls_frame, text="Compact", command=self._on_compact_now, style="TButton")
-        compact_btn.pack(side="left", padx=(6, 0))
-        self._attach_tooltip(compact_btn, "Summarize older context now to free context window space")
-        ttk.Checkbutton(
-            controls_frame, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
-        ).pack(side="left", padx=(10, 4))
-        auto_comp_cb = ttk.Checkbutton(
-            controls_frame,
-            text="Auto compress",
-            variable=self.auto_compress_var,
-            command=self._save_config,
-            style="TCheckbutton",
-        )
-        auto_comp_cb.pack(side="left", padx=(6, 4))
-        self._attach_tooltip(
-            auto_comp_cb,
-            f"Automatically summarize older turns when context reaches {int(AUTO_COMPRESS_THRESHOLD * 100)}%",
         )
         raw_cb = ttk.Checkbutton(
             controls_frame,
@@ -1681,13 +1667,42 @@ class OllamaGUI(Window):
             command=self._on_raw_mode_changed,
             style="TCheckbutton",
         )
-        raw_cb.pack(side="left", padx=(6, 4))
+        raw_cb.pack(side="left", padx=(10, 4))
         self._attach_tooltip(raw_cb, "Toggle raw unformatted Markdown text (Ctrl+Shift+R)")
+        ttk.Checkbutton(
+            controls_frame, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
+        ).pack(side="left", padx=(8, 4))
+
+        # Right-justified (packed right-to-left): Thinking | Compact | Send/Stop
         self.submit_btn = ttk.Button(
             controls_frame, text="Send", command=self._on_generate, style="Accent.TButton", width=6
         )
         self.submit_btn.pack(side="right", padx=(0, 15))
         self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
+
+        compact_btn = ttk.Button(controls_frame, text="Compact", command=self._on_compact_now, style="TButton")
+        compact_btn.pack(side="right", padx=(6, 8))
+        self._attach_tooltip(
+            compact_btn,
+            f"Summarize older context now (auto-compress runs at {int(AUTO_COMPRESS_THRESHOLD * 100)}%)",
+        )
+
+        self.thinking_cb = ttk.Checkbutton(
+            controls_frame,
+            text="Thinking",
+            variable=self.thinking_var,
+            command=self._save_config,
+            style="TCheckbutton",
+        )
+        self.thinking_cb.pack(side="right", padx=(6, 6))
+        self._attach_tooltip(
+            self.thinking_cb,
+            lambda: (
+                "Enable/disable model thinking traces (disabling speeds up responses)"
+                if self._model_supports_thinking
+                else "Current model does not support thinking mode"
+            ),
+        )
 
         # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
         model_frame = ttk.Frame(bottom_chat)
@@ -2339,8 +2354,8 @@ class OllamaGUI(Window):
         if not model:
             return
         if model in self._model_info_cache:
-            serving_ctx, max_ctx = self._model_info_cache[model]
-            self._on_model_info_loaded((model, serving_ctx, max_ctx))
+            serving_ctx, max_ctx, supports_thinking = self._model_info_cache[model]
+            self._on_model_info_loaded((model, serving_ctx, max_ctx, supports_thinking))
             return
         threading.Thread(
             target=self._fetch_model_info_thread, args=(self.api_base, model), daemon=True
@@ -2349,6 +2364,7 @@ class OllamaGUI(Window):
     def _fetch_model_info_thread(self, api_base: str, model: str) -> None:
         serving_ctx = 0
         max_ctx = 0
+        supports_thinking = False
         try:
             body = json.dumps({"name": model}).encode("utf-8")
             req = request.Request(
@@ -2359,6 +2375,9 @@ class OllamaGUI(Window):
             )
             with request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            caps = data.get("capabilities", [])
+            if isinstance(caps, list):
+                supports_thinking = any(str(c).lower() == "thinking" for c in caps)
             model_info = data.get("model_info", {})
             if isinstance(model_info, dict):
                 for k, v in model_info.items():
@@ -2385,15 +2404,19 @@ class OllamaGUI(Window):
         except Exception:
             serving_ctx = 4096
             max_ctx = 4096
-        self._send_to_queue("model_info", (model, serving_ctx, max_ctx))
+            supports_thinking = False
+        self._send_to_queue("model_info", (model, serving_ctx, max_ctx, supports_thinking))
 
     def _on_model_info_loaded(self, payload: object) -> None:
-        model, serving_ctx, max_ctx = payload  # type: ignore[misc]
-        self._model_info_cache[model] = (serving_ctx, max_ctx)
+        model, serving_ctx, max_ctx, supports_thinking = payload  # type: ignore[misc]
+        self._model_info_cache[model] = (serving_ctx, max_ctx, supports_thinking)
         if model != self.model_var.get().strip():
             return
         self._model_serving_ctx = serving_ctx
         self._model_max_ctx = max_ctx
+        self._model_supports_thinking = bool(supports_thinking)
+        if hasattr(self, "thinking_cb"):
+            self.thinking_cb.configure(state="normal" if self._model_supports_thinking else "disabled")
 
         auto_label = f"Auto ({serving_ctx:,})" if serving_ctx else "Auto"
         presets = [
@@ -2620,6 +2643,7 @@ class OllamaGUI(Window):
                 self._ctx_override,
                 self._temp_override,
                 self._repeat_penalty_override,
+                self.thinking_var.get() if self._model_supports_thinking else None,
                 self.auto_compress_var.get(),
                 last_ctx_used,
                 ctx_limit,
@@ -2851,6 +2875,7 @@ class OllamaGUI(Window):
         num_ctx: int | None,
         temperature: float | None,
         repeat_penalty: float | None,
+        think_mode: bool | None,
         auto_compress: bool,
         last_ctx_used: int,
         ctx_limit: int,
@@ -2919,6 +2944,8 @@ class OllamaGUI(Window):
         messages.extend(history)
         messages.append({"role": "user", "content": combined_prompt})
         payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
+        if think_mode is not None:
+            payload["think"] = think_mode
         options: dict[str, object] = {}
         if num_ctx is not None:
             options["num_ctx"] = num_ctx
@@ -3755,6 +3782,7 @@ class OllamaGUI(Window):
                         self._repeat_penalty_override = None
                         self.rep_var.set("Auto")
                 self.auto_compress_var.set(bool(data.get("auto_compress", True)))
+                self.thinking_var.set(bool(data.get("thinking_enabled", True)))
             except Exception:
                 self.api_base = DEFAULT_API_BASE
                 self.sessions = {}
@@ -3788,6 +3816,7 @@ class OllamaGUI(Window):
             "temp_override": self._temp_override,
             "repeat_penalty_override": self._repeat_penalty_override,
             "auto_compress": self.auto_compress_var.get(),
+            "thinking_enabled": self.thinking_var.get(),
         }
         try:
             CONFIG_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
