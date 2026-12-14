@@ -1381,6 +1381,7 @@ class OllamaGUI(Window):
         t.tag_configure("md_bold_italic", font=("sans-serif", ui_sz, "bold italic"), foreground=text)
         t.tag_configure("md_strike", font=("sans-serif", ui_sz, "overstrike"), foreground=muted)
         t.tag_configure("md_inline_code", font=("monospace", mono_sz), foreground=accent, background=inline_bg)
+        t.tag_configure("md_inline_code_bold", font=("monospace", mono_sz, "bold"), foreground=accent, background=inline_bg)
         t.tag_configure("md_math", font=("sans-serif", ui_sz), foreground=text)
         t.tag_configure(
             "md_math_block",
@@ -3125,6 +3126,7 @@ class OllamaGUI(Window):
         thinking: bool = False,
         monospace: bool = False,
         table_header: bool = False,
+        in_quote: bool = False,
     ) -> None:
         t = self.output_text
         if monospace:
@@ -3155,7 +3157,19 @@ class OllamaGUI(Window):
                 t.insert("end", text[pos:m.start()], base_tags)
             tok = m.group(0)
             if m.group(1):  # `inline code`
-                t.insert("end", tok[1:-1], base_tags + (code_tag,))
+                inner_code = tok[1:-1]
+                if in_quote and "**" in inner_code:
+                    # Models often quote prompts in `... **emphasis** ...` inside blockquotes.
+                    cpos = 0
+                    for bm in re.finditer(r"\*\*([^*\s](?:[^*\n]*?[^*\s])?)\*\*", inner_code):
+                        if bm.start() > cpos:
+                            t.insert("end", inner_code[cpos:bm.start()], base_tags + (code_tag,))
+                        t.insert("end", bm.group(1), base_tags + ("md_inline_code_bold",))
+                        cpos = bm.end()
+                    if cpos < len(inner_code):
+                        t.insert("end", inner_code[cpos:], base_tags + (code_tag,))
+                else:
+                    t.insert("end", inner_code, base_tags + (code_tag,))
             elif m.group(2) or m.group(3):  # \(...\) or $$...$$ inline LaTeX
                 rendered = _latex_to_unicode(tok[2:-2])
                 t.insert("end", rendered, base_tags if monospace else base_tags + ("md_math",))
@@ -3427,23 +3441,23 @@ class OllamaGUI(Window):
                     t.insert("end", kind, (qtag, "md_quote_hdr"))
                     if rest:
                         t.insert("end", ": ", (qtag, "md_quote_hdr"))
-                        self._insert_inline_markdown(rest, (qtag,), thinking=in_thinking)
+                        self._insert_inline_markdown(rest, (qtag,), thinking=in_thinking, in_quote=True)
                     t.insert("end", "\n", (qtag,))
                 elif (qhm := re.match(r"^(#{1,4})\s+(.*)$", qtext)):
-                    self._insert_inline_markdown(qhm.group(2).strip(), (qtag, "md_quote_hdr"), thinking=in_thinking)
+                    self._insert_inline_markdown(qhm.group(2).strip(), (qtag, "md_quote_hdr"), thinking=in_thinking, in_quote=True)
                     t.insert("end", "\n", (qtag, "md_quote_hdr"))
                 elif (qum := re.match(r"^(\s*)[-*+]\s+(.*)$", qtext)):
                     prefix = "  " * min(2, len(qum.group(1)) // 2) + "• "
                     t.insert("end", prefix, (qtag, bullet_tag))
-                    self._insert_inline_markdown(qum.group(2), (qtag,), thinking=in_thinking)
+                    self._insert_inline_markdown(qum.group(2), (qtag,), thinking=in_thinking, in_quote=True)
                     t.insert("end", "\n", (qtag,))
                 elif (qom := re.match(r"^(\s*)(\d+\.)\s+(.*)$", qtext)):
                     prefix = "  " * min(2, len(qom.group(1)) // 2) + f"{qom.group(2)} "
                     t.insert("end", prefix, (qtag, bullet_tag))
-                    self._insert_inline_markdown(qom.group(3), (qtag,), thinking=in_thinking)
+                    self._insert_inline_markdown(om_txt := qom.group(3), (qtag,), thinking=in_thinking, in_quote=True)
                     t.insert("end", "\n", (qtag,))
                 else:
-                    self._insert_inline_markdown(qtext, (qtag,), thinking=in_thinking)
+                    self._insert_inline_markdown(qtext, (qtag,), thinking=in_thinking, in_quote=True)
                     t.insert("end", "\n", (qtag,))
                 i += 1
                 continue
