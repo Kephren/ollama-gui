@@ -1598,7 +1598,7 @@ class OllamaGUI(Window):
         self.submit_btn = ttk.Button(
             controls_frame, text="Send", command=self._on_generate, style="Accent.TButton", width=6
         )
-        self.submit_btn.pack(side="right")
+        self.submit_btn.pack(side="right", padx=(0, 15))
         self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
 
         # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
