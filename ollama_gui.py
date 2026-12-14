@@ -1634,10 +1634,6 @@ class OllamaGUI(Window):
         self.prompt_scroll.configure(command=self.prompt_text.yview)
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
-        self.prompt_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=False), add="+")
-        self.prompt_text.bind(
-            "<ButtonRelease-1>", lambda _e: self._on_text_release(self.prompt_text, is_output=False), add="+"
-        )
         self.prompt_text.focus_set()
 
         bottom_chat = ttk.Frame(self.chat_pane)
