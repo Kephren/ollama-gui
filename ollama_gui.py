@@ -898,6 +898,7 @@ class OllamaGUI(Window):
         self._omarchy_generation = _read_omarchy_generation()
         self._font_size = DEFAULT_FONT_SIZE
         self._pane_positions: dict[str, int] = {}
+        self._sidebar_collapsed = False
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
         self._ctx_override: int | None = None
@@ -1116,6 +1117,7 @@ class OllamaGUI(Window):
         )
         symbol_font = ("monospace", ui_size + 1)
         style.configure("Status.TLabel", foreground=muted, background=bg, font=base_font)
+        style.configure("SessionBadge.TLabel", foreground=accent, background=bg, font=bold_font)
         style.configure("Speed.TLabel", foreground=accent, background=bg, font=("monospace", ui_size, "bold"))
         style.configure("Metric.TLabel", foreground=muted, background=bg, font=("monospace", max(MIN_FONT_SIZE, ui_size - 1)))
         style.configure("Symbol.TLabel", foreground=muted, background=bg, font=symbol_font)
@@ -1445,6 +1447,19 @@ class OllamaGUI(Window):
         top_frame = ttk.Frame(self)
         top_frame.pack(fill="x", **padding)
 
+        self.sidebar_toggle_btn = ttk.Button(
+            top_frame,
+            text="»" if self._sidebar_collapsed else "«",
+            command=self._toggle_sidebar,
+            style="Arrow.TButton",
+            width=2,
+        )
+        self.sidebar_toggle_btn.pack(side="left", padx=(0, 8))
+        self._attach_tooltip(
+            self.sidebar_toggle_btn,
+            lambda: "Show Sessions sidebar (Ctrl+B)" if self._sidebar_collapsed else "Hide Sessions sidebar (Ctrl+B)",
+        )
+
         ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
         self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
@@ -1499,9 +1514,11 @@ class OllamaGUI(Window):
         self.main_pane.pack(fill="both", expand=True, padx=10, pady=(2, 10))
         self.main_pane.bind("<ButtonRelease-1>", lambda _e: self._save_pane_positions())
 
-        # Session list on the left
-        session_frame = ttk.Labelframe(self.main_pane, text="Sessions")
-        self.main_pane.add(session_frame, minsize=110, width=220, stretch="never")
+        # Session list on the left (collapsible)
+        self.session_frame = ttk.Labelframe(self.main_pane, text="Sessions")
+        session_frame = self.session_frame
+        if not self._sidebar_collapsed:
+            self.main_pane.add(session_frame, minsize=110, width=220, stretch="never")
 
         session_buttons = ttk.Frame(session_frame)
         session_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
@@ -1576,13 +1593,29 @@ class OllamaGUI(Window):
         self.main_pane.add(self.chat_pane, minsize=380, stretch="always")
         self.chat_pane.bind("<ButtonRelease-1>", lambda _e: self._save_pane_positions())
 
-        prompt_frame = ttk.Labelframe(self.chat_pane, text="Prompt")
+        prompt_frame = ttk.Frame(self.chat_pane, padding=(9, 4, 9, 8))
         self.chat_pane.add(prompt_frame, minsize=110, height=220, stretch="never")
 
-        self.prompt_scroll = ttk.Scrollbar(prompt_frame, orient="vertical", style="Vertical.TScrollbar")
-        self.prompt_scroll.pack(side="right", fill="y", padx=(0, 6), pady=8)
+        prompt_hdr = ttk.Frame(prompt_frame)
+        prompt_hdr.pack(side="top", fill="x", pady=(0, 4))
+        ttk.Label(prompt_hdr, text="Prompt", style="Status.TLabel").pack(side="left")
+        self.prompt_session_label = ttk.Label(
+            prompt_hdr,
+            textvariable=self.session_var,
+            style="SessionBadge.TLabel",
+            anchor="e",
+            cursor="hand2",
+        )
+        self.prompt_session_label.pack(side="right", padx=(8, 6))
+        self.prompt_session_label.bind("<Button-1>", lambda _e: self._toggle_sidebar())
+        self._attach_tooltip(self.prompt_session_label, "Active session (click or Ctrl+B to toggle Sessions sidebar)")
+
+        prompt_body = ttk.Frame(prompt_frame)
+        prompt_body.pack(side="top", fill="both", expand=True)
+        self.prompt_scroll = ttk.Scrollbar(prompt_body, orient="vertical", style="Vertical.TScrollbar")
+        self.prompt_scroll.pack(side="right", fill="y", padx=(0, 6))
         self.prompt_text = tk.Text(
-            prompt_frame,
+            prompt_body,
             height=4,
             wrap="word",
             bg=panel,
@@ -1594,7 +1627,7 @@ class OllamaGUI(Window):
             yscrollcommand=self.prompt_scroll.set,
             font=self._fonts["mono"],
         )
-        self.prompt_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        self.prompt_text.pack(side="left", fill="both", expand=True, padx=(8, 0))
         self.prompt_scroll.configure(command=self.prompt_text.yview)
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
@@ -1889,6 +1922,8 @@ class OllamaGUI(Window):
         self.bind_all("<Control-T>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
         self.bind_all("<Control-r>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
         self.bind_all("<Control-R>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
+        self.bind_all("<Control-b>", lambda _e: self._toggle_sidebar())
+        self.bind_all("<Control-B>", lambda _e: self._toggle_sidebar())
         self.bind_all("<Control-period>", lambda _e: self._on_stop_generation())
         self.bind_all("<Control-l>", lambda _e: self._focus_prompt())
         self.bind_all("<Control-L>", lambda _e: self._focus_prompt())
@@ -1922,12 +1957,29 @@ class OllamaGUI(Window):
         self.status_var.set(f"Font size: {self._font_size}pt")
         return "break"
 
+    def _toggle_sidebar(self) -> str:
+        if self._sidebar_collapsed:
+            saved_w = int(self._pane_positions.get("sidebar", 220))
+            saved_w = max(110, saved_w)
+            self.main_pane.add(self.session_frame, before=self.chat_pane, minsize=110, width=saved_w, stretch="never")
+            self._sidebar_collapsed = False
+            self.sidebar_toggle_btn.configure(text="«")
+            self.after(20, self._restore_pane_positions)
+        else:
+            self._capture_pane_positions()
+            self.main_pane.forget(self.session_frame)
+            self._sidebar_collapsed = True
+            self.sidebar_toggle_btn.configure(text="»")
+        self._save_config()
+        return "break"
+
     def _capture_pane_positions(self) -> None:
         try:
-            sidebar_x = int(self.main_pane.sash_coord(0)[0])
+            if not self._sidebar_collapsed and len(self.main_pane.panes()) >= 2:
+                sidebar_x = int(self.main_pane.sash_coord(0)[0])
+                if sidebar_x >= 90:
+                    self._pane_positions["sidebar"] = sidebar_x
             prompt_y = int(self.chat_pane.sash_coord(0)[1])
-            if sidebar_x >= 90:
-                self._pane_positions["sidebar"] = sidebar_x
             if prompt_y >= 80:
                 self._pane_positions["prompt_height"] = prompt_y
         except Exception:
@@ -1940,11 +1992,12 @@ class OllamaGUI(Window):
     def _restore_pane_positions(self) -> None:
         try:
             self.update_idletasks()
-            sidebar_x = self._pane_positions.get("sidebar")
-            if isinstance(sidebar_x, int):
-                max_w = max(160, self.main_pane.winfo_width() - 380)
-                clamped_x = max(110, min(max_w, sidebar_x))
-                self.main_pane.sash_place(0, clamped_x, 0)
+            if not self._sidebar_collapsed and len(self.main_pane.panes()) >= 2:
+                sidebar_x = self._pane_positions.get("sidebar")
+                if isinstance(sidebar_x, int):
+                    max_w = max(160, self.main_pane.winfo_width() - 380)
+                    clamped_x = max(110, min(max_w, sidebar_x))
+                    self.main_pane.sash_place(0, clamped_x, 0)
             prompt_y = self._pane_positions.get("prompt_height")
             if isinstance(prompt_y, int):
                 max_h = max(140, self.chat_pane.winfo_height() - 220)
@@ -3554,6 +3607,7 @@ class OllamaGUI(Window):
                     self._pane_positions = {
                         k: int(v) for k, v in saved_panes.items() if isinstance(v, (int, float))
                     }
+                self._sidebar_collapsed = bool(data.get("sidebar_collapsed", False))
                 saved_msgs = data.get("session_messages", {})
                 if isinstance(saved_msgs, dict):
                     self.session_messages = {
@@ -3620,6 +3674,7 @@ class OllamaGUI(Window):
             "font_size": self._font_size,
             "ui_scaling": self._ui_scaling,
             "pane_positions": self._pane_positions,
+            "sidebar_collapsed": self._sidebar_collapsed,
             "ctx_override": self._ctx_override,
             "temp_override": self._temp_override,
             "repeat_penalty_override": self._repeat_penalty_override,
