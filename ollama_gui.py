@@ -1628,9 +1628,11 @@ class OllamaGUI(Window):
         # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
         model_frame = ttk.Frame(bottom_chat)
         model_frame.pack(side="bottom", fill="x", pady=(4, 0))
-        model_icon = ttk.Label(model_frame, text="\uf2db", style="Symbol.TLabel")
-        model_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(model_icon, "Model (Ctrl+M)")
+        self.preload_btn = ttk.Button(
+            model_frame, text="\uf0e7", command=self._on_preload_model, style="SymbolOutline.TButton", width=3
+        )
+        self.preload_btn.pack(side="left", padx=(0, 6))
+        self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (uses current Ctx)")
         self.model_combo = ThemedDropdown(
             model_frame,
             textvariable=self.model_var,
@@ -2065,6 +2067,8 @@ class OllamaGUI(Window):
                 self._on_generation_finished(payload)
             elif message_type == "compact_done":
                 self._on_compact_finished(payload)
+            elif message_type == "preload_done":
+                self._on_preload_finished(payload)
 
         # Keep processing messages regularly.
         self.after(100, self._process_queue)
@@ -2076,6 +2080,73 @@ class OllamaGUI(Window):
         self._model_info_cache.clear()
         self.status_var.set("Loading models...")
         threading.Thread(target=self._fetch_models_thread, args=(self.api_base,), daemon=True).start()
+
+    def _on_preload_model(self) -> None:
+        self._on_ctx_changed()
+        if self._busy:
+            self.status_var.set("Busy — wait for current request to finish")
+            return
+        model = self.model_var.get().strip()
+        if not model:
+            messagebox.showwarning("Model required", "Please select a model to preload.")
+            return
+        self._cancel_event.clear()
+        self._set_busy_ui(True)
+        ctx_limit = self._active_ctx_limit()
+        ctx_note = f" (ctx: {ctx_limit:,})" if ctx_limit > 0 else ""
+        self.status_var.set(f"Preloading {model}{ctx_note}...")
+        threading.Thread(
+            target=self._preload_model_thread,
+            args=(self.api_base, model, self._ctx_override, ctx_limit),
+            daemon=True,
+        ).start()
+
+    def _preload_model_thread(
+        self, api_base: str, model: str, num_ctx: int | None, ctx_limit: int
+    ) -> None:
+        payload: dict[str, object] = {"model": model, "prompt": "", "stream": False}
+        if num_ctx is not None:
+            payload["options"] = {"num_ctx": num_ctx}
+        req = request.Request(
+            f"{api_base}/api/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.monotonic()
+        try:
+            with request.urlopen(req, timeout=600) as resp:
+                self._active_resp = resp
+                resp.read()
+            self._active_resp = None
+            elapsed = time.monotonic() - t0
+            self._send_to_queue(
+                "preload_done",
+                {"ok": True, "model": model, "elapsed": elapsed, "ctx_limit": ctx_limit},
+            )
+        except Exception as exc:
+            self._active_resp = None
+            if self._cancel_event.is_set():
+                self._send_to_queue("preload_done", {"ok": False, "cancelled": True})
+            else:
+                self._send_to_queue("preload_done", {"ok": False, "error": str(exc)})
+
+    def _on_preload_finished(self, info: object) -> None:
+        self._set_busy_ui(False)
+        self._trigger_ps_poll()
+        if not isinstance(info, dict):
+            return
+        if info.get("cancelled"):
+            self.status_var.set("Preload cancelled")
+            return
+        if not info.get("ok"):
+            self.status_var.set(f"Preload failed: {info.get('error', 'unknown error')}")
+            return
+        model = str(info.get("model", ""))
+        elapsed = float(info.get("elapsed", 0.0))
+        ctx_limit = int(info.get("ctx_limit", 0))
+        ctx_note = f" • ctx: {ctx_limit:,}" if ctx_limit > 0 else ""
+        self.status_var.set(f"Preloaded {model} in {elapsed:.1f}s{ctx_note}")
 
     def _fetch_models_thread(self, api_base: str) -> None:
         try:
