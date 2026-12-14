@@ -1414,6 +1414,22 @@ class OllamaGUI(Window):
             bordercolor=[("active", accent), ("pressed", accent)],
             foreground=[("active", accent), ("pressed", accent_fg)],
         )
+        style.configure(
+            "Success.TButton",
+            background=success,
+            foreground=dark_fg,
+            bordercolor=success,
+            focusthickness=1,
+            relief="flat",
+            padding=(12, 6),
+            font=bold_font,
+        )
+        style.map(
+            "Success.TButton",
+            background=[("active", _blend_hex(success, text, 0.14)), ("pressed", _blend_hex(success, bg, 0.20))],
+            foreground=[("active", dark_fg), ("pressed", dark_fg)],
+            bordercolor=[("active", success), ("pressed", success)],
+        )
         icon_font = ("sans-serif", ui_size + 2, "bold")
         style.configure(
             "SuccessOutline.TButton",
@@ -1835,13 +1851,13 @@ class OllamaGUI(Window):
         ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
         self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
-        ttk.Button(top_frame, text="\uf0c7 Save API", command=self._update_api_base, style="TButton").pack(
+        ttk.Button(top_frame, text="\uf0c7  Save API", command=self._update_api_base, style="TButton").pack(
             side="left", padx=(6, 0)
         )
-        ttk.Button(top_frame, text="\ue22b Theme", command=self._open_theme_dialog, style="TButton").pack(
+        ttk.Button(top_frame, text="\ue22b  Theme", command=self._open_theme_dialog, style="TButton").pack(
             side="left", padx=(6, 0)
         )
-        self.skills_btn = ttk.Button(top_frame, text="\uf19d Skills", command=self._open_skills_dialog, style="TButton")
+        self.skills_btn = ttk.Button(top_frame, text="\uf19d  Skills", command=self._open_skills_dialog, style="TButton")
         self.skills_btn.pack(side="left", padx=(6, 0))
         self._attach_tooltip(self.skills_btn, self._skills_tooltip_text)
 
@@ -2038,12 +2054,12 @@ class OllamaGUI(Window):
 
         self.controls_right = ttk.Frame(self.body_host)
         self.submit_btn = ttk.Button(
-            self.controls_right, text="\uf1d8 Send", command=self._on_generate, style="Accent.TButton", width=8
+            self.controls_right, text="\uf1d8  Send", command=self._on_generate, style="Accent.TButton", width=9
         )
         self.submit_btn.pack(side="right")
         self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
 
-        compact_btn = ttk.Button(self.controls_right, text="\uf187 Compact", command=self._on_compact_now, style="TButton")
+        compact_btn = ttk.Button(self.controls_right, text="\uf187  Compact", command=self._on_compact_now, style="TButton")
         compact_btn.pack(side="right", padx=(6, 8))
         self._attach_tooltip(
             compact_btn,
@@ -3026,9 +3042,9 @@ class OllamaGUI(Window):
         self._busy = busy
         if hasattr(self, "submit_btn"):
             if busy:
-                self.submit_btn.configure(text="\uf04d Stop", style="Danger.TButton", command=self._on_stop_generation)
+                self.submit_btn.configure(text="\uf04d  Stop", style="Danger.TButton", command=self._on_stop_generation)
             else:
-                self.submit_btn.configure(text="\uf1d8 Send", style="Accent.TButton", command=self._on_generate)
+                self.submit_btn.configure(text="\uf1d8  Send", style="Accent.TButton", command=self._on_generate)
 
     def _on_stop_generation(self) -> str:
         if not self._busy:
@@ -3367,7 +3383,7 @@ class OllamaGUI(Window):
             else:
                 label = "Compressed"
             tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
-            badge = f"\uf187 {label} {summarized_count} msgs ({tok_note})"
+            badge = f"\uf187  {label} {summarized_count} msgs ({tok_note})"
             self.session_compress_info[session] = badge
             if session == self.session_var.get():
                 self.compress_info_var.set(badge)
@@ -4386,7 +4402,7 @@ class OllamaGUI(Window):
                 saved_comp_info = data.get("session_compress_info", {})
                 if isinstance(saved_comp_info, dict):
                     self.session_compress_info = {
-                        k: str(v).replace("⚡", "\uf187", 1)
+                        k: re.sub(r"^(?:⚡|\uf187)\s*", "\uf187  ", str(v))
                         for k, v in saved_comp_info.items()
                         if isinstance(v, str) and v.strip()
                     }
@@ -4728,26 +4744,31 @@ class OllamaGUI(Window):
                 fork_model = self.session_models.get(new_name, self.model_var.get().strip())
                 if len(fork_history) >= 2 and fork_model and not self._busy:
                     self._start_background_compact(new_name, fork_model, fork_history, reason="fork")
-                    self.status_var.set(f"\uf126 Forked '{source}' → '{new_name}' — compressing context...")
+                    self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}' — compressing context...")
                 else:
-                    self.status_var.set(f"\uf126 Forked '{source}' → '{new_name}'")
+                    self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}'")
             else:
-                self.status_var.set(f"\uf06c Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
+                self.status_var.set(f"\uf06c  Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
 
         btn_row = tk.Frame(win, bg=bg)
         btn_row.pack(fill="x", padx=16, pady=(4, 14))
-        ttk.Button(btn_row, text="Cancel", command=win.destroy, style="TButton").pack(side="right")
         ttk.Button(
             btn_row,
-            text="\uf06c Fresh",
-            command=lambda: _commit(keep_history=False),
-            style="SuccessOutline.TButton",
-        ).pack(side="right", padx=(0, 8))
+            text="\uf00d  Cancel",
+            command=win.destroy,
+            style="Danger.TButton",
+        ).pack(side="left")
         ttk.Button(
             btn_row,
-            text="\uf126 Fork",
+            text="\uf126  Fork",
             command=lambda: _commit(keep_history=True),
             style="Accent.TButton",
+        ).pack(side="right")
+        ttk.Button(
+            btn_row,
+            text="\uf06c  Fresh",
+            command=lambda: _commit(keep_history=False),
+            style="Success.TButton",
         ).pack(side="right", padx=(0, 8))
 
         win.bind("<Return>", lambda _e: _commit(keep_history=True))
@@ -4897,9 +4918,9 @@ class OllamaGUI(Window):
             return
         active = [p for p in self._active_skill_paths() if Path(p).expanduser().is_file()]
         if active:
-            self.skills_btn.configure(text=f"\uf19d Skills ({len(active)})", style="AccentOutline.TButton")
+            self.skills_btn.configure(text=f"\uf19d  Skills ({len(active)})", style="AccentOutline.TButton")
         else:
-            self.skills_btn.configure(text="\uf19d Skills", style="TButton")
+            self.skills_btn.configure(text="\uf19d  Skills", style="TButton")
 
     def _skills_tooltip_text(self) -> str:
         active = self._active_skill_paths()
