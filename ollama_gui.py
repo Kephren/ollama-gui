@@ -1835,13 +1835,13 @@ class OllamaGUI(Window):
         ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
         self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
-        ttk.Button(top_frame, text="Save API", command=self._update_api_base, style="TButton").pack(
+        ttk.Button(top_frame, text="\uf0c7 Save API", command=self._update_api_base, style="TButton").pack(
             side="left", padx=(6, 0)
         )
-        ttk.Button(top_frame, text="🎨 Theme", command=self._open_theme_dialog, style="TButton").pack(
+        ttk.Button(top_frame, text="\ue22b Theme", command=self._open_theme_dialog, style="TButton").pack(
             side="left", padx=(6, 0)
         )
-        self.skills_btn = ttk.Button(top_frame, text="Skills", command=self._open_skills_dialog, style="TButton")
+        self.skills_btn = ttk.Button(top_frame, text="\uf19d Skills", command=self._open_skills_dialog, style="TButton")
         self.skills_btn.pack(side="left", padx=(6, 0))
         self._attach_tooltip(self.skills_btn, self._skills_tooltip_text)
 
@@ -1920,7 +1920,7 @@ class OllamaGUI(Window):
             session_buttons, text="\uf24d", command=self._duplicate_session, style="SymbolOutline.TButton", width=2
         )
         dup_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
-        self._attach_tooltip(dup_btn, "Duplicate selected session")
+        self._attach_tooltip(dup_btn, "Duplicate selected session (Fork with history or start Fresh)")
         del_btn = ttk.Button(
             session_buttons, text="−", command=self._delete_session, style="DangerOutline.TButton", width=2
         )
@@ -2023,9 +2023,6 @@ class OllamaGUI(Window):
 
         # Controls bar split into left-anchored and right-anchored strips so right controls never shift
         self.controls_left = ttk.Frame(self.body_host)
-        ttk.Button(self.controls_left, text="Clear Output", command=self._clear_output, style="TButton").pack(
-            side="left"
-        )
         raw_cb = ttk.Checkbutton(
             self.controls_left,
             text="Raw",
@@ -2033,7 +2030,7 @@ class OllamaGUI(Window):
             command=self._on_raw_mode_changed,
             style="TCheckbutton",
         )
-        raw_cb.pack(side="left", padx=(10, 4))
+        raw_cb.pack(side="left", padx=(9, 4))
         self._attach_tooltip(raw_cb, "Toggle raw unformatted Markdown text (Ctrl+Shift+R)")
         ttk.Checkbutton(
             self.controls_left, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
@@ -2041,12 +2038,12 @@ class OllamaGUI(Window):
 
         self.controls_right = ttk.Frame(self.body_host)
         self.submit_btn = ttk.Button(
-            self.controls_right, text="Send", command=self._on_generate, style="Accent.TButton", width=6
+            self.controls_right, text="\uf1d8 Send", command=self._on_generate, style="Accent.TButton", width=8
         )
         self.submit_btn.pack(side="right")
         self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
 
-        compact_btn = ttk.Button(self.controls_right, text="Compact", command=self._on_compact_now, style="TButton")
+        compact_btn = ttk.Button(self.controls_right, text="\uf187 Compact", command=self._on_compact_now, style="TButton")
         compact_btn.pack(side="right", padx=(6, 8))
         self._attach_tooltip(
             compact_btn,
@@ -2110,7 +2107,7 @@ class OllamaGUI(Window):
 
         # Bottom model bar: preload + expanding model dropdown on left, fixed knobs on right
         self.preload_btn = ttk.Button(
-            self.body_host, text="\uf0e7", command=self._on_preload_model, style="SymbolOutline.TButton", width=3
+            self.body_host, text="\uf2db", command=self._on_preload_model, style="SymbolOutline.TButton", width=3
         )
         self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (uses current Ctx)")
         self.model_combo = ThemedDropdown(
@@ -3029,9 +3026,9 @@ class OllamaGUI(Window):
         self._busy = busy
         if hasattr(self, "submit_btn"):
             if busy:
-                self.submit_btn.configure(text="Stop", style="Danger.TButton", command=self._on_stop_generation)
+                self.submit_btn.configure(text="\uf04d Stop", style="Danger.TButton", command=self._on_stop_generation)
             else:
-                self.submit_btn.configure(text="Send", style="Accent.TButton", command=self._on_generate)
+                self.submit_btn.configure(text="\uf1d8 Send", style="Accent.TButton", command=self._on_generate)
 
     def _on_stop_generation(self) -> str:
         if not self._busy:
@@ -3365,7 +3362,7 @@ class OllamaGUI(Window):
             self.session_ctx_used[session] = new_ctx
             label = "Auto-compressed" if reason == "auto" else "Compressed"
             tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
-            badge = f"⚡ {label} {summarized_count} msgs ({tok_note})"
+            badge = f"\uf187 {label} {summarized_count} msgs ({tok_note})"
             self.session_compress_info[session] = badge
             if session == self.session_var.get():
                 self.compress_info_var.set(badge)
@@ -4201,7 +4198,7 @@ class OllamaGUI(Window):
             elif kind == "error":
                 t.insert("end", payload + "\n", ("md_error",))
             elif kind == "compressed":
-                t.insert("end", payload.replace("[compressed]", "⚡", 1).strip() + "\n", ("md_compressed",))
+                t.insert("end", payload.replace("[compressed]", "\uf187", 1).strip() + "\n", ("md_compressed",))
             elif kind == "stopped":
                 t.insert("end", payload.replace("[stopped]", "■", 1).strip() + "\n", ("md_stopped",))
             elif kind == "md":
@@ -4250,20 +4247,6 @@ class OllamaGUI(Window):
             text = text.lstrip("\n")
         self.sessions[session_name] = existing + text
         self._schedule_render(immediate=False)
-
-    def _clear_output(self) -> None:
-        session_name = self.session_var.get()
-        if session_name:
-            self.sessions[session_name] = ""
-            self.session_messages[session_name] = []
-            self.session_ctx_used[session_name] = 0
-            self.session_compress_info.pop(session_name, None)
-        self.compress_info_var.set("")
-        self._render_markdown("", scroll_to_end=False)
-        self.tps_var.set("-- tk/s")
-        self._update_ctx_display()
-        self.status_var.set("Ready (context cleared)")
-        self._save_config()
 
     def _on_generation_finished(self, error_obj: object) -> None:
         self._set_busy_ui(False)
@@ -4393,7 +4376,9 @@ class OllamaGUI(Window):
                 saved_comp_info = data.get("session_compress_info", {})
                 if isinstance(saved_comp_info, dict):
                     self.session_compress_info = {
-                        k: str(v) for k, v in saved_comp_info.items() if isinstance(v, str) and v.strip()
+                        k: str(v).replace("⚡", "\uf187", 1)
+                        for k, v in saved_comp_info.items()
+                        if isinstance(v, str) and v.strip()
                     }
                 saved_ctx_override = data.get("ctx_override")
                 if isinstance(saved_ctx_override, int) and saved_ctx_override >= 256:
@@ -4611,6 +4596,8 @@ class OllamaGUI(Window):
         self._save_config()
 
     def _duplicate_session(self) -> None:
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
         source = self._selected_session_name()
         if not source or source not in self.sessions:
             return
@@ -4621,40 +4608,142 @@ class OllamaGUI(Window):
             default_name = f"{source} (copy {suffix})"
             suffix += 1
 
-        new_name = simpledialog.askstring(
-            "Duplicate Session",
-            f"Name for copy of '{source}':",
-            initialvalue=default_name,
-            parent=self,
-        )
-        if not new_name:
-            return
-        new_name = new_name.strip()
-        if not new_name:
-            return
-        if new_name in self.sessions:
-            messagebox.showinfo("Exists", "A session with that name already exists.")
-            return
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
 
-        # Insert duplicated session directly below the source session
-        rebuilt: dict[str, str] = {}
-        for k, v in self.sessions.items():
-            rebuilt[k] = v
-            if k == source:
-                rebuilt[new_name] = v
-        self.sessions = rebuilt
-        self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
-        self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
-        self.session_skills[new_name] = list(self.session_skills.get(source, []))
-        src_model = self.session_models.get(source, self.model_var.get().strip())
-        if src_model:
-            self.session_models[new_name] = src_model
-        if source in self.session_compress_info:
-            self.session_compress_info[new_name] = self.session_compress_info[source]
-        self.session_var.set(new_name)
-        self._populate_sessions()
-        self._save_config()
-        self.status_var.set(f"Duplicated '{source}' → '{new_name}'")
+        win = tk.Toplevel(self)
+        win.title("Duplicate Session")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        tk.Label(
+            win,
+            text=f"Duplicate '{source}'",
+            bg=bg,
+            fg=accent,
+            font=("sans-serif", ui_sz + 1, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+
+        tk.Label(
+            win,
+            text="Keep conversation history (Fork) or start with empty context (Fresh).\nBoth options keep the current model and attached skills.",
+            bg=bg,
+            fg=muted,
+            justify="left",
+            font=("sans-serif", small_sz),
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        name_var = tk.StringVar(value=default_name)
+        name_row = tk.Frame(win, bg=bg)
+        name_row.pack(fill="x", padx=16, pady=(0, 14))
+        tk.Label(
+            name_row,
+            text="Name:",
+            bg=bg,
+            fg=text,
+            font=("sans-serif", ui_sz),
+        ).pack(side="left", padx=(0, 8))
+        name_entry = tk.Entry(
+            name_row,
+            textvariable=name_var,
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=self._computed_colors["accent_fg"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
+            font=self._fonts["ui"],
+            width=30,
+        )
+        name_entry.pack(side="left", fill="x", expand=True, ipady=4)
+
+        err_var = tk.StringVar(value="")
+        err_lbl = tk.Label(
+            win,
+            textvariable=err_var,
+            bg=bg,
+            fg=self._computed_colors["danger"],
+            font=("sans-serif", small_sz),
+        )
+        err_lbl.pack(anchor="w", padx=16, pady=(0, 4))
+
+        def _commit(keep_history: bool) -> None:
+            new_name = name_var.get().strip()
+            if not new_name:
+                err_var.set("Please enter a session name.")
+                name_entry.focus_set()
+                return
+            if new_name in self.sessions:
+                err_var.set("A session with that name already exists.")
+                name_entry.focus_set()
+                name_entry.select_range(0, "end")
+                return
+            win.destroy()
+
+            # Insert new session directly below the source session
+            rebuilt: dict[str, str] = {}
+            for k, v in self.sessions.items():
+                rebuilt[k] = v
+                if k == source:
+                    rebuilt[new_name] = v if keep_history else ""
+            self.sessions = rebuilt
+            if keep_history:
+                self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
+                self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
+                if source in self.session_compress_info:
+                    self.session_compress_info[new_name] = self.session_compress_info[source]
+            else:
+                self.session_messages[new_name] = []
+                self.session_ctx_used[new_name] = 0
+                self.session_compress_info.pop(new_name, None)
+
+            self.session_skills[new_name] = list(self.session_skills.get(source, []))
+            src_model = self.session_models.get(source, self.model_var.get().strip())
+            if src_model:
+                self.session_models[new_name] = src_model
+            self.session_var.set(new_name)
+            self._populate_sessions()
+            self._save_config()
+            if keep_history:
+                self.status_var.set(f"\uf126 Forked '{source}' → '{new_name}'")
+            else:
+                self.status_var.set(f"\uf06c Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
+
+        btn_row = tk.Frame(win, bg=bg)
+        btn_row.pack(fill="x", padx=16, pady=(4, 14))
+        ttk.Button(btn_row, text="Cancel", command=win.destroy, style="TButton").pack(side="right")
+        ttk.Button(
+            btn_row,
+            text="\uf06c Fresh",
+            command=lambda: _commit(keep_history=False),
+            style="SuccessOutline.TButton",
+        ).pack(side="right", padx=(0, 8))
+        ttk.Button(
+            btn_row,
+            text="\uf126 Fork",
+            command=lambda: _commit(keep_history=True),
+            style="Accent.TButton",
+        ).pack(side="right", padx=(0, 8))
+
+        win.bind("<Return>", lambda _e: _commit(keep_history=True))
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        win.update_idletasks()
+        px = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_reqwidth()) // 2)
+        py = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_reqheight()) // 2)
+        win.geometry(f"+{px}+{py}")
+        win.grab_set()
+        name_entry.focus_set()
+        name_entry.select_range(0, "end")
 
     def _on_session_double_click(self, _event: tk.Event) -> str:
         self._drag_start_idx = None
@@ -4792,9 +4881,9 @@ class OllamaGUI(Window):
             return
         active = [p for p in self._active_skill_paths() if Path(p).expanduser().is_file()]
         if active:
-            self.skills_btn.configure(text=f"Skills ({len(active)})", style="AccentOutline.TButton")
+            self.skills_btn.configure(text=f"\uf19d Skills ({len(active)})", style="AccentOutline.TButton")
         else:
-            self.skills_btn.configure(text="Skills", style="TButton")
+            self.skills_btn.configure(text="\uf19d Skills", style="TButton")
 
     def _skills_tooltip_text(self) -> str:
         active = self._active_skill_paths()

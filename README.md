@@ -12,7 +12,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [«] API: [localhost:11434] [Save] [Theme] [Skills(2)]  Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s │
+│ [«] API: [localhost:11434] [ Save API] [ Theme] [ Skills(2)]  Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s │
 ├─────────────────┬───────────────────────────────────────────────────────────────────────────────┤
 │ Sessions        │ Prompt                                                            Coding Chat │
 │ ┌─────────────┐ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
@@ -20,9 +20,9 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ │ ComfyUI     │ │ │                                                                         │█│ │
 │ │ Research    │ │ │                                                                         │▼│ │
 │ │ Scratch     │ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│ └─────────────┘ │ [Clear Output] [ ] Raw [ ] Auto web search       [✓] Thinking [Compact] [Send] │
+│ └─────────────┘ │ [ ] Raw [ ] Auto web search                [✓] Thinking [ Compact] [ Send] │
 │  [ ↑ ][ ↓ ][ ✎ ]│                                                                               │
-│  [ + ][ ❐ ][ − ]│ Response                               ⚡ Auto-compressed 6 msgs (72k → ~1.1k) │
+│  [ + ][ ❐ ][ − ]│ Response                                Auto-compressed 6 msgs (72k → ~1.1k) │
 │                 │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
 │                 │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
 │                 │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
@@ -39,7 +39,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │                 │ │  q4_0 │ ~5.7 MiB     │ ~160K–180K tokens                                │▼│ │
 │                 │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
 │                 │ Done • 248 tok @ 42.3 tk/s • prompt: 1,420 tok (310 tk/s) • 6.2s              │
-│                 │ [⚡] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
+│                 │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
 └─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -47,13 +47,13 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [»] API: [localhost:11434] [Save] [Theme] [Skills(1)]  Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s │
+│ [»] API: [localhost:11434] [ Save API] [ Theme] [ Skills(1)]  Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Prompt                                                                                  ComfyUI │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
-│ [Clear Output] [ ] Raw [ ] Auto web search                       [✓] Thinking [Compact] [Stop]  │
+│ [ ] Raw [ ] Auto web search                                      [✓] Thinking [ Compact] [ Stop] │
 │                                                                                                 │
 │ Response                                                                                        │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
@@ -62,7 +62,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ │ ┃ TIP: Keep Turbo LoRA at 0.8–0.9 and bump steps to 8 if outputs look overcooked.         │ │ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
 │ Generating with gemma4-26b-uncensored:latest...                                                 │
-│ [⚡] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
+│ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -103,8 +103,8 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 - **Automatic context compression (`☑ Auto compress`, on by default):**
   - Triggers at **≥ 85% of active `num_ctx`** — both proactively before a large prompt crosses the threshold and automatically after a turn finishes.
   - Summarizes older turns (including rolling up prior summaries) via Ollama (`temperature=0.2`, `think=False`) while keeping the most recent user+assistant turn verbatim and leaving your full visible chat log untouched.
-  - Displays the latest compression summary right-aligned on the **Response** header line (e.g. `⚡ Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
-- **On-demand `Compact` button:** Compress older turns at any time.
+  - Displays the latest compression summary right-aligned on the **Response** header line (e.g. ` Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
+- **On-demand ` Compact` button:** Compress older turns at any time.
 
 ### Loop Protection & Stream Control
 - **Transforming `Send` / `Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
@@ -124,7 +124,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 - **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+B`):** Collapses and expands in a single layout pass without unmapping or shifting the Prompt/Response split, remembers width and collapsed state, and displays the **active session name** right-aligned on the **Prompt** header line (click it to toggle the sidebar).
 - **Full session management:**
   - Reorder via drag-and-drop, `↑` / `↓` buttons, or `Alt+Up` / `Alt+Down` (**top session is always the default on launch**).
-  - Create (`+`), duplicate/branch (`\uf24d`, deep-copying transcript, history, skills, model, and context count), rename (`\uf040` / double-click / `F2`), and delete (`−`).
+  - Create (`+`), duplicate (`\uf24d`, opens a themed modal to either **` Fork`** with full transcript/history/context or start **` Fresh`** with empty context while keeping the session's model and attached skills), rename (`\uf040` / double-click / `F2`), and delete (`−`).
   - **Per-session model persistence:** Switching sessions automatically restores each session's selected model and context metadata.
   - Borderless `ttk.Treeview` keeps the **active session** permanently highlighted in bold near-black text on your theme's accent color, and auto-scrolls Response to the newest text on switch.
 - **Smooth resizable panes & scrollbars:** Flat 1-level `place()` splitters with stationary right-anchored controls/scrollbars and hover-highlighted horizontal/vertical sashes (positions persisted in `~/.ollama_gui.json` and auto-clamped cleanly on window resize/tiling), plus themed vertical scrollbars on both Prompt and Response.
@@ -135,7 +135,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
   - Compact **`GPU %`** badge polled every 3s from `/api/ps` (green `100%`, amber on CPU spill, red CPU-only, with hover tooltip showing exact `VRAM / Total GiB`, CPU spill, and loaded context length).
   - Live streaming **`tk/s`** speed, locking to Ollama's exact `eval_count / eval_duration` on completion.
 - **Compact symbol bottom bar** (with hover tooltips):
-  - **Preload (`\uf0e7`):** Warms the selected model into VRAM (`POST /api/generate` with `prompt: ""` and current `num_ctx`) and immediately refreshes `GPU %`.
+  - **Preload (`\uf2db` microchip):** Warms the selected model into VRAM (`POST /api/generate` with `prompt: ""` and current `num_ctx`) and immediately refreshes `GPU %`.
   - **Model (`Ctrl+M`):** Expanding dropdown.
   - **Context (`\uf1c0`, `Ctrl+K`):** Queries `/api/show` for `serving_context_length` and `max_ctx`; presets from `1,024` to `262,144` in fine increments (including `80K`, `112K`, `160K`, `192K`, `224K`, `262K`) plus direct typing with `k` shorthand (e.g. `12k`, `88k`).
   - **Temperature (`\uf2c9`, `Ctrl+T`):** `Auto` or `0.0`–`2.0`.
