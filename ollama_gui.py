@@ -1595,9 +1595,11 @@ class OllamaGUI(Window):
             auto_comp_cb,
             f"Automatically summarize older turns when context reaches {int(AUTO_COMPRESS_THRESHOLD * 100)}%",
         )
-        self.submit_btn = ttk.Button(controls_frame, text="Submit", command=self._on_generate, style="Accent.TButton")
+        self.submit_btn = ttk.Button(
+            controls_frame, text="Send", command=self._on_generate, style="Accent.TButton", width=6
+        )
         self.submit_btn.pack(side="right")
-        self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Submit prompt (Ctrl+Enter)")
+        self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
 
         # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
         model_frame = ttk.Frame(bottom_chat)
@@ -2194,71 +2196,6 @@ class OllamaGUI(Window):
         if return_focus:
             self.prompt_text.focus_set()
 
-    def _on_rep_changed(self, return_focus: bool = False) -> None:
-        raw = self.rep_var.get().strip()
-        if not raw or raw.lower().startswith("auto"):
-            self._repeat_penalty_override = None
-            self.rep_var.set("Auto")
-        else:
-            try:
-                val = max(0.5, min(2.0, float(raw)))
-                self._repeat_penalty_override = val
-                self.rep_var.set(f"{val:g}")
-            except ValueError:
-                self.rep_var.set(
-                    "Auto" if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
-                )
-        self._save_config()
-        if return_focus:
-            self.prompt_text.focus_set()
-
-    def _set_busy_ui(self, busy: bool) -> None:
-        self._busy = busy
-        if hasattr(self, "submit_btn"):
-            if busy:
-                self.submit_btn.configure(text="Stop", style="Danger.TButton", command=self._on_stop_generation)
-            else:
-                self.submit_btn.configure(text="Submit", style="Accent.TButton", command=self._on_generate)
-
-    def _on_stop_generation(self) -> str:
-        if not self._busy:
-            return "break"
-        self._cancel_event.set()
-        self.status_var.set("Stopping generation...")
-        resp = self._active_resp
-        self._active_resp = None
-        if resp is not None:
-            try:
-                resp.close()  # type: ignore[attr-defined]
-            except Exception:
-                pass
-        return "break"
-
-    @staticmethod
-    def _detect_repetition_loop(tail: str) -> bool:
-        """Detect runaway repetition loops (4x identical 16..300-char block or 5x identical line)."""
-        if len(tail) < 160:
-            return False
-        # 1. Exact 4x consecutive repeating suffix block (period 16..300 chars)
-        max_p = min(300, len(tail) // 4)
-        for p in range(16, max_p + 1):
-            unit = tail[-p:]
-            stripped = unit.strip()
-            if len(stripped) < 12:
-                continue
-            # Ignore decorative dividers like ---- or ==== or ****
-            if len(set(stripped)) <= 2:
-                continue
-            if tail[-4 * p :] == unit * 4:
-                return True
-        # 2. 5 consecutive identical non-empty lines (>= 15 chars)
-        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
-        if len(lines) >= 5:
-            last5 = lines[-5:]
-            if len(last5[0]) >= 15 and len(set(last5[0])) > 2 and len(set(last5)) == 1:
-                return True
-        return False
-
     def _on_temp_changed(self, return_focus: bool = False) -> None:
         raw = self.temp_var.get().strip()
         if not raw or raw.lower().startswith("auto"):
@@ -2299,7 +2236,7 @@ class OllamaGUI(Window):
             if busy:
                 self.submit_btn.configure(text="Stop", style="Danger.TButton", command=self._on_stop_generation)
             else:
-                self.submit_btn.configure(text="Submit", style="Accent.TButton", command=self._on_generate)
+                self.submit_btn.configure(text="Send", style="Accent.TButton", command=self._on_generate)
 
     def _on_stop_generation(self) -> str:
         if not self._busy:
