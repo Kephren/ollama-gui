@@ -625,15 +625,144 @@ class ThemedDropdown(tk.Frame):
 # Markdown renderer for tk.Text
 # ---------------------------
 
+_LATEX_SYMBOLS: dict[str, str] = {
+    # Arrows
+    "rightarrow": "→", "to": "→", "longrightarrow": "⟶",
+    "leftarrow": "←", "gets": "←", "longleftarrow": "⟵",
+    "leftrightarrow": "↔", "longleftrightarrow": "⟷",
+    "Rightarrow": "⇒", "implies": "⇒", "Longrightarrow": "⟹",
+    "Leftarrow": "⇐", "Longleftarrow": "⟸",
+    "Leftrightarrow": "⇔", "iff": "⇔", "Longleftrightarrow": "⟺",
+    "uparrow": "↑", "downarrow": "↓", "updownarrow": "↕",
+    "Uparrow": "⇑", "Downarrow": "⇓",
+    "mapsto": "↦", "nearrow": "↗", "searrow": "↘", "swarrow": "↙", "nwarrow": "↖",
+    # Relations & operators
+    "times": "×", "cdot": "·", "cdots": "⋯", "ldots": "…", "dots": "…",
+    "div": "÷", "pm": "±", "mp": "∓", "ast": "∗", "star": "⋆", "circ": "∘", "bullet": "•",
+    "approx": "≈", "neq": "≠", "ne": "≠", "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥",
+    "equiv": "≡", "sim": "∼", "simeq": "≃", "cong": "≅", "propto": "∝",
+    "ll": "≪", "gg": "≫", "doteq": "≐", "perp": "⊥", "parallel": "∥",
+    "infty": "∞", "partial": "∂", "nabla": "∇", "sum": "∑", "prod": "∏",
+    "int": "∫", "iint": "∬", "iiint": "∭", "oint": "∮",
+    "in": "∈", "notin": "∉", "ni": "∋", "subset": "⊂", "supset": "⊃",
+    "subseteq": "⊆", "supseteq": "⊇", "cup": "∪", "cap": "∩",
+    "emptyset": "∅", "varnothing": "∅", "setminus": "∖",
+    "forall": "∀", "exists": "∃", "nexists": "∄",
+    "neg": "¬", "lnot": "¬", "land": "∧", "wedge": "∧", "lor": "∨", "vee": "∨",
+    "oplus": "⊕", "otimes": "⊗", "therefore": "∴", "because": "∵",
+    "angle": "∠", "triangle": "△", "degree": "°", "checkmark": "✓",
+    "langle": "⟨", "rangle": "⟩", "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
+    "mid": "∣", "prime": "′",
+    # Greek lowercase
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "varpi": "ϖ",
+    "rho": "ρ", "varrho": "ϱ", "sigma": "σ", "varsigma": "ς", "tau": "τ", "upsilon": "υ",
+    "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    # Greek uppercase
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ",
+    "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+    # Common named math functions
+    "sin": "sin", "cos": "cos", "tan": "tan", "cot": "cot", "sec": "sec", "csc": "csc",
+    "arcsin": "arcsin", "arccos": "arccos", "arctan": "arctan",
+    "sinh": "sinh", "cosh": "cosh", "tanh": "tanh",
+    "log": "log", "ln": "ln", "exp": "exp", "lim": "lim", "max": "max", "min": "min",
+    "argmax": "argmax", "argmin": "argmin", "det": "det", "mod": "mod", "bmod": "mod",
+}
+
+_SUPERSCRIPT_MAP = str.maketrans(
+    "0123456789+-=()niabcdefghjklmopqrstuvwxyzABDEGHIJKLMNOPRTUW",
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖqʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁᵂ",
+)
+_SUBSCRIPT_MAP = str.maketrans(
+    "0123456789+-=()aehijklmnoprstuvx",
+    "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
+)
+
+
+def _to_script(text: str, mapping: dict[int, str], fallback_prefix: str) -> str:
+    if text and all(ord(c) in mapping for c in text):
+        return text.translate(mapping)
+    return f"{fallback_prefix}({text})" if len(text) > 1 else f"{fallback_prefix}{text}"
+
+
+def _latex_to_unicode(expr: str) -> str:
+    """Convert common inline/display LaTeX math into crisp readable Unicode."""
+    s = expr.strip()
+    if not s:
+        return ""
+
+    # Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \textit{...}, \operatorname{...}, etc.
+    for _ in range(4):
+        new_s = re.sub(
+            r"\\(?:text|textrm|textbf|textit|mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|operatorname|boldsymbol)\{([^{}]*)\}",
+            r"\1",
+            s,
+        )
+        if new_s == s:
+            break
+        s = new_s
+
+    # Fractions: \frac{a}{b} / \dfrac{a}{b} / \tfrac{a}{b}
+    def _frac_repl(m: re.Match[str]) -> str:
+        num = m.group(1).strip()
+        den = m.group(2).strip()
+        n_out = num if re.fullmatch(r"[A-Za-z0-9α-ωΑ-Ω\\]+", num) else f"({num})"
+        d_out = den if re.fullmatch(r"[A-Za-z0-9α-ωΑ-Ω\\]+", den) else f"({den})"
+        return f"{n_out}/{d_out}"
+
+    for _ in range(4):
+        new_s = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", _frac_repl, s)
+        if new_s == s:
+            break
+        s = new_s
+
+    # Square roots: \sqrt[n]{x} and \sqrt{x}
+    s = re.sub(r"\\sqrt\[([^{}\]]+)\]\{([^{}]*)\}", lambda m: f"{_to_script(m.group(1), _SUPERSCRIPT_MAP, '^')}√({m.group(2)})", s)
+    s = re.sub(
+        r"\\sqrt\{([^{}]*)\}",
+        lambda m: f"√{m.group(1)}" if len(m.group(1).strip()) == 1 else f"√({m.group(1)})",
+        s,
+    )
+
+    # Remove sizing/delimiter prefixes and normalize LaTeX spacing commands
+    s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)\b", "", s)
+    s = re.sub(r"\\(?:qquad|quad|enspace|thinspace)\b", " ", s)
+    s = re.sub(r"\\[,;:! ]", " ", s)
+    s = re.sub(r"\\([{}%_$&#])", r"\1", s)
+    s = s.replace("^{\\circ}", "°").replace("^\\circ", "°")
+
+    # Replace known LaTeX symbol commands
+    s = re.sub(
+        r"\\([A-Za-z]+)\b",
+        lambda m: _LATEX_SYMBOLS.get(m.group(1), m.group(0)),
+        s,
+    )
+
+    # Superscripts & subscripts
+    s = re.sub(r"\^\{([^{}]*)\}", lambda m: _to_script(m.group(1).strip(), _SUPERSCRIPT_MAP, "^"), s)
+    s = re.sub(r"_\{([^{}]*)\}", lambda m: _to_script(m.group(1).strip(), _SUBSCRIPT_MAP, "_"), s)
+    s = re.sub(r"\^([A-Za-z0-9+\-])", lambda m: _to_script(m.group(1), _SUPERSCRIPT_MAP, "^"), s)
+    s = re.sub(r"_([A-Za-z0-9+\-])", lambda m: _to_script(m.group(1), _SUBSCRIPT_MAP, "_"), s)
+
+    # Strip remaining grouping braces and collapse extra spaces
+    s = s.replace("{", "").replace("}", "")
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
 _INLINE_MD_RE = re.compile(
-    r"(`[^`\n]+`)"                          # 1: inline code
-    r"|(\[[^\]\n]+\]\([^\)\n]+\))"          # 2: [text](url)
-    r"|(\*\*\*[^*\n]+?\*\*\*)"              # 3: ***bold italic***
-    r"|(\*\*[^*\n]+?\*\*)"                  # 4: **bold**
-    r"|(__[^_\n]+?__)"                      # 5: __bold__
-    r"|(~~[^~\n]+?~~)"                      # 6: ~~strike~~
-    r"|(\*[^*\s][^*\n]*?\*|\*[^*\s]\*)"     # 7: *italic*
-    r"|((?<![A-Za-z0-9_])_[^_\s][^_\n]*?_(?![A-Za-z0-9_]))"  # 8: _italic_
+    r"(`[^`\n]+`)"                                         # 1: inline code
+    r"|(\\\([^\n]+?\\\))"                                  # 2: \(...\) inline LaTeX
+    r"|(\$\$[^\n]+?\$\$)"                                  # 3: $$...$$ inline LaTeX
+    r"|(\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9]))"      # 4: $...$ inline LaTeX (currency-safe)
+    r"|(\[[^\]\n]+\]\([^\)\n]+\))"                         # 5: [text](url)
+    r"|(\*\*\*[^*\n]+?\*\*\*)"                             # 6: ***bold italic***
+    r"|(\*\*[^*\n]+?\*\*)"                                 # 7: **bold**
+    r"|(__[^_\n]+?__)"                                     # 8: __bold__
+    r"|(~~[^~\n]+?~~)"                                     # 9: ~~strike~~
+    r"|(\*[^*\s][^*\n]*?\*|\*[^*\s]\*)"                    # 10: *italic*
+    r"|((?<![A-Za-z0-9_])_[^_\s][^_\n]*?_(?![A-Za-z0-9_]))"  # 11: _italic_
 )
 
 
@@ -1114,6 +1243,18 @@ class OllamaGUI(Window):
         t.tag_configure("md_bold_italic", font=("sans-serif", ui_sz, "bold italic"), foreground=text)
         t.tag_configure("md_strike", font=("sans-serif", ui_sz, "overstrike"), foreground=muted)
         t.tag_configure("md_inline_code", font=("monospace", mono_sz), foreground=accent, background=inline_bg)
+        t.tag_configure("md_math", font=("sans-serif", ui_sz), foreground=text)
+        t.tag_configure(
+            "md_math_block",
+            font=("sans-serif", ui_sz + 1),
+            foreground=text,
+            background=code_bg,
+            lmargin1=18,
+            lmargin2=18,
+            rmargin=12,
+            spacing1=4,
+            spacing3=4,
+        )
         t.tag_configure("md_link", font=("sans-serif", ui_sz, "underline"), foreground=accent)
 
         t.tag_configure("md_think_bullet", font=("sans-serif", think_sz, "bold"), foreground=think_accent)
@@ -2684,14 +2825,18 @@ class OllamaGUI(Window):
             tok = m.group(0)
             if m.group(1):
                 return tok[1:-1]
-            if m.group(2):
+            if m.group(2) or m.group(3):
+                return _latex_to_unicode(tok[2:-2])
+            if m.group(4):
+                return _latex_to_unicode(tok[1:-1])
+            if m.group(5):
                 lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
                 return lm.group(1) if lm else tok
-            if m.group(3):
+            if m.group(6):
                 return tok[3:-3]
-            if m.group(4) or m.group(5) or m.group(6):
+            if m.group(7) or m.group(8) or m.group(9):
                 return tok[2:-2]
-            if m.group(7) or m.group(8):
+            if m.group(10) or m.group(11):
                 return tok[1:-1]
             return tok
 
@@ -2768,7 +2913,13 @@ class OllamaGUI(Window):
             tok = m.group(0)
             if m.group(1):  # `inline code`
                 t.insert("end", tok[1:-1], base_tags + (code_tag,))
-            elif m.group(2):  # [label](url)
+            elif m.group(2) or m.group(3):  # \(...\) or $$...$$ inline LaTeX
+                rendered = _latex_to_unicode(tok[2:-2])
+                t.insert("end", rendered, base_tags if monospace else base_tags + ("md_math",))
+            elif m.group(4):  # $...$ inline LaTeX
+                rendered = _latex_to_unicode(tok[1:-1])
+                t.insert("end", rendered, base_tags if monospace else base_tags + ("md_math",))
+            elif m.group(5):  # [label](url)
                 lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
                 if lm:
                     label, url = lm.group(1), lm.group(2)
@@ -2785,13 +2936,13 @@ class OllamaGUI(Window):
                     t.insert("end", label, base_tags + (link_base, link_tag))
                 else:
                     t.insert("end", tok, base_tags)
-            elif m.group(3):  # ***bold italic***
+            elif m.group(6):  # ***bold italic***
                 t.insert("end", tok[3:-3], base_tags + (bi_tag,))
-            elif m.group(4) or m.group(5):  # **bold** / __bold__
+            elif m.group(7) or m.group(8):  # **bold** / __bold__
                 t.insert("end", tok[2:-2], base_tags + (bold_tag,))
-            elif m.group(6):  # ~~strike~~
+            elif m.group(9):  # ~~strike~~
                 t.insert("end", tok[2:-2], base_tags + (strike_tag,))
-            elif m.group(7) or m.group(8):  # *italic* / _italic_
+            elif m.group(10) or m.group(11):  # *italic* / _italic_
                 t.insert("end", tok[1:-1], base_tags + (italic_tag,))
             pos = m.end()
         if pos < len(text):
@@ -2857,6 +3008,28 @@ class OllamaGUI(Window):
 
             if in_code:
                 t.insert("end", line + "\n", ("md_code_block",))
+                i += 1
+                continue
+
+            # Display math blocks ($$ ... $$ or \[ ... \])
+            if stripped in ("$$", "\\["):
+                end_delim = "$$" if stripped == "$$" else "\\]"
+                math_lines: list[str] = []
+                i += 1
+                while i < n and lines[i].strip() != end_delim:
+                    math_lines.append(lines[i])
+                    i += 1
+                if i < n and lines[i].strip() == end_delim:
+                    i += 1
+                rendered = "\n".join(_latex_to_unicode(ml) for ml in math_lines if ml.strip())
+                if rendered:
+                    t.insert("end", rendered + "\n", ("md_math_block",))
+                continue
+            if (stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 4) or (
+                stripped.startswith("\\[") and stripped.endswith("\\]") and len(stripped) > 4
+            ):
+                rendered = _latex_to_unicode(stripped[2:-2])
+                t.insert("end", rendered + "\n", ("md_math_block",))
                 i += 1
                 continue
 
