@@ -1018,7 +1018,7 @@ class OllamaGUI(Window):
         style.configure(
             "Accent.TButton",
             background=accent,
-            foreground=accent_fg,
+            foreground=text,
             bordercolor=accent,
             focusthickness=1,
             relief="flat",
@@ -1028,7 +1028,7 @@ class OllamaGUI(Window):
         style.map(
             "Accent.TButton",
             background=[("active", hover_accent), ("pressed", pressed_accent)],
-            foreground=[("active", accent_fg), ("pressed", accent_fg)],
+            foreground=[("active", text), ("pressed", text)],
             bordercolor=[("active", hover_accent), ("pressed", pressed_accent)],
         )
         style.configure(
@@ -1066,7 +1066,7 @@ class OllamaGUI(Window):
         style.configure(
             "Danger.TButton",
             background=danger,
-            foreground=_contrast_fg(danger),
+            foreground=text,
             bordercolor=danger,
             focusthickness=1,
             relief="flat",
@@ -1076,7 +1076,7 @@ class OllamaGUI(Window):
         style.map(
             "Danger.TButton",
             background=[("active", _blend_hex(danger, text, 0.14)), ("pressed", _blend_hex(danger, bg, 0.20))],
-            foreground=[("active", _contrast_fg(danger)), ("pressed", _contrast_fg(danger))],
+            foreground=[("active", text), ("pressed", text)],
             bordercolor=[("active", danger), ("pressed", danger)],
         )
         style.configure(
@@ -1508,7 +1508,7 @@ class OllamaGUI(Window):
             bg=panel,
             fg=text,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=text,
             relief="flat",
             highlightthickness=0,
             borderwidth=0,
@@ -3732,7 +3732,7 @@ class OllamaGUI(Window):
             bg=panel,
             fg=text,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=text,
             font=self._fonts["ui"],
         )
         for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo):
