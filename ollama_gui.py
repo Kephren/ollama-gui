@@ -1271,6 +1271,7 @@ class OllamaGUI(Window):
             highlightthickness=0,
             borderwidth=0,
             activestyle="none",
+            exportselection=False,
             font=self._fonts["ui"],
         )
         self.session_list.pack(side="top", fill="both", expand=True, padx=6, pady=6)
