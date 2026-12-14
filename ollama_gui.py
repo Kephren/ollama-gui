@@ -882,11 +882,13 @@ class OllamaGUI(Window):
         self.ctx_label_var = tk.StringVar(value="Ctx: 0 / --")
         self.session_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Ready")
+        self.compress_info_var = tk.StringVar(value="")
         self.sessions: dict[str, str] = {}
         self.session_messages: dict[str, list[dict[str, str]]] = {}
         self.session_ctx_used: dict[str, int] = {}
         self.session_skills: dict[str, list[str]] = {}
         self.session_models: dict[str, str] = {}
+        self.session_compress_info: dict[str, str] = {}
         self._available_models: list[str] = []
         self.auto_search_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
@@ -1117,8 +1119,16 @@ class OllamaGUI(Window):
             bordercolor=[("active", accent), ("pressed", accent)],
         )
         symbol_font = ("monospace", ui_size + 1)
-        style.configure("Status.TLabel", foreground=muted, background=bg, font=base_font)
+        status_fg = _blend_hex(text, muted, 0.12)
+        style.configure("SectionTitle.TLabel", foreground=muted, background=bg, font=base_font)
+        style.configure("Status.TLabel", foreground=status_fg, background=bg, font=base_font)
         style.configure("SessionBadge.TLabel", foreground=accent, background=bg, font=bold_font)
+        style.configure(
+            "CompressBadge.TLabel",
+            foreground=success,
+            background=bg,
+            font=("monospace", max(MIN_FONT_SIZE, ui_size - 1)),
+        )
         style.configure("Speed.TLabel", foreground=accent, background=bg, font=("monospace", ui_size, "bold"))
         style.configure("Metric.TLabel", foreground=muted, background=bg, font=("monospace", max(MIN_FONT_SIZE, ui_size - 1)))
         style.configure("Symbol.TLabel", foreground=muted, background=bg, font=symbol_font)
@@ -1601,7 +1611,7 @@ class OllamaGUI(Window):
 
         prompt_hdr = ttk.Frame(prompt_frame)
         prompt_hdr.pack(side="top", fill="x", pady=(0, 4))
-        ttk.Label(prompt_hdr, text="Prompt", style="Status.TLabel").pack(side="left")
+        ttk.Label(prompt_hdr, text="Prompt", style="SectionTitle.TLabel").pack(side="left")
         self.prompt_session_label = ttk.Label(
             prompt_hdr,
             textvariable=self.session_var,
@@ -1768,12 +1778,26 @@ class OllamaGUI(Window):
         )
         status_label.pack(side="left", fill="x", expand=True)
 
-        output_frame = ttk.Labelframe(bottom_chat, text="Response")
+        output_frame = ttk.Frame(bottom_chat, padding=(9, 4, 9, 4))
         output_frame.pack(side="top", fill="both", expand=True)
-        self.output_scroll = ttk.Scrollbar(output_frame, orient="vertical", style="Vertical.TScrollbar")
-        self.output_scroll.pack(side="right", fill="y", padx=(0, 6), pady=8)
+
+        output_hdr = ttk.Frame(output_frame)
+        output_hdr.pack(side="top", fill="x", pady=(0, 4))
+        ttk.Label(output_hdr, text="Response", style="SectionTitle.TLabel").pack(side="left")
+        self.compress_label = ttk.Label(
+            output_hdr,
+            textvariable=self.compress_info_var,
+            style="CompressBadge.TLabel",
+            anchor="e",
+        )
+        self.compress_label.pack(side="right", padx=(8, 6))
+
+        output_body = ttk.Frame(output_frame)
+        output_body.pack(side="top", fill="both", expand=True)
+        self.output_scroll = ttk.Scrollbar(output_body, orient="vertical", style="Vertical.TScrollbar")
+        self.output_scroll.pack(side="right", fill="y", padx=(0, 6))
         self.output_text = tk.Text(
-            output_frame,
+            output_body,
             height=4,
             wrap="word",
             state="disabled",
@@ -1788,7 +1812,7 @@ class OllamaGUI(Window):
             yscrollcommand=self.output_scroll.set,
             font=self._fonts["ui"],
         )
-        self.output_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        self.output_text.pack(side="left", fill="both", expand=True, padx=(8, 0))
         self.output_scroll.configure(command=self.output_text.yview)
         self.output_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=True), add="+")
         self.output_text.bind(
@@ -2759,11 +2783,10 @@ class OllamaGUI(Window):
             self.session_ctx_used[session] = new_ctx
             label = "Auto-compressed" if reason == "auto" else "Compressed"
             tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
-            notice = f"\n\n[compressed] {label} {summarized_count} earlier messages ({tok_note})\n"
-            existing = self.sessions.get(session, "")
-            self.sessions[session] = existing + notice
+            badge = f"⚡ {label} {summarized_count} msgs ({tok_note})"
+            self.session_compress_info[session] = badge
             if session == self.session_var.get():
-                self._schedule_render(immediate=True, scroll_to_end=True)
+                self.compress_info_var.set(badge)
                 self._update_ctx_display()
             self._save_config()
 
@@ -3541,6 +3564,8 @@ class OllamaGUI(Window):
             self.sessions[session_name] = ""
             self.session_messages[session_name] = []
             self.session_ctx_used[session_name] = 0
+            self.session_compress_info.pop(session_name, None)
+        self.compress_info_var.set("")
         self._render_markdown("", scroll_to_end=False)
         self.tps_var.set("-- tk/s")
         self._update_ctx_display()
@@ -3672,6 +3697,11 @@ class OllamaGUI(Window):
                     self.session_models = {
                         k: str(v) for k, v in saved_models.items() if isinstance(v, str) and v.strip()
                     }
+                saved_comp_info = data.get("session_compress_info", {})
+                if isinstance(saved_comp_info, dict):
+                    self.session_compress_info = {
+                        k: str(v) for k, v in saved_comp_info.items() if isinstance(v, str) and v.strip()
+                    }
                 saved_ctx_override = data.get("ctx_override")
                 if isinstance(saved_ctx_override, int) and saved_ctx_override >= 256:
                     self._ctx_override = saved_ctx_override
@@ -3710,6 +3740,7 @@ class OllamaGUI(Window):
             "session_ctx_used": self.session_ctx_used,
             "session_skills": self.session_skills,
             "session_models": self.session_models,
+            "session_compress_info": self.session_compress_info,
             "active_session": self.session_var.get(),
             "theme": self._theme,
             "follow_omarchy_theme": self._follow_omarchy_theme,
@@ -3862,6 +3893,7 @@ class OllamaGUI(Window):
             if self.model_var.get().strip() != saved_model:
                 self.model_var.set(saved_model)
                 self._fetch_model_info(saved_model)
+        self.compress_info_var.set(self.session_compress_info.get(session_name, ""))
         self._update_ctx_display()
         self._update_skills_button()
 
@@ -3922,6 +3954,8 @@ class OllamaGUI(Window):
         src_model = self.session_models.get(source, self.model_var.get().strip())
         if src_model:
             self.session_models[new_name] = src_model
+        if source in self.session_compress_info:
+            self.session_compress_info[new_name] = self.session_compress_info[source]
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
@@ -3965,6 +3999,8 @@ class OllamaGUI(Window):
             self.session_skills[new_name] = self.session_skills.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
+        if current in self.session_compress_info:
+            self.session_compress_info[new_name] = self.session_compress_info.pop(current)
         if getattr(self, "_active_gen_session", None) == current:
             self._active_gen_session = new_name
 
@@ -3987,6 +4023,7 @@ class OllamaGUI(Window):
             self.session_ctx_used.pop(name, None)
             self.session_skills.pop(name, None)
             self.session_models.pop(name, None)
+            self.session_compress_info.pop(name, None)
             # Pick top session
             self.session_var.set(next(iter(self.sessions.keys())))
             self._populate_sessions()
@@ -4644,6 +4681,8 @@ class OllamaGUI(Window):
             self.session_skills[new_name] = self.session_skills.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
+        if current in self.session_compress_info:
+            self.session_compress_info[new_name] = self.session_compress_info.pop(current)
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
