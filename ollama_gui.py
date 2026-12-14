@@ -4771,26 +4771,39 @@ class OllamaGUI(Window):
 
         btn_row = tk.Frame(win, bg=bg)
         btn_row.pack(fill="x", padx=16, pady=(4, 14))
-        ttk.Button(
+        cancel_btn = ttk.Button(
             btn_row,
             text="\uf00d  Cancel",
             command=win.destroy,
             style="Secondary.TButton",
-        ).pack(side="left")
-        ttk.Button(
+        )
+        cancel_btn.pack(side="left")
+        fork_btn = ttk.Button(
             btn_row,
             text="\uf126  Fork",
             command=lambda: _commit(keep_history=True),
             style="Accent.TButton",
-        ).pack(side="right")
-        ttk.Button(
+        )
+        fork_btn.pack(side="right")
+        fresh_btn = ttk.Button(
             btn_row,
             text="\uf06c  Fresh",
             command=lambda: _commit(keep_history=False),
             style="Success.TButton",
-        ).pack(side="right", padx=(0, 8))
+        )
+        fresh_btn.pack(side="right", padx=(0, 8))
 
-        win.bind("<Return>", lambda _e: _commit(keep_history=True))
+        def _on_return(_e: tk.Event) -> str:
+            focused = win.focus_get()
+            if focused is fork_btn:
+                _commit(keep_history=True)
+            elif focused is fresh_btn:
+                _commit(keep_history=False)
+            elif focused is cancel_btn:
+                win.destroy()
+            return "break"
+
+        win.bind("<Return>", _on_return)
         win.bind("<Escape>", lambda _e: win.destroy())
 
         win.update_idletasks()
@@ -4798,8 +4811,8 @@ class OllamaGUI(Window):
         py = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_reqheight()) // 2)
         win.geometry(f"+{px}+{py}")
         win.grab_set()
-        name_entry.focus_set()
-        name_entry.select_range(0, "end")
+        cancel_btn.focus_set()
+        win.after_idle(cancel_btn.focus_set)
 
     def _on_session_double_click(self, _event: tk.Event) -> str:
         self._drag_start_idx = None
@@ -4926,15 +4939,24 @@ class OllamaGUI(Window):
             style="Secondary.TButton",
         )
         cancel_btn.pack(side="left")
-        ttk.Button(
+        delete_btn = ttk.Button(
             btn_row,
             text="\uf1f8  Delete",
             command=_confirm_delete,
             style="Danger.TButton",
-        ).pack(side="right")
+        )
+        delete_btn.pack(side="right")
+
+        def _on_del_return(_e: tk.Event) -> str:
+            focused = win.focus_get()
+            if focused is delete_btn:
+                _confirm_delete()
+            elif focused is cancel_btn:
+                win.destroy()
+            return "break"
 
         win.bind("<Escape>", lambda _e: win.destroy())
-        win.bind("<Return>", lambda _e: win.destroy() if win.focus_get() is cancel_btn else None)
+        win.bind("<Return>", _on_del_return)
 
         win.update_idletasks()
         px = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_reqwidth()) // 2)
@@ -4942,6 +4964,7 @@ class OllamaGUI(Window):
         win.geometry(f"+{px}+{py}")
         win.grab_set()
         cancel_btn.focus_set()
+        win.after_idle(cancel_btn.focus_set)
 
     def _update_api_base(self) -> None:
         new_api = self.api_var.get().strip().rstrip("/")
