@@ -1090,6 +1090,15 @@ class OllamaGUI(Window):
         t.tag_configure("md_think_strike", font=("sans-serif", think_sz, "overstrike italic"), foreground=muted)
         t.tag_configure("md_think_code", font=("monospace", max(MIN_FONT_SIZE, think_sz - 1)), foreground=think_accent, background=code_bg)
 
+        # Monospace inline tags for Markdown inside table cells (preserves column alignment)
+        t.tag_configure("md_table_bold", font=("monospace", mono_sz, "bold"), foreground=text, background=code_bg)
+        t.tag_configure("md_table_hdr_bold", font=("monospace", mono_sz, "bold"), foreground=accent, background=code_bg)
+        t.tag_configure("md_table_italic", font=("monospace", mono_sz, "italic"), foreground=text, background=code_bg)
+        t.tag_configure("md_table_bold_italic", font=("monospace", mono_sz, "bold italic"), foreground=text, background=code_bg)
+        t.tag_configure("md_table_strike", font=("monospace", mono_sz, "overstrike"), foreground=muted, background=code_bg)
+        t.tag_configure("md_table_code", font=("monospace", mono_sz), foreground=accent, background=inline_bg)
+        t.tag_configure("md_table_link", font=("monospace", mono_sz, "underline"), foreground=accent, background=code_bg)
+
         t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
 
     def _build_layout(self) -> None:
@@ -2022,13 +2031,88 @@ class OllamaGUI(Window):
     # Markdown rendering
     # ---------------------------
 
-    def _insert_inline_markdown(self, text: str, base_tags: tuple[str, ...], thinking: bool = False) -> None:
+    @staticmethod
+    def _md_visible_len(text: str) -> int:
+        def _repl(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if m.group(1):
+                return tok[1:-1]
+            if m.group(2):
+                lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+                return lm.group(1) if lm else tok
+            if m.group(3):
+                return tok[3:-3]
+            if m.group(4) or m.group(5) or m.group(6):
+                return tok[2:-2]
+            if m.group(7) or m.group(8):
+                return tok[1:-1]
+            return tok
+
+        return len(_INLINE_MD_RE.sub(_repl, text))
+
+    @staticmethod
+    def _split_table_row(line: str) -> list[str]:
+        """Split a Markdown table row on unescaped pipes outside inline code spans."""
+        s = line.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|") and not s.endswith("\\|"):
+            s = s[:-1]
+        cells: list[str] = []
+        buf: list[str] = []
+        in_code = False
+        idx = 0
+        while idx < len(s):
+            ch = s[idx]
+            if ch == "\\" and idx + 1 < len(s) and s[idx + 1] == "|":
+                buf.append("|")
+                idx += 2
+                continue
+            if ch == "`":
+                in_code = not in_code
+                buf.append(ch)
+                idx += 1
+                continue
+            if ch == "|" and not in_code:
+                cells.append("".join(buf).strip())
+                buf = []
+                idx += 1
+                continue
+            buf.append(ch)
+            idx += 1
+        cells.append("".join(buf).strip())
+        return cells
+
+    def _insert_inline_markdown(
+        self,
+        text: str,
+        base_tags: tuple[str, ...],
+        thinking: bool = False,
+        monospace: bool = False,
+        table_header: bool = False,
+    ) -> None:
         t = self.output_text
-        code_tag = "md_think_code" if thinking else "md_inline_code"
-        bold_tag = "md_think_bold" if thinking else "md_bold"
-        italic_tag = "md_think_italic" if thinking else "md_italic"
-        bi_tag = "md_think_bold" if thinking else "md_bold_italic"
-        strike_tag = "md_think_strike" if thinking else "md_strike"
+        if monospace:
+            code_tag = "md_table_code"
+            bold_tag = "md_table_hdr_bold" if table_header else "md_table_bold"
+            italic_tag = "md_table_italic"
+            bi_tag = "md_table_hdr_bold" if table_header else "md_table_bold_italic"
+            strike_tag = "md_table_strike"
+            link_base = "md_table_link"
+        elif thinking:
+            code_tag = "md_think_code"
+            bold_tag = "md_think_bold"
+            italic_tag = "md_think_italic"
+            bi_tag = "md_think_bold"
+            strike_tag = "md_think_strike"
+            link_base = "md_link"
+        else:
+            code_tag = "md_inline_code"
+            bold_tag = "md_bold"
+            italic_tag = "md_italic"
+            bi_tag = "md_bold_italic"
+            strike_tag = "md_strike"
+            link_base = "md_link"
 
         pos = 0
         for m in _INLINE_MD_RE.finditer(text):
@@ -2047,7 +2131,7 @@ class OllamaGUI(Window):
                     t.tag_bind(link_tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
                     t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
                     t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
-                    t.insert("end", label, base_tags + ("md_link", link_tag))
+                    t.insert("end", label, base_tags + (link_base, link_tag))
                 else:
                     t.insert("end", tok, base_tags)
             elif m.group(3):  # ***bold italic***
@@ -2170,32 +2254,51 @@ class OllamaGUI(Window):
             if "|" in line and i + 1 < n and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i + 1]):
                 table_lines: list[list[str]] = []
                 while i < n and "|" in lines[i] and lines[i].strip():
-                    raw_row = lines[i].strip().strip("|")
-                    cells = [c.strip() for c in raw_row.split("|")]
-                    table_lines.append(cells)
+                    table_lines.append(self._split_table_row(lines[i]))
                     i += 1
                 if len(table_lines) >= 2:
-                    # Drop separator row (index 1) and compute column widths
+                    # Drop separator row (index 1) and split <br> into multi-line subrows
                     header = table_lines[0]
                     body_rows = table_lines[2:]
                     ncols = max(len(r) for r in [header] + body_rows)
-                    widths = [0] * ncols
-                    for r in [header] + body_rows:
+
+                    def _split_br(cell: str) -> list[str]:
+                        return [p.strip() for p in re.split(r"<br\s*/?>", cell, flags=re.IGNORECASE)]
+
+                    all_expanded = [
+                        [_split_br(r[c] if c < len(r) else "") for c in range(ncols)]
+                        for r in [header] + body_rows
+                    ]
+                    widths = [1] * ncols
+                    for exp_row in all_expanded:
                         for c_idx in range(ncols):
-                            cell = r[c_idx] if c_idx < len(r) else ""
-                            widths[c_idx] = max(widths[c_idx], len(cell))
+                            for sub in exp_row[c_idx]:
+                                widths[c_idx] = max(widths[c_idx], self._md_visible_len(sub))
 
-                    def _fmt_row(row: list[str]) -> str:
-                        padded = [
-                            (row[c_idx] if c_idx < len(row) else "").ljust(widths[c_idx])
-                            for c_idx in range(ncols)
-                        ]
-                        return " │ ".join(padded)
+                    def _emit_table_row(exp_row: list[list[str]], row_tag: str, is_header: bool) -> None:
+                        height = max(len(subs) for subs in exp_row)
+                        for sub_i in range(height):
+                            for c_idx in range(ncols):
+                                if c_idx > 0:
+                                    t.insert("end", " │ ", (row_tag,))
+                                sub_text = exp_row[c_idx][sub_i] if sub_i < len(exp_row[c_idx]) else ""
+                                if sub_text:
+                                    self._insert_inline_markdown(
+                                        sub_text,
+                                        (row_tag,),
+                                        thinking=in_thinking,
+                                        monospace=True,
+                                        table_header=is_header,
+                                    )
+                                pad = widths[c_idx] - self._md_visible_len(sub_text)
+                                if pad > 0:
+                                    t.insert("end", " " * pad, (row_tag,))
+                            t.insert("end", "\n", (row_tag,))
 
-                    t.insert("end", _fmt_row(header) + "\n", ("md_table_hdr",))
+                    _emit_table_row(all_expanded[0], "md_table_hdr", is_header=True)
                     t.insert("end", "─┼─".join("─" * w for w in widths) + "\n", ("md_table_row",))
-                    for r in body_rows:
-                        t.insert("end", _fmt_row(r) + "\n", ("md_table_row",))
+                    for exp_row in all_expanded[1:]:
+                        _emit_table_row(exp_row, "md_table_row", is_header=False)
                     t.insert("end", "\n", (body_tag,))
                 continue
 
