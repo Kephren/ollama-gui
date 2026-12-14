@@ -684,6 +684,9 @@ class OllamaGUI(Window):
         self._gpu_pct: int | None = None
         self._gpu_tooltip_text = "No model loaded in Ollama"
         self._render_after_id: str | None = None
+        self._copy_after_id: str | None = None
+        self._selecting_output = False
+        self._render_deferred = False
         self._link_counter = 0
         self._reordering = False
         self._drag_start_idx: int | None = None
@@ -1151,6 +1154,9 @@ class OllamaGUI(Window):
             spacing3=6,
         )
         t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
+        # Keep the selection highlight ABOVE every Markdown tag so it never vanishes over code/tables/thinking/bold.
+        t.tag_configure("sel", background=accent, foreground=self._computed_colors["accent_fg"])
+        t.tag_raise("sel")
 
     def _build_layout(self) -> None:
         padding = {"padx": 10, "pady": 6}
@@ -1296,8 +1302,9 @@ class OllamaGUI(Window):
         self.prompt_scroll.configure(command=self.prompt_text.yview)
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
+        self.prompt_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=False), add="+")
         self.prompt_text.bind(
-            "<ButtonRelease-1>", lambda _e: self.after(10, lambda: self._copy_selection(self.prompt_text)), add="+"
+            "<ButtonRelease-1>", lambda _e: self._on_text_release(self.prompt_text, is_output=False), add="+"
         )
         self.prompt_text.focus_set()
 
@@ -1442,12 +1449,40 @@ class OllamaGUI(Window):
         )
         self.output_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
         self.output_scroll.configure(command=self.output_text.yview)
+        self.output_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=True), add="+")
         self.output_text.bind(
-            "<ButtonRelease-1>", lambda _e: self.after(10, lambda: self._copy_selection(self.output_text)), add="+"
+            "<ButtonRelease-1>", lambda _e: self._on_text_release(self.output_text, is_output=True), add="+"
         )
         self._configure_markdown_tags()
 
         self._populate_sessions()
+
+    def _on_text_press(self, is_output: bool) -> None:
+        if self._copy_after_id is not None:
+            try:
+                self.after_cancel(self._copy_after_id)
+            except Exception:
+                pass
+            self._copy_after_id = None
+        if is_output:
+            self._selecting_output = True
+
+    def _on_text_release(self, widget: tk.Text, is_output: bool) -> None:
+        if self._copy_after_id is not None:
+            try:
+                self.after_cancel(self._copy_after_id)
+            except Exception:
+                pass
+        self._copy_after_id = self.after(20, lambda: self._finish_text_release(widget, is_output))
+
+    def _finish_text_release(self, widget: tk.Text, is_output: bool) -> None:
+        self._copy_after_id = None
+        self._copy_selection(widget)
+        if is_output:
+            self._selecting_output = False
+            if self._render_deferred:
+                self._render_deferred = False
+                self._schedule_render(immediate=True)
 
     def _copy_selection(self, widget: tk.Text) -> None:
         try:
@@ -2721,7 +2756,11 @@ class OllamaGUI(Window):
                     self._link_counter += 1
                     link_tag = f"md_link_{self._link_counter}"
                     t.tag_configure(link_tag, foreground=self._theme["accent"], underline=True)
-                    t.tag_bind(link_tag, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                    t.tag_bind(
+                        link_tag,
+                        "<ButtonRelease-1>",
+                        lambda _e, u=url: None if t.tag_ranges("sel") else webbrowser.open(u),
+                    )
                     t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
                     t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
                     t.insert("end", label, base_tags + (link_base, link_tag))
@@ -2949,6 +2988,7 @@ class OllamaGUI(Window):
             t.insert("end", "\n", (body_tag,))
             i += 1
 
+        t.tag_raise("sel")
         if at_bottom:
             t.see("end")
         else:
@@ -2956,6 +2996,9 @@ class OllamaGUI(Window):
         t.configure(state="disabled")
 
     def _schedule_render(self, immediate: bool = False, scroll_to_end: bool = False) -> None:
+        if self._selecting_output:
+            self._render_deferred = True
+            return
         if immediate:
             if self._render_after_id is not None:
                 try:
@@ -2970,6 +3013,9 @@ class OllamaGUI(Window):
         if self._render_after_id is None:
             def _do() -> None:
                 self._render_after_id = None
+                if self._selecting_output:
+                    self._render_deferred = True
+                    return
                 session_name = self.session_var.get()
                 self._render_markdown(self.sessions.get(session_name, ""), scroll_to_end=False)
 
