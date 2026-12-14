@@ -1250,7 +1250,9 @@ class OllamaGUI(Window):
         self._applied_sidebar_w = 220
         self._applied_prompt_h = 220
         self._last_body_w = 0
-        self._last_chat_h = 0
+        self._last_body_h = 0
+        self._place_cache: dict[object, tuple[int, int, int, int, str]] = {}
+        self._sidebar_placed = False
         self._dragging_sash: str | None = None
         self._h_drag_start_x = 0
         self._h_drag_start_w = 220
@@ -1877,21 +1879,18 @@ class OllamaGUI(Window):
         self._applied_sidebar_w = 0 if self._sidebar_collapsed else self._sidebar_width
         self._applied_prompt_h = self._prompt_height
 
-        # Horizontal split host (grid_propagate=False isolates the window & top bar from pane geometry churn)
+        # Flat 1-level place() host: every pane & text widget is a direct child of body_host so
+        # sidebar collapse/expand and sash drags commit in a single atomic X11 batch with zero
+        # ConfigureNotify cascades and stationary right-anchored controls/scrollbars.
         self.body_host = ttk.Frame(self)
         self.body_host.pack(fill="both", expand=True, padx=10, pady=(2, 10))
-        self.body_host.grid_propagate(False)
-        self.body_host.rowconfigure(0, weight=1)
-        self.body_host.columnconfigure(0, weight=0, minsize=0 if self._sidebar_collapsed else self._sidebar_width)
-        self.body_host.columnconfigure(1, weight=0, minsize=0 if self._sidebar_collapsed else 7)
-        self.body_host.columnconfigure(2, weight=1, minsize=380)
+        self.body_host.pack_propagate(False)
         self.body_host.bind("<Configure>", self._on_body_configure)
 
-        # Session list on the left (collapsible in place without remapping the chat pane)
+        # Session list on the left (collapsible in place without moving right-anchored chat widgets)
         self.session_frame = ttk.Labelframe(self.body_host, text="Sessions")
         self.session_frame.pack_propagate(False)
         session_frame = self.session_frame
-        self.session_frame.grid(row=0, column=0, sticky="nsew")
 
         self.h_sash = tk.Frame(
             self.body_host,
@@ -1910,12 +1909,7 @@ class OllamaGUI(Window):
             highlightthickness=0,
         )
         self.h_sash_line.place(relx=0.5, rely=0.02, relheight=0.96, width=2, anchor="n")
-        self.h_sash.grid(row=0, column=1, sticky="nsew")
         self._bind_sash_events(self.h_sash, self.h_sash_line, "h")
-
-        if self._sidebar_collapsed:
-            self.session_frame.grid_remove()
-            self.h_sash.grid_remove()
 
         session_buttons = ttk.Frame(session_frame)
         session_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
@@ -1975,41 +1969,21 @@ class OllamaGUI(Window):
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
-        # Vertical split host on the right: Prompt (top) | Sash | Controls + Response (bottom)
-        self.chat_host = ttk.Frame(self.body_host)
-        self.chat_host.grid(row=0, column=2, sticky="nsew")
-        self.chat_host.grid_propagate(False)
-        self.chat_host.columnconfigure(0, weight=1)
-        self.chat_host.rowconfigure(0, weight=0, minsize=self._prompt_height)
-        self.chat_host.rowconfigure(1, weight=0, minsize=7)
-        self.chat_host.rowconfigure(2, weight=1, minsize=220)
-        self.chat_host.bind("<Configure>", self._on_chat_configure)
-
-        self.prompt_frame = ttk.Frame(self.chat_host, padding=(9, 4, 9, 8))
-        self.prompt_frame.pack_propagate(False)
-        self.prompt_frame.grid(row=0, column=0, sticky="nsew")
-        prompt_frame = self.prompt_frame
-
-        prompt_hdr = ttk.Frame(prompt_frame)
-        prompt_hdr.pack(side="top", fill="x", pady=(0, 4))
-        ttk.Label(prompt_hdr, text="Prompt", style="SectionTitle.TLabel").pack(side="left")
+        # Prompt section (direct children of body_host)
+        self.prompt_title_lbl = ttk.Label(self.body_host, text="Prompt", style="SectionTitle.TLabel")
         self.prompt_session_label = ttk.Label(
-            prompt_hdr,
+            self.body_host,
             textvariable=self.session_var,
             style="SessionBadge.TLabel",
             anchor="e",
             cursor="hand2",
         )
-        self.prompt_session_label.pack(side="right", padx=(8, 6))
         self.prompt_session_label.bind("<Button-1>", lambda _e: self._toggle_sidebar())
         self._attach_tooltip(self.prompt_session_label, "Active session (click or Ctrl+B to toggle Sessions sidebar)")
 
-        prompt_body = ttk.Frame(prompt_frame)
-        prompt_body.pack(side="top", fill="both", expand=True)
-        self.prompt_scroll = ttk.Scrollbar(prompt_body, orient="vertical", style="Vertical.TScrollbar")
-        self.prompt_scroll.pack(side="right", fill="y", padx=(0, 6))
+        self.prompt_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
         self.prompt_text = tk.Text(
-            prompt_body,
+            self.body_host,
             width=1,
             height=1,
             wrap="word",
@@ -2022,14 +1996,14 @@ class OllamaGUI(Window):
             yscrollcommand=self.prompt_scroll.set,
             font=self._fonts["mono"],
         )
-        self.prompt_text.pack(side="left", fill="both", expand=True, padx=(8, 0))
         self.prompt_scroll.configure(command=self.prompt_text.yview)
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
         self.prompt_text.focus_set()
 
+        # Vertical sash between Prompt and Controls + Response
         self.v_sash = tk.Frame(
-            self.chat_host,
+            self.body_host,
             height=7,
             bg=bg,
             cursor="sb_v_double_arrow",
@@ -2045,23 +2019,15 @@ class OllamaGUI(Window):
             highlightthickness=0,
         )
         self.v_sash_line.place(relx=0.01, rely=0.5, relwidth=0.98, height=2, anchor="w")
-        self.v_sash.grid(row=1, column=0, sticky="nsew")
         self._bind_sash_events(self.v_sash, self.v_sash_line, "v")
 
-        self.bottom_chat = ttk.Frame(self.chat_host)
-        self.bottom_chat.pack_propagate(False)
-        self.bottom_chat.grid(row=2, column=0, sticky="nsew")
-        bottom_chat = self.bottom_chat
-
-        controls_frame = ttk.Frame(bottom_chat)
-        controls_frame.pack(side="top", fill="x", pady=(4, 6))
-
-        # Left-justified: Clear Output | Raw | Auto Web Search
-        ttk.Button(controls_frame, text="Clear Output", command=self._clear_output, style="TButton").pack(
+        # Controls bar split into left-anchored and right-anchored strips so right controls never shift
+        self.controls_left = ttk.Frame(self.body_host)
+        ttk.Button(self.controls_left, text="Clear Output", command=self._clear_output, style="TButton").pack(
             side="left"
         )
         raw_cb = ttk.Checkbutton(
-            controls_frame,
+            self.controls_left,
             text="Raw",
             variable=self.raw_mode_var,
             command=self._on_raw_mode_changed,
@@ -2070,17 +2036,17 @@ class OllamaGUI(Window):
         raw_cb.pack(side="left", padx=(10, 4))
         self._attach_tooltip(raw_cb, "Toggle raw unformatted Markdown text (Ctrl+Shift+R)")
         ttk.Checkbutton(
-            controls_frame, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
+            self.controls_left, text="Auto web search", variable=self.auto_search_var, style="TCheckbutton"
         ).pack(side="left", padx=(8, 4))
 
-        # Right-justified (packed right-to-left): Thinking | Compact | Send/Stop
+        self.controls_right = ttk.Frame(self.body_host)
         self.submit_btn = ttk.Button(
-            controls_frame, text="Send", command=self._on_generate, style="Accent.TButton", width=6
+            self.controls_right, text="Send", command=self._on_generate, style="Accent.TButton", width=6
         )
-        self.submit_btn.pack(side="right", padx=(0, 15))
+        self.submit_btn.pack(side="right")
         self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
 
-        compact_btn = ttk.Button(controls_frame, text="Compact", command=self._on_compact_now, style="TButton")
+        compact_btn = ttk.Button(self.controls_right, text="Compact", command=self._on_compact_now, style="TButton")
         compact_btn.pack(side="right", padx=(6, 8))
         self._attach_tooltip(
             compact_btn,
@@ -2088,13 +2054,13 @@ class OllamaGUI(Window):
         )
 
         self.thinking_cb = ttk.Checkbutton(
-            controls_frame,
+            self.controls_right,
             text="Thinking",
             variable=self.thinking_var,
             command=self._save_config,
             style="TCheckbutton",
         )
-        self.thinking_cb.pack(side="right", padx=(6, 6))
+        self.thinking_cb.pack(side="right", padx=(0, 6))
         self._attach_tooltip(
             self.thinking_cb,
             lambda: (
@@ -2104,117 +2070,17 @@ class OllamaGUI(Window):
             ),
         )
 
-        # Pack bottom bars BEFORE the expanding Response area so they always stay visible.
-        model_frame = ttk.Frame(bottom_chat)
-        model_frame.pack(side="bottom", fill="x", pady=(4, 0))
-        self.preload_btn = ttk.Button(
-            model_frame, text="\uf0e7", command=self._on_preload_model, style="SymbolOutline.TButton", width=3
-        )
-        self.preload_btn.pack(side="left", padx=(0, 6))
-        self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (uses current Ctx)")
-        self.model_combo = ThemedDropdown(
-            model_frame,
-            textvariable=self.model_var,
-            readonly=True,
-            width=8,
-            font=self._fonts["ui"],
-            theme=self._theme,
-            computed=self._computed_colors,
-            on_select=self._on_model_selected,
-            max_visible=10,
-            min_popup_width=280,
-        )
-        self.model_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
-
-        ctx_icon = ttk.Label(model_frame, text="\uf1c0", style="Symbol.TLabel")
-        ctx_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(ctx_icon, "Context size / num_ctx (Ctrl+K)")
-        self.ctx_combo = ThemedDropdown(
-            model_frame,
-            textvariable=self.ctx_var,
-            readonly=False,
-            width=12,
-            font=self._fonts["ui"],
-            theme=self._theme,
-            computed=self._computed_colors,
-            on_select=lambda _v: self._on_ctx_changed(return_focus=True),
-            on_commit=lambda from_enter=False: self._on_ctx_changed(return_focus=from_enter),
-            max_visible=12,
-            min_popup_width=180,
-        )
-        self.ctx_combo.pack(side="left", padx=(0, 8))
-
-        temp_icon = ttk.Label(model_frame, text="\uf2c9", style="Symbol.TLabel")
-        temp_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(temp_icon, "Temperature (Ctrl+T)")
-        self.temp_combo = ThemedDropdown(
-            model_frame,
-            textvariable=self.temp_var,
-            values=("Auto", "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"),
-            readonly=False,
-            width=6,
-            font=self._fonts["ui"],
-            theme=self._theme,
-            computed=self._computed_colors,
-            on_select=lambda _v: self._on_temp_changed(return_focus=True),
-            on_commit=lambda from_enter=False: self._on_temp_changed(return_focus=from_enter),
-            max_visible=10,
-            min_popup_width=100,
-        )
-        self.temp_combo.pack(side="left", padx=(0, 8))
-
-        rep_icon = ttk.Label(model_frame, text="\uf079", style="Symbol.TLabel")
-        rep_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(rep_icon, "Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops")
-        self.rep_combo = ThemedDropdown(
-            model_frame,
-            textvariable=self.rep_var,
-            values=("Auto", "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"),
-            readonly=False,
-            width=5,
-            font=self._fonts["ui"],
-            theme=self._theme,
-            computed=self._computed_colors,
-            on_select=lambda _v: self._on_rep_changed(return_focus=True),
-            on_commit=lambda from_enter=False: self._on_rep_changed(return_focus=from_enter),
-            max_visible=10,
-            min_popup_width=96,
-        )
-        self.rep_combo.pack(side="left", padx=(0, 8))
-
-        refresh_btn = ttk.Button(
-            model_frame, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=3
-        )
-        refresh_btn.pack(side="left")
-        self._attach_tooltip(refresh_btn, "Refresh models")
-
-        status_frame = ttk.Frame(bottom_chat)
-        status_frame.pack(side="bottom", fill="x", pady=(6, 2))
-        status_label = ttk.Label(
-            status_frame, textvariable=self.status_var, style="Status.TLabel", anchor="w", justify="left"
-        )
-        status_label.pack(side="left", fill="x", expand=True)
-
-        output_frame = ttk.Frame(bottom_chat, padding=(9, 4, 9, 4))
-        output_frame.pack(side="top", fill="both", expand=True)
-
-        output_hdr = ttk.Frame(output_frame)
-        output_hdr.pack(side="top", fill="x", pady=(0, 4))
-        ttk.Label(output_hdr, text="Response", style="SectionTitle.TLabel").pack(side="left")
+        # Response section (direct children of body_host)
+        self.output_title_lbl = ttk.Label(self.body_host, text="Response", style="SectionTitle.TLabel")
         self.compress_label = ttk.Label(
-            output_hdr,
+            self.body_host,
             textvariable=self.compress_info_var,
             style="CompressBadge.TLabel",
             anchor="e",
         )
-        self.compress_label.pack(side="right", padx=(8, 6))
-
-        output_body = ttk.Frame(output_frame)
-        output_body.pack(side="top", fill="both", expand=True)
-        self.output_scroll = ttk.Scrollbar(output_body, orient="vertical", style="Vertical.TScrollbar")
-        self.output_scroll.pack(side="right", fill="y", padx=(0, 6))
+        self.output_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
         self.output_text = tk.Text(
-            output_body,
+            self.body_host,
             width=1,
             height=1,
             wrap="word",
@@ -2230,13 +2096,102 @@ class OllamaGUI(Window):
             yscrollcommand=self.output_scroll.set,
             font=self._fonts["ui"],
         )
-        self.output_text.pack(side="left", fill="both", expand=True, padx=(8, 0))
         self.output_scroll.configure(command=self.output_text.yview)
         self.output_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=True), add="+")
         self.output_text.bind(
             "<ButtonRelease-1>", lambda _e: self._on_text_release(self.output_text, is_output=True), add="+"
         )
         self._configure_markdown_tags()
+
+        # Status line (direct child of body_host)
+        self.status_label = ttk.Label(
+            self.body_host, textvariable=self.status_var, style="Status.TLabel", anchor="w", justify="left"
+        )
+
+        # Bottom model bar: preload + expanding model dropdown on left, fixed knobs on right
+        self.preload_btn = ttk.Button(
+            self.body_host, text="\uf0e7", command=self._on_preload_model, style="SymbolOutline.TButton", width=3
+        )
+        self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (uses current Ctx)")
+        self.model_combo = ThemedDropdown(
+            self.body_host,
+            textvariable=self.model_var,
+            readonly=True,
+            width=8,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=self._on_model_selected,
+            max_visible=10,
+            min_popup_width=280,
+        )
+
+        self.model_right = ttk.Frame(self.body_host)
+        ctx_icon = ttk.Label(self.model_right, text="\uf1c0", style="Symbol.TLabel")
+        ctx_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(ctx_icon, "Context size / num_ctx (Ctrl+K)")
+        self.ctx_combo = ThemedDropdown(
+            self.model_right,
+            textvariable=self.ctx_var,
+            readonly=False,
+            width=12,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: self._on_ctx_changed(return_focus=True),
+            on_commit=lambda from_enter=False: self._on_ctx_changed(return_focus=from_enter),
+            max_visible=12,
+            min_popup_width=180,
+        )
+        self.ctx_combo.pack(side="left", padx=(0, 8))
+
+        temp_icon = ttk.Label(self.model_right, text="\uf2c9", style="Symbol.TLabel")
+        temp_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(temp_icon, "Temperature (Ctrl+T)")
+        self.temp_combo = ThemedDropdown(
+            self.model_right,
+            textvariable=self.temp_var,
+            values=("Auto", "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"),
+            readonly=False,
+            width=6,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: self._on_temp_changed(return_focus=True),
+            on_commit=lambda from_enter=False: self._on_temp_changed(return_focus=from_enter),
+            max_visible=10,
+            min_popup_width=100,
+        )
+        self.temp_combo.pack(side="left", padx=(0, 8))
+
+        rep_icon = ttk.Label(self.model_right, text="\uf079", style="Symbol.TLabel")
+        rep_icon.pack(side="left", padx=(0, 4))
+        self._attach_tooltip(rep_icon, "Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops")
+        self.rep_combo = ThemedDropdown(
+            self.model_right,
+            textvariable=self.rep_var,
+            values=("Auto", "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"),
+            readonly=False,
+            width=5,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: self._on_rep_changed(return_focus=True),
+            on_commit=lambda from_enter=False: self._on_rep_changed(return_focus=from_enter),
+            max_visible=10,
+            min_popup_width=96,
+        )
+        self.rep_combo.pack(side="left", padx=(0, 8))
+
+        refresh_btn = ttk.Button(
+            self.model_right, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=3
+        )
+        refresh_btn.pack(side="left")
+        self._attach_tooltip(refresh_btn, "Refresh models")
+
+        # Keep right-anchored controls stacked above left controls if the window gets very narrow
+        self.controls_right.lift()
+        self.model_right.lift()
 
         self._populate_sessions()
 
@@ -2452,6 +2407,119 @@ class OllamaGUI(Window):
         self._on_raw_mode_changed()
         return "break"
 
+    def _place_if_changed(
+        self,
+        widget: tk.Widget,
+        x: int,
+        y: int,
+        width: int | None = None,
+        height: int | None = None,
+        anchor: str = "nw",
+    ) -> None:
+        key = (x, y, -1 if width is None else width, -1 if height is None else height, anchor)
+        if self._place_cache.get(widget) == key:
+            return
+        self._place_cache[widget] = key
+        kw: dict[str, object] = {"x": x, "y": y, "anchor": anchor}
+        if width is not None:
+            kw["width"] = width
+        if height is not None:
+            kw["height"] = height
+        widget.place(**kw)
+
+    def _layout_body(self, force: bool = False) -> None:
+        w = self.body_host.winfo_width()
+        h = self.body_host.winfo_height()
+        if w <= 1 or h <= 1:
+            return
+        if force:
+            self._place_cache.clear()
+
+        sb_w = max(12, self.prompt_scroll.winfo_reqwidth())
+        p_hdr_h = max(20, self.prompt_title_lbl.winfo_reqheight(), self.prompt_session_label.winfo_reqheight())
+        ctrl_h = max(26, self.controls_left.winfo_reqheight(), self.controls_right.winfo_reqheight())
+        o_hdr_h = max(20, self.output_title_lbl.winfo_reqheight(), self.compress_label.winfo_reqheight())
+        status_h = max(18, self.status_label.winfo_reqheight())
+        preload_w = max(28, self.preload_btn.winfo_reqwidth())
+        model_h = max(
+            28,
+            self.preload_btn.winfo_reqheight(),
+            self.model_combo.winfo_reqheight(),
+            self.model_right.winfo_reqheight(),
+        )
+        model_right_w = self.model_right.winfo_reqwidth()
+
+        # Horizontal split: Sessions + sash on left; right-anchored controls & scrollbars stay locked to W
+        if self._sidebar_collapsed:
+            chat_x = 0
+            chat_w = w
+            self._applied_sidebar_w = 0
+            if self._sidebar_placed:
+                self.session_frame.place_forget()
+                self.h_sash.place_forget()
+                self._place_cache.pop(self.session_frame, None)
+                self._place_cache.pop(self.h_sash, None)
+                self._sidebar_placed = False
+        else:
+            max_sw = max(110, w - 387)
+            sw = max(110, min(max_sw, self._sidebar_width))
+            self._applied_sidebar_w = sw
+            chat_x = sw + 7
+            chat_w = max(200, w - chat_x)
+            self._place_if_changed(self.session_frame, 0, 0, sw, h)
+            self._place_if_changed(self.h_sash, sw, 0, 7, h)
+            self._sidebar_placed = True
+
+        # Vertical split: Prompt on top, sash, then Controls + Response + Status + Model bar
+        bottom_fixed = ctrl_h + 10 + o_hdr_h + 8 + status_h + 8 + model_h + 4
+        min_bottom_h = max(220, bottom_fixed + 60)
+        max_ph = max(110, h - 7 - min_bottom_h)
+        ph = max(110, min(max_ph, self._prompt_height))
+        self._applied_prompt_h = ph
+
+        # Prompt section (right edge of prompt_text & prompt_scroll stays locked at W - 15)
+        p_hdr_y = 4
+        text_left = chat_x + 17
+        scroll_x = w - 15 - sb_w
+        text_w = max(80, scroll_x - text_left)
+        p_text_y = p_hdr_y + p_hdr_h + 4
+        p_text_h = max(32, ph - p_text_y - 8)
+
+        self._place_if_changed(self.prompt_title_lbl, chat_x + 9, p_hdr_y)
+        self._place_if_changed(self.prompt_session_label, w - 15, p_hdr_y, anchor="ne")
+        self._place_if_changed(self.prompt_text, text_left, p_text_y, text_w, p_text_h)
+        self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
+
+        # Vertical sash
+        self._place_if_changed(self.v_sash, chat_x, ph, chat_w, 7)
+
+        # Controls bar (right strip locked to W - 15, matching scrollbar right edge)
+        ctrl_y = ph + 11
+        self._place_if_changed(self.controls_left, chat_x, ctrl_y, height=ctrl_h)
+        self._place_if_changed(self.controls_right, w - 15, ctrl_y, height=ctrl_h, anchor="ne")
+
+        # Bottom bars anchored to bottom edge
+        model_y = h - model_h
+        mr_w = min(model_right_w, max(0, chat_w - preload_w - 80))
+        combo_x = chat_x + preload_w + 6
+        combo_w = max(60, (w - mr_w - 8) - combo_x)
+        self._place_if_changed(self.preload_btn, chat_x, model_y, preload_w, model_h)
+        self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
+        self._place_if_changed(self.model_right, w, model_y, mr_w, model_h, anchor="ne")
+
+        status_y = model_y - 6 - status_h
+        self._place_if_changed(self.status_label, chat_x, status_y, chat_w, status_h)
+
+        # Response section fills remaining height between controls and status
+        o_hdr_y = ctrl_y + ctrl_h + 10
+        o_text_y = o_hdr_y + o_hdr_h + 4
+        o_text_h = max(40, status_y - 6 - o_text_y)
+
+        self._place_if_changed(self.output_title_lbl, chat_x + 9, o_hdr_y)
+        self._place_if_changed(self.compress_label, w - 15, o_hdr_y, anchor="ne")
+        self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
+        self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
+
     def _bind_sash_events(self, sash: tk.Frame, line: tk.Frame, axis: str) -> None:
         def _on_enter(_e: tk.Event) -> None:
             line.configure(bg=self._theme["accent"])
@@ -2467,10 +2535,10 @@ class OllamaGUI(Window):
             line.configure(bg=self._theme["accent"])
             if axis == "h":
                 self._h_drag_start_x = e.x_root
-                self._h_drag_start_w = max(110, self.session_frame.winfo_width())
+                self._h_drag_start_w = max(110, self._applied_sidebar_w or self._sidebar_width)
             else:
                 self._v_drag_start_y = e.y_root
-                self._v_drag_start_h = max(110, self.prompt_frame.winfo_height())
+                self._v_drag_start_h = max(110, self._applied_prompt_h or self._prompt_height)
             return "break"
 
         def _on_motion(e: tk.Event) -> str:
@@ -2481,17 +2549,15 @@ class OllamaGUI(Window):
                 max_w = max(110, avail_w - 387)
                 new_w = max(110, min(max_w, self._h_drag_start_w + (e.x_root - self._h_drag_start_x)))
                 if new_w != self._applied_sidebar_w:
-                    self._applied_sidebar_w = new_w
                     self._sidebar_width = new_w
-                    self.body_host.columnconfigure(0, minsize=new_w)
+                    self._layout_body()
             else:
-                avail_h = self.chat_host.winfo_height()
+                avail_h = self.body_host.winfo_height()
                 max_h = max(110, avail_h - 227)
                 new_h = max(110, min(max_h, self._v_drag_start_h + (e.y_root - self._v_drag_start_y)))
                 if new_h != self._applied_prompt_h:
-                    self._applied_prompt_h = new_h
                     self._prompt_height = new_h
-                    self.chat_host.rowconfigure(0, minsize=new_h)
+                    self._layout_body()
             return "break"
 
         def _on_release(_e: tk.Event) -> str:
@@ -2511,29 +2577,14 @@ class OllamaGUI(Window):
 
     def _on_body_configure(self, event: tk.Event) -> None:
         w = int(event.width)
-        if w == self._last_body_w:
+        h = int(event.height)
+        if w == self._last_body_w and h == self._last_body_h:
             return
         self._last_body_w = w
+        self._last_body_h = h
         ThemedDropdown.close_any()
         self._hide_tooltip()
-        if not self._sidebar_collapsed and w > 200:
-            max_w = max(110, w - 387)
-            clamped_w = max(110, min(max_w, self._sidebar_width))
-            if clamped_w != self._applied_sidebar_w:
-                self._applied_sidebar_w = clamped_w
-                self.body_host.columnconfigure(0, minsize=clamped_w)
-
-    def _on_chat_configure(self, event: tk.Event) -> None:
-        h = int(event.height)
-        if h == self._last_chat_h:
-            return
-        self._last_chat_h = h
-        if h > 200:
-            max_h = max(110, h - 227)
-            clamped_h = max(110, min(max_h, self._prompt_height))
-            if clamped_h != self._applied_prompt_h:
-                self._applied_prompt_h = clamped_h
-                self.chat_host.rowconfigure(0, minsize=clamped_h)
+        self._layout_body()
 
     def _schedule_save_config(self) -> None:
         if self._save_config_after_id is not None:
@@ -2550,26 +2601,14 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._hide_tooltip()
         if self._sidebar_collapsed:
-            avail_w = self.body_host.winfo_width()
-            max_w = max(110, avail_w - 387) if avail_w > 200 else max(110, self._sidebar_width)
-            clamped_w = max(110, min(max_w, self._sidebar_width))
             self._sidebar_collapsed = False
-            self._applied_sidebar_w = clamped_w
-            self.body_host.columnconfigure(0, minsize=clamped_w)
-            self.body_host.columnconfigure(1, minsize=7)
-            self.session_frame.grid(row=0, column=0, sticky="nsew")
-            self.h_sash.grid(row=0, column=1, sticky="nsew")
             self.sidebar_toggle_btn.configure(text="«")
         else:
             if self._sidebar_width >= 110:
                 self._pane_positions["sidebar"] = self._sidebar_width
             self._sidebar_collapsed = True
-            self._applied_sidebar_w = 0
-            self.session_frame.grid_remove()
-            self.h_sash.grid_remove()
-            self.body_host.columnconfigure(0, minsize=0)
-            self.body_host.columnconfigure(1, minsize=0)
             self.sidebar_toggle_btn.configure(text="»")
+        self._layout_body()
         self._schedule_save_config()
         return "break"
 
@@ -4742,6 +4781,7 @@ class OllamaGUI(Window):
         self._update_ctx_display()
         self._update_gpu_label_style()
         self._update_skills_button()
+        self.after_idle(lambda: self._layout_body(force=True))
 
     def _active_skill_paths(self) -> list[str]:
         session = self.session_var.get()

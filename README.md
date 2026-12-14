@@ -127,7 +127,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
   - Create (`+`), duplicate/branch (`\uf24d`, deep-copying transcript, history, skills, model, and context count), rename (`\uf040` / double-click / `F2`), and delete (`−`).
   - **Per-session model persistence:** Switching sessions automatically restores each session's selected model and context metadata.
   - Borderless `ttk.Treeview` keeps the **active session** permanently highlighted in bold near-black text on your theme's accent color, and auto-scrolls Response to the newest text on switch.
-- **Smooth resizable panes & scrollbars:** Geometry-isolated grid splitters with hover-highlighted horizontal/vertical sashes (positions persisted in `~/.ollama_gui.json` and auto-clamped cleanly on window resize/tiling), plus themed vertical scrollbars on both Prompt and Response.
+- **Smooth resizable panes & scrollbars:** Flat 1-level `place()` splitters with stationary right-anchored controls/scrollbars and hover-highlighted horizontal/vertical sashes (positions persisted in `~/.ollama_gui.json` and auto-clamped cleanly on window resize/tiling), plus themed vertical scrollbars on both Prompt and Response.
 
 ### Live Telemetry & Model Controls
 - **Top-right telemetry cluster:**
