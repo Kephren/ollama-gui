@@ -890,6 +890,7 @@ class OllamaGUI(Window):
         self._available_models: list[str] = []
         self.auto_search_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
+        self.raw_mode_var = tk.BooleanVar(value=False)
         # Queue used to marshal messages from worker threads back to the UI thread.
         self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -1209,6 +1210,7 @@ class OllamaGUI(Window):
 
         # Block-level tags first (lower priority than inline tags below)
         t.tag_configure("md_body", font=("sans-serif", ui_sz), foreground=text, spacing1=1, spacing2=2, spacing3=1)
+        t.tag_configure("md_raw", font=("monospace", mono_sz), foreground=text, spacing1=1, spacing2=1, spacing3=1)
         t.tag_configure("md_h1", font=("sans-serif", ui_sz + 5, "bold"), foreground=accent, spacing1=8, spacing3=4)
         t.tag_configure("md_h2", font=("sans-serif", ui_sz + 3, "bold"), foreground=accent, spacing1=7, spacing3=3)
         t.tag_configure("md_h3", font=("sans-serif", ui_sz + 1, "bold"), foreground=text, spacing1=5, spacing3=2)
@@ -1663,6 +1665,15 @@ class OllamaGUI(Window):
             auto_comp_cb,
             f"Automatically summarize older turns when context reaches {int(AUTO_COMPRESS_THRESHOLD * 100)}%",
         )
+        raw_cb = ttk.Checkbutton(
+            controls_frame,
+            text="Raw",
+            variable=self.raw_mode_var,
+            command=self._on_raw_mode_changed,
+            style="TCheckbutton",
+        )
+        raw_cb.pack(side="left", padx=(6, 4))
+        self._attach_tooltip(raw_cb, "Toggle raw unformatted Markdown text (Ctrl+Shift+R)")
         self.submit_btn = ttk.Button(
             controls_frame, text="Send", command=self._on_generate, style="Accent.TButton", width=6
         )
@@ -1921,7 +1932,8 @@ class OllamaGUI(Window):
         self.bind_all("<Control-t>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
         self.bind_all("<Control-T>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
         self.bind_all("<Control-r>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
-        self.bind_all("<Control-R>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
+        self.bind_all("<Control-R>", lambda _e: self._toggle_raw_mode())
+        self.bind_all("<Control-Shift-R>", lambda _e: self._toggle_raw_mode())
         self.bind_all("<Control-b>", lambda _e: self._toggle_sidebar())
         self.bind_all("<Control-B>", lambda _e: self._toggle_sidebar())
         self.bind_all("<Control-period>", lambda _e: self._on_stop_generation())
@@ -1955,6 +1967,16 @@ class OllamaGUI(Window):
             self._apply_theme_live()
             self._save_config()
         self.status_var.set(f"Font size: {self._font_size}pt")
+        return "break"
+
+    def _on_raw_mode_changed(self) -> None:
+        self._schedule_render(immediate=True)
+        mode_name = "Raw text" if self.raw_mode_var.get() else "Formatted Markdown"
+        self.status_var.set(f"View: {mode_name}")
+
+    def _toggle_raw_mode(self) -> str:
+        self.raw_mode_var.set(not self.raw_mode_var.get())
+        self._on_raw_mode_changed()
         return "break"
 
     def _toggle_sidebar(self) -> str:
@@ -3185,6 +3207,16 @@ class OllamaGUI(Window):
 
         content = raw_text.lstrip("\n")
         if not content:
+            t.configure(state="disabled")
+            return
+
+        if self.raw_mode_var.get():
+            t.insert("1.0", content, ("md_raw",))
+            t.tag_raise("sel")
+            if at_bottom:
+                t.see("end")
+            else:
+                t.yview_moveto(saved_top)
             t.configure(state="disabled")
             return
 
