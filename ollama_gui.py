@@ -1210,6 +1210,7 @@ class OllamaGUI(Window):
         super().__init__(themename="darkly", scaling=self._ui_scaling)
         self.title("Ollama Desktop UI")
         self.geometry("1150x860")
+        self.minsize(640, 460)
 
         # Configuration and state
         self.api_base = DEFAULT_API_BASE
@@ -1244,6 +1245,18 @@ class OllamaGUI(Window):
         self._font_size = DEFAULT_FONT_SIZE
         self._pane_positions: dict[str, int] = {}
         self._sidebar_collapsed = False
+        self._sidebar_width = 220
+        self._prompt_height = 220
+        self._applied_sidebar_w = 220
+        self._applied_prompt_h = 220
+        self._last_body_w = 0
+        self._last_chat_h = 0
+        self._dragging_sash: str | None = None
+        self._h_drag_start_x = 0
+        self._h_drag_start_w = 220
+        self._v_drag_start_y = 0
+        self._v_drag_start_h = 220
+        self._save_config_after_id: str | None = None
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
         self._model_supports_thinking: bool = False
@@ -1280,7 +1293,6 @@ class OllamaGUI(Window):
         self._setup_style()
         self._build_layout()
         self._bind_shortcuts()
-        self.after(80, self._restore_pane_positions)
         self._start_queue_processor()
         self._start_omarchy_theme_watcher()
         self._start_ps_watcher()
@@ -1857,26 +1869,53 @@ class OllamaGUI(Window):
         self.tps_label = ttk.Label(telemetry_frame, textvariable=self.tps_var, style="Speed.TLabel")
         self.tps_label.pack(side="left")
 
-        # Horizontal resizable paned layout: Sessions (left) | Chat area (right)
-        self.main_pane = tk.PanedWindow(
-            self,
-            orient="horizontal",
-            sashwidth=7,
-            sashpad=2,
-            sashrelief="flat",
-            sashcursor="sb_h_double_arrow",
-            bd=0,
-            opaqueresize=True,
-            bg=sash_color,
-        )
-        self.main_pane.pack(fill="both", expand=True, padx=10, pady=(2, 10))
-        self.main_pane.bind("<ButtonRelease-1>", lambda _e: self._save_pane_positions())
+        # Resolve saved split sizes up front so initial paint has zero delayed jump.
+        saved_sidebar = self._pane_positions.get("sidebar")
+        self._sidebar_width = max(110, int(saved_sidebar)) if isinstance(saved_sidebar, int) else 220
+        saved_prompt = self._pane_positions.get("prompt_height")
+        self._prompt_height = max(110, int(saved_prompt)) if isinstance(saved_prompt, int) else 220
+        self._applied_sidebar_w = 0 if self._sidebar_collapsed else self._sidebar_width
+        self._applied_prompt_h = self._prompt_height
 
-        # Session list on the left (collapsible)
-        self.session_frame = ttk.Labelframe(self.main_pane, text="Sessions")
+        # Horizontal split host (grid_propagate=False isolates the window & top bar from pane geometry churn)
+        self.body_host = ttk.Frame(self)
+        self.body_host.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+        self.body_host.grid_propagate(False)
+        self.body_host.rowconfigure(0, weight=1)
+        self.body_host.columnconfigure(0, weight=0, minsize=0 if self._sidebar_collapsed else self._sidebar_width)
+        self.body_host.columnconfigure(1, weight=0, minsize=0 if self._sidebar_collapsed else 7)
+        self.body_host.columnconfigure(2, weight=1, minsize=380)
+        self.body_host.bind("<Configure>", self._on_body_configure)
+
+        # Session list on the left (collapsible in place without remapping the chat pane)
+        self.session_frame = ttk.Labelframe(self.body_host, text="Sessions")
+        self.session_frame.pack_propagate(False)
         session_frame = self.session_frame
-        if not self._sidebar_collapsed:
-            self.main_pane.add(session_frame, minsize=110, width=220, stretch="never")
+        self.session_frame.grid(row=0, column=0, sticky="nsew")
+
+        self.h_sash = tk.Frame(
+            self.body_host,
+            width=7,
+            bg=bg,
+            cursor="sb_h_double_arrow",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.h_sash_line = tk.Frame(
+            self.h_sash,
+            width=2,
+            bg=sash_color,
+            cursor="sb_h_double_arrow",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.h_sash_line.place(relx=0.5, rely=0.02, relheight=0.96, width=2, anchor="n")
+        self.h_sash.grid(row=0, column=1, sticky="nsew")
+        self._bind_sash_events(self.h_sash, self.h_sash_line, "h")
+
+        if self._sidebar_collapsed:
+            self.session_frame.grid_remove()
+            self.h_sash.grid_remove()
 
         session_buttons = ttk.Frame(session_frame)
         session_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
@@ -1917,7 +1956,7 @@ class OllamaGUI(Window):
             show="tree",
             selectmode="browse",
             style="Sessions.Treeview",
-            height=6,
+            height=1,
         )
         self.session_list.column("#0", width=100, minwidth=60, stretch=True)
         self.session_list.tag_configure(
@@ -1936,23 +1975,20 @@ class OllamaGUI(Window):
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
-        # Vertical resizable paned layout on the right: Prompt (top) | Controls + Response (bottom)
-        self.chat_pane = tk.PanedWindow(
-            self.main_pane,
-            orient="vertical",
-            sashwidth=7,
-            sashpad=2,
-            sashrelief="flat",
-            sashcursor="sb_v_double_arrow",
-            bd=0,
-            opaqueresize=True,
-            bg=sash_color,
-        )
-        self.main_pane.add(self.chat_pane, minsize=380, stretch="always")
-        self.chat_pane.bind("<ButtonRelease-1>", lambda _e: self._save_pane_positions())
+        # Vertical split host on the right: Prompt (top) | Sash | Controls + Response (bottom)
+        self.chat_host = ttk.Frame(self.body_host)
+        self.chat_host.grid(row=0, column=2, sticky="nsew")
+        self.chat_host.grid_propagate(False)
+        self.chat_host.columnconfigure(0, weight=1)
+        self.chat_host.rowconfigure(0, weight=0, minsize=self._prompt_height)
+        self.chat_host.rowconfigure(1, weight=0, minsize=7)
+        self.chat_host.rowconfigure(2, weight=1, minsize=220)
+        self.chat_host.bind("<Configure>", self._on_chat_configure)
 
-        prompt_frame = ttk.Frame(self.chat_pane, padding=(9, 4, 9, 8))
-        self.chat_pane.add(prompt_frame, minsize=110, height=220, stretch="never")
+        self.prompt_frame = ttk.Frame(self.chat_host, padding=(9, 4, 9, 8))
+        self.prompt_frame.pack_propagate(False)
+        self.prompt_frame.grid(row=0, column=0, sticky="nsew")
+        prompt_frame = self.prompt_frame
 
         prompt_hdr = ttk.Frame(prompt_frame)
         prompt_hdr.pack(side="top", fill="x", pady=(0, 4))
@@ -1974,7 +2010,8 @@ class OllamaGUI(Window):
         self.prompt_scroll.pack(side="right", fill="y", padx=(0, 6))
         self.prompt_text = tk.Text(
             prompt_body,
-            height=4,
+            width=1,
+            height=1,
             wrap="word",
             bg=panel,
             fg=text,
@@ -1991,8 +2028,30 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
         self.prompt_text.focus_set()
 
-        bottom_chat = ttk.Frame(self.chat_pane)
-        self.chat_pane.add(bottom_chat, minsize=220, stretch="always")
+        self.v_sash = tk.Frame(
+            self.chat_host,
+            height=7,
+            bg=bg,
+            cursor="sb_v_double_arrow",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.v_sash_line = tk.Frame(
+            self.v_sash,
+            height=2,
+            bg=sash_color,
+            cursor="sb_v_double_arrow",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.v_sash_line.place(relx=0.01, rely=0.5, relwidth=0.98, height=2, anchor="w")
+        self.v_sash.grid(row=1, column=0, sticky="nsew")
+        self._bind_sash_events(self.v_sash, self.v_sash_line, "v")
+
+        self.bottom_chat = ttk.Frame(self.chat_host)
+        self.bottom_chat.pack_propagate(False)
+        self.bottom_chat.grid(row=2, column=0, sticky="nsew")
+        bottom_chat = self.bottom_chat
 
         controls_frame = ttk.Frame(bottom_chat)
         controls_frame.pack(side="top", fill="x", pady=(4, 6))
@@ -2057,7 +2116,7 @@ class OllamaGUI(Window):
             model_frame,
             textvariable=self.model_var,
             readonly=True,
-            width=18,
+            width=8,
             font=self._fonts["ui"],
             theme=self._theme,
             computed=self._computed_colors,
@@ -2156,7 +2215,8 @@ class OllamaGUI(Window):
         self.output_scroll.pack(side="right", fill="y", padx=(0, 6))
         self.output_text = tk.Text(
             output_body,
-            height=4,
+            width=1,
+            height=1,
             wrap="word",
             state="disabled",
             bg=panel,
@@ -2392,54 +2452,136 @@ class OllamaGUI(Window):
         self._on_raw_mode_changed()
         return "break"
 
+    def _bind_sash_events(self, sash: tk.Frame, line: tk.Frame, axis: str) -> None:
+        def _on_enter(_e: tk.Event) -> None:
+            line.configure(bg=self._theme["accent"])
+
+        def _on_leave(_e: tk.Event) -> None:
+            if self._dragging_sash != axis:
+                line.configure(bg=self._computed_colors["sash"])
+
+        def _on_press(e: tk.Event) -> str:
+            ThemedDropdown.close_any()
+            self._hide_tooltip()
+            self._dragging_sash = axis
+            line.configure(bg=self._theme["accent"])
+            if axis == "h":
+                self._h_drag_start_x = e.x_root
+                self._h_drag_start_w = max(110, self.session_frame.winfo_width())
+            else:
+                self._v_drag_start_y = e.y_root
+                self._v_drag_start_h = max(110, self.prompt_frame.winfo_height())
+            return "break"
+
+        def _on_motion(e: tk.Event) -> str:
+            if self._dragging_sash != axis:
+                return "break"
+            if axis == "h":
+                avail_w = self.body_host.winfo_width()
+                max_w = max(110, avail_w - 387)
+                new_w = max(110, min(max_w, self._h_drag_start_w + (e.x_root - self._h_drag_start_x)))
+                if new_w != self._applied_sidebar_w:
+                    self._applied_sidebar_w = new_w
+                    self._sidebar_width = new_w
+                    self.body_host.columnconfigure(0, minsize=new_w)
+            else:
+                avail_h = self.chat_host.winfo_height()
+                max_h = max(110, avail_h - 227)
+                new_h = max(110, min(max_h, self._v_drag_start_h + (e.y_root - self._v_drag_start_y)))
+                if new_h != self._applied_prompt_h:
+                    self._applied_prompt_h = new_h
+                    self._prompt_height = new_h
+                    self.chat_host.rowconfigure(0, minsize=new_h)
+            return "break"
+
+        def _on_release(_e: tk.Event) -> str:
+            if self._dragging_sash == axis:
+                self._dragging_sash = None
+                line.configure(bg=self._computed_colors["sash"])
+                self._capture_pane_positions()
+                self._schedule_save_config()
+            return "break"
+
+        for w in (sash, line):
+            w.bind("<Enter>", _on_enter)
+            w.bind("<Leave>", _on_leave)
+            w.bind("<ButtonPress-1>", _on_press)
+            w.bind("<B1-Motion>", _on_motion)
+            w.bind("<ButtonRelease-1>", _on_release)
+
+    def _on_body_configure(self, event: tk.Event) -> None:
+        w = int(event.width)
+        if w == self._last_body_w:
+            return
+        self._last_body_w = w
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
+        if not self._sidebar_collapsed and w > 200:
+            max_w = max(110, w - 387)
+            clamped_w = max(110, min(max_w, self._sidebar_width))
+            if clamped_w != self._applied_sidebar_w:
+                self._applied_sidebar_w = clamped_w
+                self.body_host.columnconfigure(0, minsize=clamped_w)
+
+    def _on_chat_configure(self, event: tk.Event) -> None:
+        h = int(event.height)
+        if h == self._last_chat_h:
+            return
+        self._last_chat_h = h
+        if h > 200:
+            max_h = max(110, h - 227)
+            clamped_h = max(110, min(max_h, self._prompt_height))
+            if clamped_h != self._applied_prompt_h:
+                self._applied_prompt_h = clamped_h
+                self.chat_host.rowconfigure(0, minsize=clamped_h)
+
+    def _schedule_save_config(self) -> None:
+        if self._save_config_after_id is not None:
+            try:
+                self.after_cancel(self._save_config_after_id)
+            except Exception:
+                pass
+        def _flush() -> None:
+            self._save_config_after_id = None
+            self._save_config()
+        self._save_config_after_id = self.after(180, _flush)
+
     def _toggle_sidebar(self) -> str:
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
         if self._sidebar_collapsed:
-            saved_w = int(self._pane_positions.get("sidebar", 220))
-            saved_w = max(110, saved_w)
-            self.main_pane.add(self.session_frame, before=self.chat_pane, minsize=110, width=saved_w, stretch="never")
+            avail_w = self.body_host.winfo_width()
+            max_w = max(110, avail_w - 387) if avail_w > 200 else max(110, self._sidebar_width)
+            clamped_w = max(110, min(max_w, self._sidebar_width))
             self._sidebar_collapsed = False
+            self._applied_sidebar_w = clamped_w
+            self.body_host.columnconfigure(0, minsize=clamped_w)
+            self.body_host.columnconfigure(1, minsize=7)
+            self.session_frame.grid(row=0, column=0, sticky="nsew")
+            self.h_sash.grid(row=0, column=1, sticky="nsew")
             self.sidebar_toggle_btn.configure(text="«")
-            self.after(20, self._restore_pane_positions)
         else:
-            self._capture_pane_positions()
-            self.main_pane.forget(self.session_frame)
+            if self._sidebar_width >= 110:
+                self._pane_positions["sidebar"] = self._sidebar_width
             self._sidebar_collapsed = True
+            self._applied_sidebar_w = 0
+            self.session_frame.grid_remove()
+            self.h_sash.grid_remove()
+            self.body_host.columnconfigure(0, minsize=0)
+            self.body_host.columnconfigure(1, minsize=0)
             self.sidebar_toggle_btn.configure(text="»")
-        self._save_config()
+        self._schedule_save_config()
         return "break"
 
     def _capture_pane_positions(self) -> None:
-        try:
-            if not self._sidebar_collapsed and len(self.main_pane.panes()) >= 2:
-                sidebar_x = int(self.main_pane.sash_coord(0)[0])
-                if sidebar_x >= 90:
-                    self._pane_positions["sidebar"] = sidebar_x
-            prompt_y = int(self.chat_pane.sash_coord(0)[1])
-            if prompt_y >= 80:
-                self._pane_positions["prompt_height"] = prompt_y
-        except Exception:
-            pass
+        if self._sidebar_width >= 110:
+            self._pane_positions["sidebar"] = int(self._sidebar_width)
+        if self._prompt_height >= 110:
+            self._pane_positions["prompt_height"] = int(self._prompt_height)
 
     def _save_pane_positions(self) -> None:
         self._capture_pane_positions()
-        self._save_config()
-
-    def _restore_pane_positions(self) -> None:
-        try:
-            self.update_idletasks()
-            if not self._sidebar_collapsed and len(self.main_pane.panes()) >= 2:
-                sidebar_x = self._pane_positions.get("sidebar")
-                if isinstance(sidebar_x, int):
-                    max_w = max(160, self.main_pane.winfo_width() - 380)
-                    clamped_x = max(110, min(max_w, sidebar_x))
-                    self.main_pane.sash_place(0, clamped_x, 0)
-            prompt_y = self._pane_positions.get("prompt_height")
-            if isinstance(prompt_y, int):
-                max_h = max(140, self.chat_pane.winfo_height() - 220)
-                clamped_y = max(110, min(max_h, prompt_y))
-                self.chat_pane.sash_place(0, 0, clamped_y)
-        except Exception:
-            pass
+        self._schedule_save_config()
 
     def _start_omarchy_theme_watcher(self) -> None:
         self.after(2000, self._poll_omarchy_theme)
@@ -4564,8 +4706,10 @@ class OllamaGUI(Window):
         sash_color = self._computed_colors["sash"]
 
         self.configure(bg=bg)
-        for pane in (self.main_pane, self.chat_pane):
-            pane.configure(bg=sash_color)
+        for sash in (self.h_sash, self.v_sash):
+            sash.configure(bg=bg)
+        for line in (self.h_sash_line, self.v_sash_line):
+            line.configure(bg=sash_color)
         self.prompt_text.configure(
             bg=panel,
             fg=text,
@@ -5157,6 +5301,12 @@ class OllamaGUI(Window):
             except Exception:
                 pass
             self._active_resp = None
+        if self._save_config_after_id is not None:
+            try:
+                self.after_cancel(self._save_config_after_id)
+            except Exception:
+                pass
+            self._save_config_after_id = None
         self._capture_pane_positions()
         self._save_config()
         self.destroy()

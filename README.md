@@ -121,13 +121,13 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
   - Picks up both `*.md` and `<subfolder>/SKILL.md` / `SKILLS.md`, plus **`+ Add File…`** for any file anywhere on disk.
 
 ### Sessions & Resizable Layout
-- **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+B`):** Hides cleanly to give 100% width to Prompt & Response, remembers width and collapsed state, and displays the **active session name** right-aligned on the **Prompt** header line (click it to toggle the sidebar).
+- **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+B`):** Collapses and expands in a single layout pass without unmapping or shifting the Prompt/Response split, remembers width and collapsed state, and displays the **active session name** right-aligned on the **Prompt** header line (click it to toggle the sidebar).
 - **Full session management:**
   - Reorder via drag-and-drop, `↑` / `↓` buttons, or `Alt+Up` / `Alt+Down` (**top session is always the default on launch**).
   - Create (`+`), duplicate/branch (`\uf24d`, deep-copying transcript, history, skills, model, and context count), rename (`\uf040` / double-click / `F2`), and delete (`−`).
   - **Per-session model persistence:** Switching sessions automatically restores each session's selected model and context metadata.
   - Borderless `ttk.Treeview` keeps the **active session** permanently highlighted in bold near-black text on your theme's accent color, and auto-scrolls Response to the newest text on switch.
-- **Resizable panes & scrollbars:** Horizontal sidebar divider and vertical Prompt/Response divider (positions persisted in `~/.ollama_gui.json`), plus themed vertical scrollbars on both Prompt and Response.
+- **Smooth resizable panes & scrollbars:** Geometry-isolated grid splitters with hover-highlighted horizontal/vertical sashes (positions persisted in `~/.ollama_gui.json` and auto-clamped cleanly on window resize/tiling), plus themed vertical scrollbars on both Prompt and Response.
 
 ### Live Telemetry & Model Controls
 - **Top-right telemetry cluster:**
