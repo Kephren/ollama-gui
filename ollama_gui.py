@@ -25,7 +25,7 @@ import tomllib
 import webbrowser
 from html import unescape
 from pathlib import Path
-from tkinter import colorchooser, font as tkfont, messagebox, simpledialog
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simpledialog
 from urllib import error, parse, request
 
 import ttkbootstrap as ttk
@@ -38,6 +38,12 @@ OMARCHY_CURRENT_DIR = Path.home() / ".local/state/omarchy/current"
 OMARCHY_THEME_DIRS = (
     Path("/usr/share/omarchy/themes"),
     Path.home() / ".config/omarchy/themes",
+)
+DEFAULT_SKILLS_DIR = Path.home() / ".config/ollama-gui/skills"
+SKILL_SEARCH_DIRS = (
+    DEFAULT_SKILLS_DIR,
+    Path.home() / ".agents/skills",
+    Path.home() / ".gemini/config/skills",
 )
 
 DEFAULT_UI_SCALING = 2.13  # ~1.6x HiDPI (96 DPI * 1.6 / 72)
@@ -200,6 +206,97 @@ def _discover_omarchy_themes() -> dict[str, dict[str, str]]:
             if palette:
                 found[_pretty_theme_name(toml_path.parent.name)] = palette
     return dict(sorted(found.items(), key=lambda kv: kv[0].lower()))
+
+
+def _parse_skill_file(path: Path) -> tuple[str, str, str, int]:
+    """Read a SKILL.md / SKILLS.md / *.md file and return (name, description, body, est_tokens)."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    name = ""
+    desc = ""
+    body = raw
+    fm = re.match(r"^\s*---\s*\n(.*?)\n---\s*\n?(.*)$", raw, flags=re.DOTALL)
+    if fm:
+        header, body = fm.group(1), fm.group(2)
+        nm = re.search(r"^\s*name\s*:\s*(.+)$", header, flags=re.MULTILINE)
+        dm = re.search(r"^\s*description\s*:\s*(.*)$", header, flags=re.MULTILINE)
+        if nm:
+            name = nm.group(1).strip().strip("\"'")
+        if dm:
+            val = dm.group(1).strip().strip("\"'")
+            if val in (">", "|", ">-", "|-"):
+                after = header[dm.end():].splitlines()
+                desc_parts: list[str] = []
+                for ln in after:
+                    if not ln.strip():
+                        if desc_parts:
+                            break
+                        continue
+                    if ln[0].isspace():
+                        desc_parts.append(ln.strip())
+                    else:
+                        break
+                desc = " ".join(desc_parts)
+            else:
+                desc = val
+    body = body.strip()
+    if not name:
+        if path.name.lower() in ("skill.md", "skills.md") and path.parent.name:
+            name = path.parent.name
+        else:
+            name = path.stem
+    est_tokens = max(1, len(body) // 4) if body else 0
+    return name, desc, body, est_tokens
+
+
+def _discover_skill_files() -> list[Path]:
+    """Find SKILL.md, SKILLS.md, and *.md files in standard skill folders."""
+    seen: set[Path] = set()
+    found: list[Path] = []
+    for base in SKILL_SEARCH_DIRS:
+        if not base.is_dir():
+            continue
+        candidates: list[Path] = []
+        candidates.extend(sorted(base.glob("*.md")))
+        for sub in sorted(base.iterdir()):
+            if sub.is_dir():
+                for fname in ("SKILL.md", "SKILLS.md", "skill.md", "skills.md"):
+                    p = sub / fname
+                    if p.is_file():
+                        candidates.append(p)
+        for p in candidates:
+            try:
+                resolved = p.resolve()
+            except Exception:
+                resolved = p
+            if resolved not in seen and resolved.is_file():
+                seen.add(resolved)
+                found.append(p)
+    return found
+
+
+def _build_skill_system_message(skill_paths: list[str]) -> tuple[dict[str, str] | None, int]:
+    """Load active skills fresh from disk and build a pinned system message + estimated tokens."""
+    sections: list[str] = []
+    total_tokens = 0
+    for raw_path in skill_paths:
+        p = Path(raw_path).expanduser()
+        if not p.is_file():
+            continue
+        try:
+            name, _desc, body, est_tok = _parse_skill_file(p)
+        except Exception:
+            continue
+        if not body:
+            continue
+        sections.append(f"## Skill: {name}\n\n{body}")
+        total_tokens += est_tok
+    if not sections:
+        return None, 0
+    content = (
+        "Follow the active skill instructions below for this session:\n\n"
+        + "\n\n---\n\n".join(sections)
+    )
+    return {"role": "system", "content": content}, total_tokens
 
 
 def _read_initial_scaling() -> float:
@@ -788,6 +885,7 @@ class OllamaGUI(Window):
         self.sessions: dict[str, str] = {}
         self.session_messages: dict[str, list[dict[str, str]]] = {}
         self.session_ctx_used: dict[str, int] = {}
+        self.session_skills: dict[str, list[str]] = {}
         self.auto_search_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         # Queue used to marshal messages from worker threads back to the UI thread.
@@ -1312,7 +1410,7 @@ class OllamaGUI(Window):
         top_frame.pack(fill="x", **padding)
 
         ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
-        self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=22, font=self._fonts["ui"])
+        self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
         ttk.Button(top_frame, text="Save API", command=self._update_api_base, style="TButton").pack(
             side="left", padx=(6, 0)
@@ -1320,6 +1418,9 @@ class OllamaGUI(Window):
         ttk.Button(top_frame, text="🎨 Theme", command=self._open_theme_dialog, style="TButton").pack(
             side="left", padx=(6, 0)
         )
+        self.skills_btn = ttk.Button(top_frame, text="Skills", command=self._open_skills_dialog, style="TButton")
+        self.skills_btn.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(self.skills_btn, self._skills_tooltip_text)
 
         # Top-right live telemetry: Context consumption + visual bar + tk/s speed
         telemetry_frame = ttk.Frame(top_frame)
@@ -2313,6 +2414,7 @@ class OllamaGUI(Window):
         self._active_gen_session = session_name
         self._active_gen_model = model
         history = list(self.session_messages.get(session_name, []))
+        skill_paths = list(self.session_skills.get(session_name, []))
         last_ctx_used = int(self.session_ctx_used.get(session_name, 0))
         ctx_limit = self._active_ctx_limit()
         self.prompt_text.focus_set()
@@ -2325,6 +2427,7 @@ class OllamaGUI(Window):
                 self.auto_search_var.get(),
                 session_name,
                 history,
+                skill_paths,
                 self._ctx_override,
                 self._temp_override,
                 self._repeat_penalty_override,
@@ -2556,6 +2659,7 @@ class OllamaGUI(Window):
         use_search: bool,
         session_name: str,
         history: list[dict[str, str]],
+        skill_paths: list[str],
         num_ctx: int | None,
         temperature: float | None,
         repeat_penalty: float | None,
@@ -2584,12 +2688,15 @@ class OllamaGUI(Window):
             self._send_to_queue("done", "cancelled")
             return
 
+        skill_sys_msg, skill_tokens = _build_skill_system_message(skill_paths)
+
         # Proactive auto-compression if adding this prompt would cross the threshold
+        projected_ctx = max(last_ctx_used, skill_tokens) + max(1, len(combined_prompt) // 4)
         if (
             auto_compress
             and ctx_limit > 0
             and len(history) >= COMPRESS_KEEP_TAIL + 2
-            and (last_ctx_used + max(1, len(combined_prompt) // 4)) >= int(ctx_limit * AUTO_COMPRESS_THRESHOLD)
+            and projected_ctx >= int(ctx_limit * AUTO_COMPRESS_THRESHOLD)
         ):
             self._send_to_queue(
                 "status",
@@ -2605,7 +2712,7 @@ class OllamaGUI(Window):
                         "session": session_name,
                         "new_history": history,
                         "old_ctx": last_ctx_used,
-                        "new_ctx": est_tokens,
+                        "new_ctx": est_tokens + skill_tokens,
                         "summarized_count": summarized_count,
                         "reason": "auto",
                     },
@@ -2618,7 +2725,11 @@ class OllamaGUI(Window):
 
         self._send_to_queue("append", f"\n\n[model: {model}]\n> {combined_prompt}\n\n")
 
-        messages = list(history) + [{"role": "user", "content": combined_prompt}]
+        messages: list[dict[str, str]] = []
+        if skill_sys_msg is not None:
+            messages.append(skill_sys_msg)
+        messages.extend(history)
+        messages.append({"role": "user", "content": combined_prompt})
         payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
         options: dict[str, object] = {}
         if num_ctx is not None:
@@ -3348,6 +3459,13 @@ class OllamaGUI(Window):
                     self.session_ctx_used = {
                         k: int(v) for k, v in saved_ctx.items() if isinstance(v, (int, float))
                     }
+                saved_skills = data.get("session_skills", {})
+                if isinstance(saved_skills, dict):
+                    self.session_skills = {
+                        k: [str(p) for p in v if isinstance(p, str)]
+                        for k, v in saved_skills.items()
+                        if isinstance(v, list)
+                    }
                 saved_ctx_override = data.get("ctx_override")
                 if isinstance(saved_ctx_override, int) and saved_ctx_override >= 256:
                     self._ctx_override = saved_ctx_override
@@ -3384,6 +3502,7 @@ class OllamaGUI(Window):
             "sessions": self.sessions,
             "session_messages": self.session_messages,
             "session_ctx_used": self.session_ctx_used,
+            "session_skills": self.session_skills,
             "active_session": self.session_var.get(),
             "theme": self._theme,
             "follow_omarchy_theme": self._follow_omarchy_theme,
@@ -3507,6 +3626,7 @@ class OllamaGUI(Window):
         self.output_text.see("end")
         self.after_idle(lambda: self.output_text.yview_moveto(1.0))
         self._update_ctx_display()
+        self._update_skills_button()
 
     def _new_session(self) -> None:
         name = simpledialog.askstring("New Session", "Name for the session:", parent=self)
@@ -3518,6 +3638,7 @@ class OllamaGUI(Window):
         self.sessions[name] = ""
         self.session_messages[name] = []
         self.session_ctx_used[name] = 0
+        self.session_skills[name] = []
         self.session_var.set(name)
         self._populate_sessions()
         self._save_config()
@@ -3558,6 +3679,7 @@ class OllamaGUI(Window):
         self.sessions = rebuilt
         self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
         self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
+        self.session_skills[new_name] = list(self.session_skills.get(source, []))
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
@@ -3598,6 +3720,8 @@ class OllamaGUI(Window):
             self.session_messages[new_name] = self.session_messages.pop(current)
         if current in self.session_ctx_used:
             self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
+        if current in self.session_skills:
+            self.session_skills[new_name] = self.session_skills.pop(current)
         if getattr(self, "_active_gen_session", None) == current:
             self._active_gen_session = new_name
 
@@ -3619,6 +3743,7 @@ class OllamaGUI(Window):
             self.sessions.pop(name, None)
             self.session_messages.pop(name, None)
             self.session_ctx_used.pop(name, None)
+            self.session_skills.pop(name, None)
             # Pick top session
             self.session_var.set(next(iter(self.sessions.keys())))
             self._populate_sessions()
@@ -3678,6 +3803,306 @@ class OllamaGUI(Window):
         self.api_entry.configure(font=self._fonts["ui"])
         self._update_ctx_display()
         self._update_gpu_label_style()
+        self._update_skills_button()
+
+    def _active_skill_paths(self) -> list[str]:
+        session = self.session_var.get()
+        return list(self.session_skills.get(session, []))
+
+    def _update_skills_button(self) -> None:
+        if not hasattr(self, "skills_btn"):
+            return
+        active = [p for p in self._active_skill_paths() if Path(p).expanduser().is_file()]
+        if active:
+            self.skills_btn.configure(text=f"Skills ({len(active)})", style="AccentOutline.TButton")
+        else:
+            self.skills_btn.configure(text="Skills", style="TButton")
+
+    def _skills_tooltip_text(self) -> str:
+        active = self._active_skill_paths()
+        if not active:
+            return f"Attach SKILL.md / SKILLS.md files to this session\nDefault folder: {DEFAULT_SKILLS_DIR}"
+        lines: list[str] = []
+        total_tok = 0
+        for raw_p in active:
+            p = Path(raw_p).expanduser()
+            if p.is_file():
+                try:
+                    name, _desc, _body, est = _parse_skill_file(p)
+                    total_tok += est
+                    lines.append(f"• {name} (~{est:,} tok)")
+                except Exception:
+                    lines.append(f"• {p.name}")
+            else:
+                lines.append(f"• {p.name} (missing)")
+        header = f"Active skills for '{self.session_var.get()}' (~{total_tok:,} tok):"
+        return "\n".join([header, *lines])
+
+    def _open_skills_dialog(self) -> None:
+        """Open a per-session SKILL.md / SKILLS.md picker dialog."""
+        ThemedDropdown.close_any()
+        session = self.session_var.get()
+        if not session:
+            return
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        accent_fg = self._computed_colors["accent_fg"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+
+        win = tk.Toplevel(self)
+        win.title(f"Skills — {session}")
+        win.configure(bg=bg)
+        win.geometry("620x520")
+        win.minsize(480, 380)
+
+        tk.Label(
+            win,
+            text=f"Skills for '{session}'",
+            bg=bg,
+            fg=accent,
+            font=("sans-serif", ui_sz + 1, "bold"),
+            pady=8,
+        ).pack()
+
+        summary_var = tk.StringVar(value="")
+        tk.Label(
+            win,
+            textvariable=summary_var,
+            bg=bg,
+            fg=muted,
+            font=("monospace", small_sz),
+        ).pack(pady=(0, 6))
+
+        # Scrollable list container
+        list_wrap = tk.Frame(win, bg=panel, highlightthickness=1, highlightbackground=self._computed_colors["border_subtle"])
+        list_wrap.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+
+        sb = ttk.Scrollbar(list_wrap, orient="vertical", style="Vertical.TScrollbar")
+        sb.pack(side="right", fill="y")
+
+        canvas = tk.Canvas(list_wrap, bg=panel, highlightthickness=0, bd=0, yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.configure(command=canvas.yview)
+
+        inner = tk.Frame(canvas, bg=panel)
+        inner_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(inner_id, width=e.width))
+        canvas.bind("<Button-4>", lambda _e: canvas.yview_scroll(-3, "units"))
+        canvas.bind("<Button-5>", lambda _e: canvas.yview_scroll(3, "units"))
+
+        check_vars: dict[str, tk.BooleanVar] = {}
+
+        def _norm(p: Path | str) -> str:
+            try:
+                return str(Path(p).expanduser().resolve())
+            except Exception:
+                return str(Path(p).expanduser())
+
+        def _sync_selection() -> None:
+            selected = [path_str for path_str, var in check_vars.items() if var.get()]
+            self.session_skills[session] = selected
+            self._update_skills_button()
+            self._save_config()
+            _refresh_summary()
+
+        def _refresh_summary() -> None:
+            selected = self.session_skills.get(session, [])
+            tot = 0
+            valid = 0
+            for raw_p in selected:
+                p = Path(raw_p).expanduser()
+                if p.is_file():
+                    valid += 1
+                    try:
+                        _, _, _, est = _parse_skill_file(p)
+                        tot += est
+                    except Exception:
+                        pass
+            if valid:
+                unit = "skill" if valid == 1 else "skills"
+                summary_var.set(f"Active: {valid} {unit} (~{tot:,} tok) • pinned as system prompt")
+            else:
+                summary_var.set(f"No skills active • folder: {DEFAULT_SKILLS_DIR}")
+
+        def _rebuild_rows() -> None:
+            for child in inner.winfo_children():
+                child.destroy()
+            check_vars.clear()
+
+            active_norm = {_norm(p) for p in self.session_skills.get(session, [])}
+            all_paths: list[Path] = []
+            seen: set[str] = set()
+
+            for raw_p in self.session_skills.get(session, []):
+                np = _norm(raw_p)
+                if np not in seen:
+                    seen.add(np)
+                    all_paths.append(Path(np))
+            for p in _discover_skill_files():
+                np = _norm(p)
+                if np not in seen:
+                    seen.add(np)
+                    all_paths.append(p)
+
+            if not all_paths:
+                tk.Label(
+                    inner,
+                    text=(
+                        "No SKILL.md / SKILLS.md files found yet.\n\n"
+                        f"Drop markdown files into:\n{DEFAULT_SKILLS_DIR}\n\n"
+                        "Or use '+ New Skill…' / '+ Add File…' below."
+                    ),
+                    bg=panel,
+                    fg=muted,
+                    font=("sans-serif", small_sz),
+                    justify="center",
+                    pady=28,
+                ).pack(fill="both", expand=True)
+                _refresh_summary()
+                return
+
+            home_str = str(Path.home())
+            for p in all_paths:
+                np = _norm(p)
+                exists = p.is_file()
+                if exists:
+                    try:
+                        sname, sdesc, _sbody, est = _parse_skill_file(p)
+                        title = f"{sname}  (~{est:,} tok)"
+                    except Exception:
+                        sname, sdesc, title = p.stem, "", p.name
+                else:
+                    sdesc = "File not found on disk"
+                    title = f"{p.name}  (missing)"
+
+                var = tk.BooleanVar(value=(np in active_norm))
+                check_vars[np] = var
+
+                row = tk.Frame(inner, bg=panel, pady=4, padx=8)
+                row.pack(fill="x", anchor="w")
+
+                cb = tk.Checkbutton(
+                    row,
+                    text=title,
+                    variable=var,
+                    command=_sync_selection,
+                    bg=panel,
+                    fg=text if exists else self._computed_colors["danger"],
+                    selectcolor=bg,
+                    activebackground=panel,
+                    activeforeground=accent,
+                    anchor="w",
+                    font=("sans-serif", ui_sz, "bold" if np in active_norm else "normal"),
+                )
+                cb.pack(fill="x", anchor="w")
+
+                short_path = np.replace(home_str, "~", 1) if np.startswith(home_str) else np
+                sub_text = f"{sdesc}  •  {short_path}" if sdesc else short_path
+                if len(sub_text) > 110:
+                    sub_text = sub_text[:107] + "…"
+                sub_lbl = tk.Label(
+                    row,
+                    text=sub_text,
+                    bg=panel,
+                    fg=muted,
+                    anchor="w",
+                    font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+                    padx=22,
+                )
+                sub_lbl.pack(fill="x", anchor="w")
+                for w in (row, cb, sub_lbl):
+                    w.bind("<Button-4>", lambda _e: canvas.yview_scroll(-3, "units"))
+                    w.bind("<Button-5>", lambda _e: canvas.yview_scroll(3, "units"))
+
+            _refresh_summary()
+
+        def _add_file() -> None:
+            chosen = filedialog.askopenfilename(
+                parent=win,
+                title="Select SKILL.md / Markdown File",
+                initialdir=str(DEFAULT_SKILLS_DIR if DEFAULT_SKILLS_DIR.is_dir() else Path.home()),
+                filetypes=[("Markdown files", "*.md *.MD"), ("All files", "*")],
+            )
+            if not chosen:
+                return
+            np = _norm(chosen)
+            cur = list(self.session_skills.get(session, []))
+            if np not in {_norm(x) for x in cur}:
+                cur.append(np)
+                self.session_skills[session] = cur
+            self._update_skills_button()
+            self._save_config()
+            _rebuild_rows()
+            self.status_var.set(f"Attached skill: {Path(np).name}")
+
+        def _new_skill() -> None:
+            raw_name = simpledialog.askstring(
+                "New Skill",
+                "Skill name (creates ~/.config/ollama-gui/skills/<name>/SKILL.md):",
+                parent=win,
+            )
+            if not raw_name:
+                return
+            slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_name.strip()).strip("-").lower()
+            if not slug:
+                return
+            skill_dir = DEFAULT_SKILLS_DIR / slug
+            skill_file = skill_dir / "SKILL.md"
+            try:
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                if not skill_file.exists():
+                    skill_file.write_text(
+                        f"---\nname: {raw_name.strip()}\ndescription: Custom skill instructions\n---\n\n"
+                        f"# {raw_name.strip()}\n\n"
+                        "- Add rules, context, or workflows here.\n",
+                        encoding="utf-8",
+                    )
+            except Exception as exc:
+                messagebox.showerror("Error", f"Could not create skill file:\n{exc}", parent=win)
+                return
+            np = _norm(skill_file)
+            cur = list(self.session_skills.get(session, []))
+            if np not in {_norm(x) for x in cur}:
+                cur.append(np)
+                self.session_skills[session] = cur
+            self._update_skills_button()
+            self._save_config()
+            _rebuild_rows()
+            self.status_var.set(f"Created & attached {skill_file}")
+
+        def _clear_all() -> None:
+            self.session_skills[session] = []
+            self._update_skills_button()
+            self._save_config()
+            _rebuild_rows()
+
+        _rebuild_rows()
+
+        btn_row = tk.Frame(win, bg=bg)
+        btn_row.pack(fill="x", padx=14, pady=(4, 12))
+        tk.Button(
+            btn_row, text="+ Add File…", bg=accent, fg=accent_fg, relief="flat",
+            font=("sans-serif", small_sz, "bold"), padx=10, pady=6, cursor="hand2", command=_add_file,
+        ).pack(side="left")
+        tk.Button(
+            btn_row, text="+ New Skill…", bg=panel, fg=text, relief="flat",
+            font=("sans-serif", small_sz), padx=10, pady=6, cursor="hand2", command=_new_skill,
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            btn_row, text="Clear", bg=panel, fg=muted, relief="flat",
+            font=("sans-serif", small_sz), padx=10, pady=6, cursor="hand2", command=_clear_all,
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            btn_row, text="Close", bg=panel, fg=muted, relief="flat",
+            font=("sans-serif", small_sz), padx=12, pady=6, cursor="hand2", command=win.destroy,
+        ).pack(side="right")
 
     def _open_theme_dialog(self) -> None:
         """Open a floating theme & font editor with Omarchy theme sync and live preview."""
@@ -3972,6 +4397,8 @@ class OllamaGUI(Window):
             self.session_messages[new_name] = self.session_messages.pop(current)
         if current in self.session_ctx_used:
             self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
+        if current in self.session_skills:
+            self.session_skills[new_name] = self.session_skills.pop(current)
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
