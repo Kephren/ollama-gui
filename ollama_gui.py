@@ -1246,6 +1246,17 @@ class OllamaGUI(Window):
             spacing1=2,
             spacing3=2,
         )
+        t.tag_configure(
+            "md_quote_hdr",
+            font=("sans-serif", ui_sz + 1, "bold"),
+            foreground=accent,
+            background=quote_bg,
+            lmargin1=16,
+            lmargin2=16,
+            rmargin=10,
+            spacing1=4,
+            spacing3=2,
+        )
         t.tag_configure("md_list_0", font=("sans-serif", ui_sz), foreground=text, lmargin1=14, lmargin2=28, spacing1=1, spacing3=1)
         t.tag_configure("md_list_1", font=("sans-serif", ui_sz), foreground=text, lmargin1=30, lmargin2=44, spacing1=1, spacing3=1)
         t.tag_configure("md_list_2", font=("sans-serif", ui_sz), foreground=text, lmargin1=46, lmargin2=60, spacing1=1, spacing3=1)
@@ -3128,6 +3139,7 @@ class OllamaGUI(Window):
         i = 0
         n = len(lines)
         in_code = False
+        in_quote_code = False
         in_thinking = False
         expect_user_prompt = False
 
@@ -3154,17 +3166,30 @@ class OllamaGUI(Window):
             if stripped.startswith("```"):
                 if not in_code:
                     in_code = True
+                    in_quote_code = False
                     lang = stripped[3:].strip()
                     if lang:
                         t.insert("end", f" {lang} \n", ("md_code_lang",))
                 else:
                     in_code = False
+                    in_quote_code = False
                     t.insert("end", "\n", (body_tag,))
                 i += 1
                 continue
 
             if in_code:
-                t.insert("end", line + "\n", ("md_code_block",))
+                code_line = line
+                if in_quote_code:
+                    qcm = re.match(r"^\s*(?:>\s?)+", code_line)
+                    if qcm:
+                        code_line = code_line[qcm.end():]
+                    if code_line.strip().startswith("```"):
+                        in_code = False
+                        in_quote_code = False
+                        t.insert("end", "\n", ("md_quote",))
+                        i += 1
+                        continue
+                t.insert("end", code_line + "\n", ("md_code_block",))
                 i += 1
                 continue
 
@@ -3295,12 +3320,46 @@ class OllamaGUI(Window):
                     t.insert("end", "\n", (body_tag,))
                 continue
 
-            # Blockquote
-            if line.lstrip().startswith("> "):
-                qtext = line.lstrip()[2:]
+            # Blockquote (supports bare ">", nested "> >", headings, lists, HRs, alerts, fenced code, and inline MD)
+            qm = re.match(r"^\s*(?:>\s?)+", line)
+            if qm:
+                qtext = line[qm.end():]
                 qtag = "md_think_body" if in_thinking else "md_quote"
-                self._insert_inline_markdown(qtext, (qtag,), thinking=in_thinking)
-                t.insert("end", "\n", (qtag,))
+                q_stripped = qtext.strip()
+                if q_stripped.startswith("```"):
+                    in_code = True
+                    in_quote_code = True
+                    lang = q_stripped[3:].strip()
+                    if lang:
+                        t.insert("end", f" {lang} \n", ("md_code_lang",))
+                elif not q_stripped:
+                    t.insert("end", "\n", (qtag,))
+                elif re.match(r"^(\-{3,}|\*{3,}|_{3,})$", q_stripped):
+                    t.insert("end", "─" * 40 + "\n", (qtag, "md_hr"))
+                elif (am := re.match(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", q_stripped, flags=re.IGNORECASE)):
+                    kind = am.group(1).upper()
+                    rest = am.group(2).strip()
+                    t.insert("end", kind, (qtag, "md_quote_hdr"))
+                    if rest:
+                        t.insert("end", ": ", (qtag, "md_quote_hdr"))
+                        self._insert_inline_markdown(rest, (qtag,), thinking=in_thinking)
+                    t.insert("end", "\n", (qtag,))
+                elif (qhm := re.match(r"^(#{1,4})\s+(.*)$", qtext)):
+                    self._insert_inline_markdown(qhm.group(2).strip(), (qtag, "md_quote_hdr"), thinking=in_thinking)
+                    t.insert("end", "\n", (qtag, "md_quote_hdr"))
+                elif (qum := re.match(r"^(\s*)[-*+]\s+(.*)$", qtext)):
+                    prefix = "  " * min(2, len(qum.group(1)) // 2) + "• "
+                    t.insert("end", prefix, (qtag, bullet_tag))
+                    self._insert_inline_markdown(qum.group(2), (qtag,), thinking=in_thinking)
+                    t.insert("end", "\n", (qtag,))
+                elif (qom := re.match(r"^(\s*)(\d+\.)\s+(.*)$", qtext)):
+                    prefix = "  " * min(2, len(qom.group(1)) // 2) + f"{qom.group(2)} "
+                    t.insert("end", prefix, (qtag, bullet_tag))
+                    self._insert_inline_markdown(qom.group(3), (qtag,), thinking=in_thinking)
+                    t.insert("end", "\n", (qtag,))
+                else:
+                    self._insert_inline_markdown(qtext, (qtag,), thinking=in_thinking)
+                    t.insert("end", "\n", (qtag,))
                 i += 1
                 continue
 
