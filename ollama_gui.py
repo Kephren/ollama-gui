@@ -1253,6 +1253,11 @@ class OllamaGUI(Window):
         )
         down_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
         self._attach_tooltip(down_btn, "Move session down (Alt+Down)")
+        rename_btn = ttk.Button(
+            session_order_buttons, text="\uf040", command=self._rename_session, style="SymbolOutline.TButton", width=2
+        )
+        rename_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self._attach_tooltip(rename_btn, "Rename selected session (F2 / double-click)")
 
         self.session_list = tk.Listbox(
             session_frame,
@@ -1273,6 +1278,8 @@ class OllamaGUI(Window):
         self.session_list.bind("<ButtonPress-1>", self._on_session_drag_start)
         self.session_list.bind("<B1-Motion>", self._on_session_drag_motion)
         self.session_list.bind("<ButtonRelease-1>", self._on_session_drag_end)
+        self.session_list.bind("<Double-Button-1>", self._on_session_double_click)
+        self.session_list.bind("<F2>", lambda _e: self._rename_session())
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
@@ -3381,6 +3388,50 @@ class OllamaGUI(Window):
         self._populate_sessions()
         self._save_config()
         self.status_var.set(f"Duplicated '{source}' → '{new_name}'")
+
+    def _on_session_double_click(self, _event: tk.Event) -> str:
+        self._drag_start_idx = None
+        self._drag_changed = False
+        self._rename_session()
+        return "break"
+
+    def _rename_session(self) -> str:
+        selection = self.session_list.curselection()
+        current = self.session_list.get(selection[0]) if selection else self.session_var.get()
+        if not current or current not in self.sessions:
+            return "break"
+
+        new_name = simpledialog.askstring(
+            "Rename Session",
+            f"New name for '{current}':",
+            initialvalue=current,
+            parent=self,
+        )
+        if not new_name:
+            return "break"
+        new_name = new_name.strip()
+        if not new_name or new_name == current:
+            return "break"
+        if new_name in self.sessions:
+            messagebox.showinfo("Exists", "A session with that name already exists.")
+            return "break"
+
+        # Preserve exact session position when renaming in place
+        self.sessions = {
+            (new_name if k == current else k): v for k, v in self.sessions.items()
+        }
+        if current in self.session_messages:
+            self.session_messages[new_name] = self.session_messages.pop(current)
+        if current in self.session_ctx_used:
+            self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
+        if getattr(self, "_active_gen_session", None) == current:
+            self._active_gen_session = new_name
+
+        self.session_var.set(new_name)
+        self._populate_sessions()
+        self._save_config()
+        self.status_var.set(f"Renamed '{current}' → '{new_name}'")
+        return "break"
 
     def _delete_session(self) -> None:
         if len(self.sessions) <= 1:
