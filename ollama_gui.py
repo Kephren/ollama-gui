@@ -15,7 +15,9 @@ User-local patched override (~/.local/bin/ollama-gui) featuring:
 import json
 import queue
 import re
+import shutil
 import ssl
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -1261,6 +1263,9 @@ class OllamaGUI(Window):
         self.prompt_scroll.configure(command=self.prompt_text.yview)
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
+        self.prompt_text.bind(
+            "<ButtonRelease-1>", lambda _e: self.after(10, lambda: self._copy_selection(self.prompt_text)), add="+"
+        )
         self.prompt_text.focus_set()
 
         bottom_chat = ttk.Frame(self.chat_pane)
@@ -1385,9 +1390,56 @@ class OllamaGUI(Window):
         )
         self.output_text.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
         self.output_scroll.configure(command=self.output_text.yview)
+        self.output_text.bind(
+            "<ButtonRelease-1>", lambda _e: self.after(10, lambda: self._copy_selection(self.output_text)), add="+"
+        )
         self._configure_markdown_tags()
 
         self._populate_sessions()
+
+    def _copy_selection(self, widget: tk.Text) -> None:
+        try:
+            if not widget.tag_ranges("sel"):
+                return
+            sel = widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            return
+        if not sel:
+            return
+        self._write_clipboard(sel)
+        widget.tag_remove("sel", "1.0", "end")
+        n_chars = len(sel)
+        n_lines = sel.count("\n") + 1
+        if n_lines > 1:
+            self.status_var.set(f"Copied {n_lines} lines ({n_chars:,} chars) to clipboard")
+        else:
+            unit = "char" if n_chars == 1 else "chars"
+            self.status_var.set(f"Copied {n_chars:,} {unit} to clipboard")
+
+    def _write_clipboard(self, text: str) -> None:
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        wl_copy = shutil.which("wl-copy")
+        if wl_copy:
+            def _send() -> None:
+                try:
+                    proc = subprocess.Popen(
+                        [wl_copy],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if proc.stdin is not None:
+                        proc.stdin.write(text.encode("utf-8"))
+                        proc.stdin.close()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_send, daemon=True).start()
 
     def _attach_tooltip(self, widget: tk.Widget, text: str | object) -> None:
         tip_win: list[tk.Toplevel | None] = [None]
