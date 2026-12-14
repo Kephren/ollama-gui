@@ -918,6 +918,8 @@ class OllamaGUI(Window):
         self._gpu_tooltip_text = "No model loaded in Ollama"
         self._render_after_id: str | None = None
         self._copy_after_id: str | None = None
+        self._tooltip_after_id: str | None = None
+        self._active_tooltip: tk.Label | None = None
         self._selecting_output = False
         self._render_deferred = False
         self._link_counter = 0
@@ -1893,49 +1895,83 @@ class OllamaGUI(Window):
 
             threading.Thread(target=_send, daemon=True).start()
 
+    def _hide_tooltip(self) -> None:
+        if self._tooltip_after_id is not None:
+            try:
+                self.after_cancel(self._tooltip_after_id)
+            except Exception:
+                pass
+            self._tooltip_after_id = None
+        if self._active_tooltip is not None:
+            try:
+                self._active_tooltip.destroy()
+            except tk.TclError:
+                pass
+            self._active_tooltip = None
+
     def _attach_tooltip(self, widget: tk.Widget, text: str | object) -> None:
-        tip_win: list[tk.Toplevel | None] = [None]
+        def schedule_show(_event: tk.Event) -> None:
+            self._hide_tooltip()
+            self._tooltip_after_id = self.after(450, show_now)
 
-        def show(_event: tk.Event) -> None:
-            if tip_win[0] is not None:
-                return
-            tip_str = text() if callable(text) else str(text)
-            if not tip_str:
-                return
-            x = widget.winfo_rootx() + 12
-            y = widget.winfo_rooty() - 32
-            if y < 8:
-                y = widget.winfo_rooty() + widget.winfo_height() + 6
-            tw = tk.Toplevel(widget)
-            tw.wm_overrideredirect(True)
-            tw.wm_geometry(f"+{x}+{y}")
-            lbl = tk.Label(
-                tw,
-                text=tip_str,
-                bg=self._theme["panel"],
-                fg=self._theme["text"],
-                relief="solid",
-                borderwidth=1,
-                padx=8,
-                pady=3,
-                justify="left",
-                font=("sans-serif", max(MIN_FONT_SIZE, self._font_size - 1)),
-            )
-            lbl.pack()
-            tip_win[0] = tw
+        def show_now() -> None:
+            self._tooltip_after_id = None
+            try:
+                if not widget.winfo_exists() or not widget.winfo_ismapped():
+                    return
+                tip_str = text() if callable(text) else str(text)
+                if not tip_str:
+                    return
+                top = widget.winfo_toplevel()
+                lbl = tk.Label(
+                    top,
+                    text=tip_str,
+                    bg=self._theme["panel"],
+                    fg=self._theme["text"],
+                    relief="solid",
+                    borderwidth=1,
+                    highlightthickness=1,
+                    highlightbackground=self._theme["accent"],
+                    padx=8,
+                    pady=4,
+                    justify="left",
+                    font=("sans-serif", max(MIN_FONT_SIZE, self._font_size - 1)),
+                )
+                lbl.update_idletasks()
+                tip_w = lbl.winfo_reqwidth()
+                tip_h = lbl.winfo_reqheight()
+                top_w = max(top.winfo_width(), 200)
+                top_h = max(top.winfo_height(), 200)
 
-        def hide(_event: tk.Event) -> None:
-            tw = tip_win[0]
-            if tw is not None:
-                tip_win[0] = None
-                try:
-                    tw.destroy()
-                except tk.TclError:
-                    pass
+                rel_x = widget.winfo_rootx() - top.winfo_rootx()
+                rel_y = widget.winfo_rooty() - top.winfo_rooty()
+                w_h = widget.winfo_height()
 
-        widget.bind("<Enter>", show, add="+")
-        widget.bind("<Leave>", hide, add="+")
-        widget.bind("<ButtonPress>", hide, add="+")
+                # Place below widgets in the upper half (top bar), above widgets in the lower half
+                if rel_y < top_h // 2:
+                    y = rel_y + w_h + 6
+                    if y + tip_h > top_h - 6:
+                        y = max(6, rel_y - tip_h - 6)
+                else:
+                    y = rel_y - tip_h - 6
+                    if y < 6:
+                        y = min(top_h - tip_h - 6, rel_y + w_h + 6)
+
+                x = max(6, min(rel_x, top_w - tip_w - 8))
+                lbl.place(x=x, y=y)
+                lbl.lift()
+                lbl.bind("<Enter>", lambda _e: self._hide_tooltip())
+                lbl.bind("<ButtonPress>", lambda _e: self._hide_tooltip())
+                self._active_tooltip = lbl
+            except tk.TclError:
+                pass
+
+        def cancel_or_hide(_event: tk.Event) -> None:
+            self._hide_tooltip()
+
+        widget.bind("<Enter>", schedule_show, add="+")
+        widget.bind("<Leave>", cancel_or_hide, add="+")
+        widget.bind("<ButtonPress>", cancel_or_hide, add="+")
 
     def _bind_shortcuts(self) -> None:
         for seq in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
