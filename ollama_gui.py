@@ -3360,7 +3360,12 @@ class OllamaGUI(Window):
             self._just_compressed = True
             self.session_messages[session] = new_history
             self.session_ctx_used[session] = new_ctx
-            label = "Auto-compressed" if reason == "auto" else "Compressed"
+            if reason == "auto":
+                label = "Auto-compressed"
+            elif reason == "fork":
+                label = "Fork-compressed"
+            else:
+                label = "Compressed"
             tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
             badge = f"\uf187 {label} {summarized_count} msgs ({tok_note})"
             self.session_compress_info[session] = badge
@@ -3378,7 +3383,12 @@ class OllamaGUI(Window):
         new_ctx = int(info.get("new_ctx", 0))
         cnt = int(info.get("summarized_count", 0))
         reason = str(info.get("reason", "auto"))
-        prefix = "Auto-compressed" if reason == "auto" else "Compressed"
+        if reason == "auto":
+            prefix = "Auto-compressed"
+        elif reason == "fork":
+            prefix = "Fork-compressed"
+        else:
+            prefix = "Compressed"
         tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
         self.status_var.set(f"{prefix} {cnt} messages ({tok_note})")
 
@@ -4632,7 +4642,7 @@ class OllamaGUI(Window):
 
         tk.Label(
             win,
-            text="Keep conversation history (Fork) or start with empty context (Fresh).\nBoth options keep the current model and attached skills.",
+            text="Carry over & compress conversation history (Fork) or start empty (Fresh).\nBoth options keep the current model and attached skills.",
             bg=bg,
             fg=muted,
             justify="left",
@@ -4714,7 +4724,13 @@ class OllamaGUI(Window):
             self._populate_sessions()
             self._save_config()
             if keep_history:
-                self.status_var.set(f"\uf126 Forked '{source}' → '{new_name}'")
+                fork_history = list(self.session_messages.get(new_name, []))
+                fork_model = self.session_models.get(new_name, self.model_var.get().strip())
+                if len(fork_history) >= 2 and fork_model and not self._busy:
+                    self._start_background_compact(new_name, fork_model, fork_history, reason="fork")
+                    self.status_var.set(f"\uf126 Forked '{source}' → '{new_name}' — compressing context...")
+                else:
+                    self.status_var.set(f"\uf126 Forked '{source}' → '{new_name}'")
             else:
                 self.status_var.set(f"\uf06c Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
 
