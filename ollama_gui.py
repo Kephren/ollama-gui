@@ -848,11 +848,38 @@ def _latex_to_unicode(expr: str) -> str:
     return s
 
 
+_INLINE_LATEX_CMD_RE = re.compile(
+    r"(\\\([^\n]*?\\[A-Za-z][^\n]*?\\\))"
+    r"|(\$\s*\\[A-Za-z][^$\n]*?\$)"
+)
+
+_INLINE_LATEX_ANY_RE = re.compile(
+    r"(\\\([^\n]+?\\\))"
+    r"|(\$\$[^\n]+?\$\$)"
+    r"|(\$\s*\\[A-Za-z][^$\n]*?\$)"
+    r"|(\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9]))"
+)
+
+
+def _convert_latex_in_str(text: str, commands_only: bool = False) -> str:
+    """Convert inline LaTeX math spans inside a string to Unicode."""
+    pat = _INLINE_LATEX_CMD_RE if commands_only else _INLINE_LATEX_ANY_RE
+
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith("\\(") or tok.startswith("$$"):
+            return _latex_to_unicode(tok[2:-2])
+        return _latex_to_unicode(tok[1:-1])
+
+    return pat.sub(_repl, text)
+
+
 _INLINE_MD_RE = re.compile(
     r"(`[^`\n]+`)"                                         # 1: inline code
     r"|(\\\([^\n]+?\\\))"                                  # 2: \(...\) inline LaTeX
     r"|(\$\$[^\n]+?\$\$)"                                  # 3: $$...$$ inline LaTeX
-    r"|(\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9]))"      # 4: $...$ inline LaTeX (currency-safe)
+    r"|(\$\s*\\[A-Za-z][^$\n]*?\$"                         # 4: $ \cmd $ or $...$ inline LaTeX
+    r"|\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9]))"
     r"|(\[[^\]\n]+\]\([^\)\n]+\))"                         # 5: [text](url)
     r"|(\*\*\*[^*\n]+?\*\*\*)"                             # 6: ***bold italic***
     r"|(\*\*[^*\n]+?\*\*)"                                 # 7: **bold**
@@ -3150,7 +3177,7 @@ class OllamaGUI(Window):
         def _repl(m: re.Match[str]) -> str:
             tok = m.group(0)
             if m.group(1):
-                return tok[1:-1]
+                return _convert_latex_in_str(tok[1:-1], commands_only=True)
             if m.group(2) or m.group(3):
                 return _latex_to_unicode(tok[2:-2])
             if m.group(4):
@@ -3159,11 +3186,11 @@ class OllamaGUI(Window):
                 lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
                 return lm.group(1) if lm else tok
             if m.group(6):
-                return tok[3:-3]
+                return _convert_latex_in_str(tok[3:-3])
             if m.group(7) or m.group(8) or m.group(9):
-                return tok[2:-2]
+                return _convert_latex_in_str(tok[2:-2])
             if m.group(10) or m.group(11):
-                return tok[1:-1]
+                return _convert_latex_in_str(tok[1:-1])
             return tok
 
         return len(_INLINE_MD_RE.sub(_repl, text))
@@ -3239,7 +3266,7 @@ class OllamaGUI(Window):
                 t.insert("end", text[pos:m.start()], base_tags)
             tok = m.group(0)
             if m.group(1):  # `inline code`
-                inner_code = tok[1:-1]
+                inner_code = _convert_latex_in_str(tok[1:-1], commands_only=True)
                 if in_quote and "**" in inner_code:
                     # Models often quote prompts in `... **emphasis** ...` inside blockquotes.
                     cpos = 0
@@ -3276,13 +3303,13 @@ class OllamaGUI(Window):
                 else:
                     t.insert("end", tok, base_tags)
             elif m.group(6):  # ***bold italic***
-                t.insert("end", tok[3:-3], base_tags + (bi_tag,))
+                t.insert("end", _convert_latex_in_str(tok[3:-3]), base_tags + (bi_tag,))
             elif m.group(7) or m.group(8):  # **bold** / __bold__
-                t.insert("end", tok[2:-2], base_tags + (bold_tag,))
+                t.insert("end", _convert_latex_in_str(tok[2:-2]), base_tags + (bold_tag,))
             elif m.group(9):  # ~~strike~~
-                t.insert("end", tok[2:-2], base_tags + (strike_tag,))
+                t.insert("end", _convert_latex_in_str(tok[2:-2]), base_tags + (strike_tag,))
             elif m.group(10) or m.group(11):  # *italic* / _italic_
-                t.insert("end", tok[1:-1], base_tags + (italic_tag,))
+                t.insert("end", _convert_latex_in_str(tok[1:-1]), base_tags + (italic_tag,))
             pos = m.end()
         if pos < len(text):
             t.insert("end", text[pos:], base_tags)
