@@ -14,12 +14,13 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [«] API: [localhost:11434] [ Save API] [ Theme] [ Skills(2)]  Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s │
 ├─────────────────┬───────────────────────────────────────────────────────────────────────────────┤
-│ Sessions        │ Response                                Auto-compressed 6 msgs (72k → ~1.1k) │
-│ ┌─────────────┐ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
-│ │ Coding Chat │ │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
-│ │ ComfyUI     │ │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
-│ │ Research    │ │ │                                                                         │ │ │
-│ │ Scratch     │ │ │   Thinking…                                                             │ │ │
+│ Sessions        │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
+│ ┌─────────────┐ │ Response                                Auto-compressed 6 msgs (72k → ~1.1k) │
+│ │ Coding Chat │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
+│ │ ComfyUI     │ │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
+│ │ Research    │ │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
+│ │ Scratch     │ │ │                                                                         │ │ │
+│ │             │ │ │   Thinking…                                                             │ │ │
 │ │             │ │ │   Compare memory per 1K tokens (~11.4 MiB vs ~5.7 MiB) and fit on 16GB  │ │ │
 │ │             │ │ │                                                                         │ │ │
 │ │             │ │ │ KV Cache Quantization                                                   │█│ │
@@ -33,11 +34,10 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ │             │ │ ───────────────────────────────────────────────────────────────────────────── │
 │ │             │ │ Prompt                                                            Coding Chat │
 │ │             │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
-│ │             │ │ │ Ask a follow-up...                                                      │█│ │
+│ │             │ │ │ Ask a follow-up... (6 lines high by default)                            │█│ │
 │ └─────────────┘ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
 │  [ ↑ ][ ↓ ][ ✎ ]│ [ ] Raw [ ] Auto web search                [✓] Thinking [ Compact] [ Send]  │
 │  [ + ][ ❐ ][ − ]│ Done • 248 tok @ 42.3 tk/s • prompt: 1,420 tok (310 tk/s) • 6.2s              │
-│                 │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
 └─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -47,6 +47,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [»] API: [localhost:11434] [ Save API] [ Theme] [ Skills(1)]  Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
 │ Response                                                                                        │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
@@ -60,7 +61,6 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
 │ [ ] Raw [ ] Auto web search                                      [✓] Thinking [ Compact] [ Stop] │
 │ Generating with gemma4-26b-uncensored:latest...                                                 │
-│ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 

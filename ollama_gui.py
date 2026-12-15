@@ -1246,9 +1246,9 @@ class OllamaGUI(Window):
         self._pane_positions: dict[str, int] = {}
         self._sidebar_collapsed = False
         self._sidebar_width = 220
-        self._prompt_height = 110
+        self._prompt_height: int | None = None
         self._applied_sidebar_w = 220
-        self._applied_prompt_h = 110
+        self._applied_prompt_h = 0
         self._last_body_w = 0
         self._last_body_h = 0
         self._place_cache: dict[object, tuple[int, int, int, int, str]] = {}
@@ -1257,7 +1257,7 @@ class OllamaGUI(Window):
         self._h_drag_start_x = 0
         self._h_drag_start_w = 220
         self._v_drag_start_y = 0
-        self._v_drag_start_h = 110
+        self._v_drag_start_h = 180
         self._save_config_after_id: str | None = None
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
@@ -1909,10 +1909,10 @@ class OllamaGUI(Window):
         # Resolve saved split sizes up front so initial paint has zero delayed jump.
         saved_sidebar = self._pane_positions.get("sidebar")
         self._sidebar_width = max(110, int(saved_sidebar)) if isinstance(saved_sidebar, int) else 220
-        saved_prompt = self._pane_positions.get("bottom_prompt_height")
-        self._prompt_height = max(72, int(saved_prompt)) if isinstance(saved_prompt, int) else 110
+        saved_prompt = self._pane_positions.get("composer_height")
+        self._prompt_height = max(72, int(saved_prompt)) if isinstance(saved_prompt, int) else None
         self._applied_sidebar_w = 0 if self._sidebar_collapsed else self._sidebar_width
-        self._applied_prompt_h = self._prompt_height
+        self._applied_prompt_h = self._prompt_height or 0
 
         # Flat 1-level place() host: every pane & text widget is a direct child of body_host so
         # sidebar collapse/expand and sash drags commit in a single atomic X11 batch with zero
@@ -2465,6 +2465,17 @@ class OllamaGUI(Window):
             kw["height"] = height
         widget.place(**kw)
 
+    def _default_prompt_height(self, p_hdr_h: int | None = None) -> int:
+        """Compute height for a 6-line Prompt composer (header + 6 lines of mono text)."""
+        try:
+            line_h = tkfont.Font(root=self, family="monospace", size=self._font_size).metrics("linespace")
+        except Exception:
+            line_h = max(18, int(self._font_size * 2.2))
+        if p_hdr_h is None:
+            p_hdr_h = max(20, self.prompt_title_lbl.winfo_reqheight()) if hasattr(self, "prompt_title_lbl") else 24
+        # 4px top pad + header + 4px gap + 6 text lines + 8px internal Text border/pad
+        return max(72, p_hdr_h + 6 * line_h + 16)
+
     def _layout_body(self, force: bool = False) -> None:
         w = self.body_host.winfo_width()
         h = self.body_host.winfo_height()
@@ -2508,8 +2519,8 @@ class OllamaGUI(Window):
             self._place_if_changed(self.h_sash, sw, 0, 7, h)
             self._sidebar_placed = True
 
-        # Fixed bottom bars anchored to bottom edge: Model bar -> Status -> Controls bar
-        model_y = h - model_h
+        # Top model & settings bar above Response
+        model_y = 2
         mr_w = min(model_right_w, max(0, chat_w - preload_w - 80))
         combo_x = chat_x + preload_w + 6
         combo_w = max(60, (w - mr_w - 8) - combo_x)
@@ -2517,22 +2528,26 @@ class OllamaGUI(Window):
         self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
         self._place_if_changed(self.model_right, w, model_y, mr_w, model_h, anchor="ne")
 
-        status_y = model_y - 6 - status_h
+        # Bottom fixed bars anchored to bottom edge: Controls -> Status
+        status_y = h - status_h
         self._place_if_changed(self.status_label, chat_x, status_y, chat_w, status_h)
 
         ctrl_y = status_y - 6 - ctrl_h
         self._place_if_changed(self.controls_left, chat_x, ctrl_y, height=ctrl_h)
         self._place_if_changed(self.controls_right, w - 15, ctrl_y, height=ctrl_h, anchor="ne")
 
-        # Vertical split: large Response canvas on top, sash, compact Prompt composer above controls
+        # Vertical split between Model bar and Controls: Response (top) | sash | 6-line Prompt (bottom)
         text_left = chat_x + 17
         scroll_x = w - 15 - sb_w
         text_w = max(80, scroll_x - text_left)
 
+        o_hdr_y = model_y + model_h + 8
+        o_text_y = o_hdr_y + o_hdr_h + 4
         prompt_bottom = ctrl_y - 6
-        min_resp_h = max(140, o_hdr_h + 100)
-        max_ph = max(72, prompt_bottom - 7 - min_resp_h)
-        ph = max(72, min(max_ph, self._prompt_height))
+        min_resp_bottom = o_text_y + 80
+        max_ph = max(72, prompt_bottom - 7 - 6 - min_resp_bottom)
+        desired_ph = self._prompt_height if self._prompt_height is not None else self._default_prompt_height(p_hdr_h)
+        ph = max(72, min(max_ph, desired_ph))
         self._applied_prompt_h = ph
 
         prompt_top = prompt_bottom - ph
@@ -2549,11 +2564,8 @@ class OllamaGUI(Window):
         sash_y = prompt_top - 7
         self._place_if_changed(self.v_sash, chat_x, sash_y, chat_w, 7)
 
-        # Response section fills the entire top area above the sash
-        o_hdr_y = 4
-        o_text_y = o_hdr_y + o_hdr_h + 4
+        # Response section fills space between Model bar and sash
         o_text_h = max(40, (sash_y - 6) - o_text_y)
-
         self._place_if_changed(self.output_title_lbl, chat_x + 9, o_hdr_y)
         self._place_if_changed(self.compress_label, w - 15, o_hdr_y, anchor="ne")
         self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
@@ -2577,7 +2589,7 @@ class OllamaGUI(Window):
                 self._h_drag_start_w = max(110, self._applied_sidebar_w or self._sidebar_width)
             else:
                 self._v_drag_start_y = e.y_root
-                self._v_drag_start_h = max(72, self._applied_prompt_h or self._prompt_height)
+                self._v_drag_start_h = max(72, self._applied_prompt_h or self._default_prompt_height())
             return "break"
 
         def _on_motion(e: tk.Event) -> str:
@@ -2608,12 +2620,21 @@ class OllamaGUI(Window):
                 self._schedule_save_config()
             return "break"
 
+        def _on_double_click(_e: tk.Event) -> str:
+            if axis == "v":
+                self._prompt_height = None
+                self._pane_positions.pop("composer_height", None)
+                self._layout_body()
+                self._schedule_save_config()
+            return "break"
+
         for w in (sash, line):
             w.bind("<Enter>", _on_enter)
             w.bind("<Leave>", _on_leave)
             w.bind("<ButtonPress-1>", _on_press)
             w.bind("<B1-Motion>", _on_motion)
             w.bind("<ButtonRelease-1>", _on_release)
+            w.bind("<Double-Button-1>", _on_double_click)
 
     def _on_body_configure(self, event: tk.Event) -> None:
         w = int(event.width)
@@ -2655,8 +2676,8 @@ class OllamaGUI(Window):
     def _capture_pane_positions(self) -> None:
         if self._sidebar_width >= 110:
             self._pane_positions["sidebar"] = int(self._sidebar_width)
-        if self._prompt_height >= 72:
-            self._pane_positions["bottom_prompt_height"] = int(self._prompt_height)
+        if self._prompt_height is not None and self._prompt_height >= 72:
+            self._pane_positions["composer_height"] = int(self._prompt_height)
 
     def _save_pane_positions(self) -> None:
         self._capture_pane_positions()
