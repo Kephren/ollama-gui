@@ -68,6 +68,7 @@ COMPRESS_KEEP_TAIL = 2
 DEFAULT_REPEAT_PENALTY = 1.15
 OLLAMA_DEFAULT_TEMP = 0.8
 OLLAMA_DEFAULT_REPEAT_PENALTY = 1.1
+AUTO_SYMBOL = "\u2726"  # ✦ compact 4-point sparkle suffix for Auto values
 REPEAT_LAST_N = 128
 
 DEFAULT_THEME = {
@@ -1363,8 +1364,8 @@ class OllamaGUI(Window):
         self.api_base = DEFAULT_API_BASE
         self.api_var = tk.StringVar(value=self.api_base)
         self.model_var = tk.StringVar(value="")
-        self.ctx_var = tk.StringVar(value="Auto")
-        self.temp_var = tk.StringVar(value="Auto")
+        self.ctx_var = tk.StringVar(value=AUTO_SYMBOL)
+        self.temp_var = tk.StringVar(value=AUTO_SYMBOL)
         self.rep_var = tk.StringVar(value=f"{DEFAULT_REPEAT_PENALTY:g}")
         self.tps_var = tk.StringVar(value="-- tk/s")
         self.gpu_var = tk.StringVar(value="GPU --")
@@ -1769,7 +1770,7 @@ class OllamaGUI(Window):
             bordercolor=accent,
             focusthickness=1,
             relief="flat",
-            padding=(8, 4),
+            padding=(6, 4),
             font=symbol_font,
         )
         style.map(
@@ -2237,7 +2238,7 @@ class OllamaGUI(Window):
             text="\uf187",
             command=self._on_compact_now,
             style="SymbolOutline.TButton",
-            width=3,
+            width=2,
         )
         self.compact_btn.pack(side="left", padx=(0, 8))
         self._attach_tooltip(
@@ -2392,9 +2393,9 @@ class OllamaGUI(Window):
             self.body_host, textvariable=self.status_var, style="Status.TLabel", anchor="w", justify="left"
         )
 
-        # Top model bar: preload + expanding model dropdown on left, fixed knobs on right
+        # Top model bar: preload + expanding model dropdown on left, compact knobs on right
         self.preload_btn = ttk.Button(
-            self.body_host, text="\uf2db", command=self._on_preload_model, style="SymbolOutline.TButton", width=3
+            self.body_host, text="\uf2db", command=self._on_preload_model, style="SymbolOutline.TButton", width=2
         )
         self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (uses current Ctx)")
         self.model_combo = ThemedDropdown(
@@ -2416,25 +2417,25 @@ class OllamaGUI(Window):
             text="\uf1c0",
             command=self._reset_ctx_to_auto,
             style="SymbolOutline.TButton",
-            width=3,
+            width=2,
         )
-        self.ctx_auto_btn.pack(side="left", padx=(0, 3))
+        self.ctx_auto_btn.pack(side="left", padx=(0, 2))
         self._attach_tooltip(
             self.ctx_auto_btn,
-            lambda: f"Context size / num_ctx (Ctrl+K) — click to reset to {self._auto_ctx_label()}",
+            lambda: f"Context size / num_ctx (Ctrl+K) — click to reset to Auto ({self._auto_ctx_label()})",
         )
         self.ctx_combo = ThemedDropdown(
             self.model_right,
             textvariable=self.ctx_var,
             readonly=False,
-            width=12,
+            width=8,
             font=self._fonts["ui"],
             theme=self._theme,
             computed=self._computed_colors,
             on_select=lambda _v: self._on_ctx_changed(return_focus=True),
             on_commit=lambda from_enter=False: self._on_ctx_changed(return_focus=from_enter),
             max_visible=12,
-            min_popup_width=180,
+            min_popup_width=130,
         )
         self.ctx_combo.pack(side="left", padx=(0, 6))
 
@@ -2443,26 +2444,26 @@ class OllamaGUI(Window):
             text="\uf2c9",
             command=self._reset_temp_to_auto,
             style="SymbolOutline.TButton",
-            width=3,
+            width=2,
         )
-        self.temp_auto_btn.pack(side="left", padx=(0, 3))
+        self.temp_auto_btn.pack(side="left", padx=(0, 2))
         self._attach_tooltip(
             self.temp_auto_btn,
-            lambda: f"Temperature (Ctrl+T) — click to reset to {self._auto_temp_label()}",
+            lambda: f"Temperature (Ctrl+T) — click to reset to Auto ({self._auto_temp_label()})",
         )
         self.temp_combo = ThemedDropdown(
             self.model_right,
             textvariable=self.temp_var,
-            values=("Auto", "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"),
+            values=(AUTO_SYMBOL, "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"),
             readonly=False,
-            width=9,
+            width=5,
             font=self._fonts["ui"],
             theme=self._theme,
             computed=self._computed_colors,
             on_select=lambda _v: self._on_temp_changed(return_focus=True),
             on_commit=lambda from_enter=False: self._on_temp_changed(return_focus=from_enter),
             max_visible=10,
-            min_popup_width=120,
+            min_popup_width=90,
         )
         self.temp_combo.pack(side="left", padx=(0, 6))
 
@@ -2471,31 +2472,31 @@ class OllamaGUI(Window):
             text="\uf079",
             command=self._reset_rep_to_auto,
             style="SymbolOutline.TButton",
-            width=3,
+            width=2,
         )
-        self.rep_auto_btn.pack(side="left", padx=(0, 3))
+        self.rep_auto_btn.pack(side="left", padx=(0, 2))
         self._attach_tooltip(
             self.rep_auto_btn,
-            lambda: f"Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops; click to reset to {self._auto_rep_label()}",
+            lambda: f"Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops; click to reset to Auto ({self._auto_rep_label()})",
         )
         self.rep_combo = ThemedDropdown(
             self.model_right,
             textvariable=self.rep_var,
-            values=("Auto", "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"),
+            values=(AUTO_SYMBOL, "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"),
             readonly=False,
-            width=9,
+            width=5,
             font=self._fonts["ui"],
             theme=self._theme,
             computed=self._computed_colors,
             on_select=lambda _v: self._on_rep_changed(return_focus=True),
             on_commit=lambda from_enter=False: self._on_rep_changed(return_focus=from_enter),
             max_visible=10,
-            min_popup_width=120,
+            min_popup_width=90,
         )
         self.rep_combo.pack(side="left", padx=(0, 6))
 
         refresh_btn = ttk.Button(
-            self.model_right, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=3
+            self.model_right, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=2
         )
         refresh_btn.pack(side="left")
         self._attach_tooltip(refresh_btn, "Refresh models")
@@ -2798,9 +2799,9 @@ class OllamaGUI(Window):
 
         # Top model & settings bar above Response
         model_y = 2
-        mr_w = min(model_right_w, max(0, chat_w - preload_w - 80))
-        combo_x = chat_x + preload_w + 6
-        combo_w = max(60, (w - mr_w - 8) - combo_x)
+        mr_w = min(model_right_w, max(0, chat_w - preload_w - 76))
+        combo_x = chat_x + preload_w + 3
+        combo_w = max(60, (w - mr_w - 6) - combo_x)
         self._place_if_changed(self.preload_btn, chat_x, model_y, preload_w, model_h)
         self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
         self._place_if_changed(self.model_right, w, model_y, mr_w, model_h, anchor="ne")
@@ -3344,13 +3345,18 @@ class OllamaGUI(Window):
         )
 
     def _auto_ctx_label(self) -> str:
-        return f"Auto ({self._model_serving_ctx:,})" if self._model_serving_ctx else "Auto"
+        return f"{self._model_serving_ctx:,} {AUTO_SYMBOL}" if self._model_serving_ctx else AUTO_SYMBOL
 
     def _auto_temp_label(self) -> str:
-        return f"Auto ({self._model_default_temp:g})" if self._model_default_temp is not None else "Auto"
+        return f"{self._model_default_temp:g} {AUTO_SYMBOL}" if self._model_default_temp is not None else AUTO_SYMBOL
 
     def _auto_rep_label(self) -> str:
-        return f"Auto ({self._model_default_rep:g})" if self._model_default_rep is not None else "Auto"
+        return f"{self._model_default_rep:g} {AUTO_SYMBOL}" if self._model_default_rep is not None else AUTO_SYMBOL
+
+    @staticmethod
+    def _is_auto_value(raw: str) -> bool:
+        s = raw.strip()
+        return not s or s.lower().startswith("auto") or AUTO_SYMBOL in s
 
     def _on_model_info_loaded(self, payload: object) -> None:
         api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep = payload  # type: ignore[misc]
@@ -3410,7 +3416,7 @@ class OllamaGUI(Window):
     def _on_ctx_changed(self, return_focus: bool = False) -> None:
         raw = self.ctx_var.get().strip()
         auto_label = self._auto_ctx_label()
-        if not raw or raw.lower().startswith("auto"):
+        if self._is_auto_value(raw):
             self._ctx_override = None
             self.ctx_var.set(auto_label)
         else:
@@ -3437,7 +3443,7 @@ class OllamaGUI(Window):
     def _on_temp_changed(self, return_focus: bool = False) -> None:
         raw = self.temp_var.get().strip()
         auto_label = self._auto_temp_label()
-        if not raw or raw.lower().startswith("auto"):
+        if self._is_auto_value(raw):
             self._temp_override = None
             self.temp_var.set(auto_label)
         else:
@@ -3455,7 +3461,7 @@ class OllamaGUI(Window):
     def _on_rep_changed(self, return_focus: bool = False) -> None:
         raw = self.rep_var.get().strip()
         auto_label = self._auto_rep_label()
-        if not raw or raw.lower().startswith("auto"):
+        if self._is_auto_value(raw):
             self._repeat_penalty_override = None
             self.rep_var.set(auto_label)
         else:
@@ -3479,7 +3485,7 @@ class OllamaGUI(Window):
         self._store_current_model_settings()
         self._update_ctx_display()
         self._save_config()
-        self.status_var.set(f"Context reset to {auto_label}")
+        self.status_var.set(f"Context reset to Auto ({auto_label})")
         self.prompt_text.focus_set()
 
     def _reset_temp_to_auto(self) -> None:
@@ -3488,7 +3494,7 @@ class OllamaGUI(Window):
         self.temp_var.set(auto_label)
         self._store_current_model_settings()
         self._save_config()
-        self.status_var.set(f"Temperature reset to {auto_label}")
+        self.status_var.set(f"Temperature reset to Auto ({auto_label})")
         self.prompt_text.focus_set()
 
     def _reset_rep_to_auto(self) -> None:
@@ -3497,7 +3503,7 @@ class OllamaGUI(Window):
         self.rep_var.set(auto_label)
         self._store_current_model_settings()
         self._save_config()
-        self.status_var.set(f"Repeat penalty reset to {auto_label}")
+        self.status_var.set(f"Repeat penalty reset to Auto ({auto_label})")
         self.prompt_text.focus_set()
 
     def _on_thinking_toggled(self) -> None:
