@@ -227,5 +227,6 @@ Symlink into `~/.local/bin` and `~/.local/share/applications`:
 This creates:
 - `~/.local/bin/ollama-gui` → `ollama_gui.py`
 - `~/.local/share/applications/ollama-gui.desktop` → `ollama-gui.desktop`
+- `~/.local/share/icons/hicolor/scalable/apps/ollama-gui.svg` → `assets/ollama-gui-icon.svg` (plus 256×256 PNG fallback)
 
 User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`).

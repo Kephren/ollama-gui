@@ -13,6 +13,7 @@ User-local patched override (~/.local/bin/ollama-gui) featuring:
 """
 
 import atexit
+import base64
 import copy
 import fcntl
 import json
@@ -42,6 +43,9 @@ except ImportError:
 
 
 DEFAULT_API_BASE = "http://localhost:11434"
+APP_DIR = Path(__file__).resolve().parent
+APP_ICON_SVG = APP_DIR / "assets" / "ollama-gui-icon.svg"
+APP_ICON_PNG = APP_DIR / "assets" / "ollama-gui-icon.png"
 CONFIG_PATH = Path.home() / ".ollama_gui.json"
 CONFIG_LOCK_PATH = Path.home() / ".ollama_gui.json.lock"
 INSTANCE_RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"ollama-gui-{os.getuid()}" / "instances"
@@ -1367,13 +1371,56 @@ def _split_transcript_segments(content: str) -> list[tuple[str, str]]:
     return segments
 
 
+def _render_app_icon_png_bytes(size: int) -> bytes | None:
+    """Rasterize assets/ollama-gui-icon.svg (or resize PNG fallback) to PNG bytes of exact pixel size."""
+    size = max(16, min(512, int(size)))
+    if APP_ICON_SVG.is_file():
+        rsvg = shutil.which("rsvg-convert")
+        if rsvg:
+            try:
+                proc = subprocess.run(
+                    [rsvg, "-w", str(size), "-h", str(size), str(APP_ICON_SVG)],
+                    capture_output=True,
+                    timeout=5,
+                    check=True,
+                )
+                if proc.stdout:
+                    return proc.stdout
+            except Exception:
+                pass
+    if APP_ICON_PNG.is_file():
+        try:
+            from io import BytesIO
+            from PIL import Image  # type: ignore[import-not-found]
+
+            with Image.open(APP_ICON_PNG) as im:
+                if im.size != (size, size):
+                    im = im.resize((size, size), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                im.save(buf, format="PNG")
+                return buf.getvalue()
+        except Exception:
+            try:
+                return APP_ICON_PNG.read_bytes()
+            except Exception:
+                return None
+    return None
+
+
 class OllamaGUI(Window):
     def __init__(self) -> None:
         self._ui_scaling = _read_initial_scaling()
-        super().__init__(themename="darkly", scaling=self._ui_scaling)
+        super().__init__(
+            themename="darkly",
+            scaling=self._ui_scaling,
+            iconphoto=None,
+            className="ollama-gui",
+        )
         self.title("Ollama Desktop UI")
         self.geometry("1150x860")
         self.minsize(640, 460)
+        self._app_icon_images: dict[int, tk.PhotoImage] = {}
+        self._apply_window_icon()
 
         # Configuration and state
         self._default_api_base = DEFAULT_API_BASE
@@ -1500,6 +1547,28 @@ class OllamaGUI(Window):
         if self._startup_locked_session:
             locked_name = self._startup_locked_session
             self.after(80, lambda: self._open_locked_session_dialog(locked_name, on_startup=True))
+
+    def _get_app_icon_photo(self, size: int) -> tk.PhotoImage | None:
+        size = max(16, min(512, int(size)))
+        if size in self._app_icon_images:
+            return self._app_icon_images[size]
+        raw = _render_app_icon_png_bytes(size)
+        if not raw:
+            return None
+        try:
+            photo = tk.PhotoImage(master=self, data=base64.b64encode(raw).decode("ascii"))
+            self._app_icon_images[size] = photo
+            return photo
+        except Exception:
+            return None
+
+    def _apply_window_icon(self) -> None:
+        icons = [p for p in (self._get_app_icon_photo(256), self._get_app_icon_photo(48)) if p is not None]
+        if icons:
+            try:
+                self.iconphoto(True, *icons)
+            except Exception:
+                pass
 
     def _setup_style(self) -> None:
         style = self.style
@@ -2139,6 +2208,25 @@ class OllamaGUI(Window):
         self.skills_btn = ttk.Button(top_frame, text="\uf19d  Skills", command=self._open_skills_dialog, style="TButton")
         self.skills_btn.pack(side="left", padx=(6, 0))
         self._attach_tooltip(self.skills_btn, self._skills_tooltip_text)
+
+        self.brand_icon_label: tk.Label | None = None
+        brand_px = max(24, int(round(19 * self._ui_scaling)))
+        brand_img = self._get_app_icon_photo(brand_px)
+        if brand_img is not None:
+            self.brand_icon_label = tk.Label(
+                top_frame,
+                image=brand_img,
+                bg=bg,
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+            )
+            self.brand_icon_label.pack(side="right", padx=(8, 0))
+            self.brand_icon_label.bind("<Button-1>", lambda _e: self._open_shortcuts_dialog())
+            self._attach_tooltip(
+                self.brand_icon_label,
+                "ollama-gui — click or press Ctrl+/ for Keyboard Shortcuts",
+            )
 
         # Resolve saved split sizes up front so initial paint has zero delayed jump.
         saved_sidebar = self._pane_positions.get("sidebar")
@@ -6419,6 +6507,8 @@ class OllamaGUI(Window):
         sash_color = self._computed_colors["sash"]
 
         self.configure(bg=bg)
+        if self.brand_icon_label is not None:
+            self.brand_icon_label.configure(bg=bg)
         for sash in (self.h_sash, self.v_sash):
             sash.configure(bg=bg)
         for line in (self.h_sash_line, self.v_sash_line):
@@ -6817,15 +6907,20 @@ class OllamaGUI(Window):
 
         hdr = tk.Frame(win, bg=bg)
         hdr.pack(fill="x", padx=18, pady=(14, 8))
+        hdr_icon = self._get_app_icon_photo(max(32, int(round(22 * self._ui_scaling))))
+        if hdr_icon is not None:
+            tk.Label(hdr, image=hdr_icon, bg=bg, bd=0).pack(side="left", padx=(0, 10))
+        hdr_text = tk.Frame(hdr, bg=bg)
+        hdr_text.pack(side="left", fill="x", expand=True)
         tk.Label(
-            hdr,
-            text="\uf11c  Keyboard Shortcuts",
+            hdr_text,
+            text="Keyboard Shortcuts",
             bg=bg,
             fg=accent,
             font=("sans-serif", ui_sz + 2, "bold"),
         ).pack(anchor="w")
         tk.Label(
-            hdr,
+            hdr_text,
             text="Conflict-free 3-plane layout (no Super/Meta, Ctrl+Alt, or standard editing clashes)",
             bg=bg,
             fg=muted,

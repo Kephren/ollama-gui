@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Metallic frame gradients -->
+    <linearGradient id="metalBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3c444d"/>
+      <stop offset="50%" stop-color="#2b3138"/>
+      <stop offset="100%" stop-color="#1c2026"/>
+    </linearGradient>
+    <linearGradient id="bevelLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c8794"/>
+      <stop offset="100%" stop-color="#48505a"/>
+    </linearGradient>
+    <linearGradient id="innerWell" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#13171b"/>
+      <stop offset="100%" stop-color="#222830"/>
+    </linearGradient>
+    <linearGradient id="llamaGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="70%" stop-color="#dce3ec"/>
+      <stop offset="100%" stop-color="#b4c0ce"/>
+    </linearGradient>
+    <linearGradient id="sparkleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#8cf59a"/>
+      <stop offset="100%" stop-color="#2ee55c"/>
+    </linearGradient>
+    <filter id="dropShadow" x="-10%" y="-10%" width="125%" height="125%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+    <filter id="greenGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Rounded Metallic Chassis -->
+  <rect x="4" y="4" width="248" height="248" rx="34" fill="url(#metalBg)" stroke="#111418" stroke-width="4"/>
+  <!-- Outer Bevel Highlight -->
+  <rect x="8" y="8" width="240" height="240" rx="30" fill="none" stroke="url(#bevelLight)" stroke-width="2.5"/>
+  <!-- Classic Winamp Orange Accent Line -->
+  <rect x="13" y="13" width="230" height="230" rx="26" fill="none" stroke="#e58724" stroke-width="1.5" stroke-opacity="0.85"/>
+
+  <!-- Corner Screws -->
+  <g fill="#58626e" stroke="#181c20" stroke-width="1.5">
+    <circle cx="28" cy="28" r="6"/>
+    <circle cx="228" cy="28" r="6"/>
+    <circle cx="28" cy="228" r="6"/>
+    <circle cx="228" cy="228" r="6"/>
+  </g>
+  <g stroke="#181c20" stroke-width="1.5" stroke-linecap="round">
+    <line x1="25" y1="25" x2="31" y2="31"/>
+    <line x1="225" y1="31" x2="231" y2="25"/>
+    <line x1="25" y1="231" x2="31" y2="225"/>
+    <line x1="225" y1="225" x2="231" y2="231"/>
+  </g>
+
+  <!-- Recessed Circular Emblem Well -->
+  <circle cx="128" cy="128" r="94" fill="url(#innerWell)" stroke="#0d1013" stroke-width="3"/>
+  <circle cx="128" cy="128" r="91" fill="none" stroke="#4e5864" stroke-width="1.5"/>
+
+  <!-- Subtle LCD Grid Lines inside Well -->
+  <g stroke="#29362e" stroke-width="1" opacity="0.55">
+    <line x1="45" y1="88" x2="211" y2="88"/>
+    <line x1="38" y1="108" x2="218" y2="108"/>
+    <line x1="38" y1="128" x2="218" y2="128"/>
+    <line x1="38" y1="148" x2="218" y2="148"/>
+    <line x1="45" y1="168" x2="211" y2="168"/>
+  </g>
+
+  <!-- Stylized Llama Silhouette (facing right, matching banner emblem) -->
+  <g filter="url(#dropShadow)">
+    <path d="M 88 186
+             L 88 156
+             C 80 154, 74 147, 74 137
+             C 74 128, 79 121, 86 118
+             L 124 114
+             L 126 74
+             L 120 53
+             C 119 49, 123 47, 126 50
+             L 134 62
+             L 139 48
+             C 141 44, 145 45, 145 50
+             L 145 66
+             C 154 68, 163 72, 165 78
+             C 167 83, 162 87, 154 88
+             L 146 89
+             L 146 125
+             C 146 136, 142 145, 136 150
+             L 136 186
+             L 125 186
+             L 125 154
+             L 116 154
+             L 116 186
+             L 106 186
+             L 106 154
+             L 98 154
+             L 98 186
+             Z"
+          fill="url(#llamaGrad)" stroke="#161b22" stroke-width="3" stroke-linejoin="round"/>
+    <!-- Llama Eye -->
+    <circle cx="148" cy="75" r="2.6" fill="#161b22"/>
+  </g>
+
+  <!-- AI Four-Point Sparkles (top-left of llama) -->
+  <g filter="url(#greenGlow)">
+    <!-- Main Sparkle -->
+    <path d="M 86 64
+             Q 86 84, 106 84
+             Q 86 84, 86 104
+             Q 86 84, 66 84
+             Q 86 84, 86 64 Z"
+          fill="url(#sparkleGrad)" stroke="#131915" stroke-width="1.5" stroke-linejoin="round"/>
+    <!-- Secondary Small Sparkle -->
+    <path d="M 106 52
+             Q 106 62, 116 62
+             Q 106 62, 106 72
+             Q 106 62, 96 62
+             Q 106 62, 106 52 Z"
+          fill="url(#sparkleGrad)" stroke="#131915" stroke-width="1.2" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Mini Equalizer / Token Activity Bars at Bottom of Well -->
+  <g fill="#38e864" opacity="0.9">
+    <rect x="92" y="196" width="6" height="6" rx="1"/>
+    <rect x="101" y="192" width="6" height="10" rx="1"/>
+    <rect x="110" y="194" width="6" height="8" rx="1"/>
+    <rect x="119" y="189" width="6" height="13" rx="1" fill="#f0b429"/>
+    <rect x="128" y="191" width="6" height="11" rx="1"/>
+    <rect x="137" y="195" width="6" height="7" rx="1"/>
+    <rect x="146" y="193" width="6" height="9" rx="1"/>
+    <rect x="155" y="197" width="6" height="5" rx="1"/>
+  </g>
+</svg>
