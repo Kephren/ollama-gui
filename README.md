@@ -118,7 +118,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
   - Picks up both `*.md` and `<subfolder>/SKILL.md` / `SKILLS.md`, plus **`+ Add File…`** for any file anywhere on disk.
 
 ### Sessions & Resizable Layout
-- **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+B`):** Collapses and expands in a single layout pass without unmapping or shifting the Prompt/Response split, remembers width and collapsed state, and displays the **active session name** right-aligned on the **Prompt** header line (click it to toggle the sidebar).
+- **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+B`):** Collapses and expands in a single layout pass without unmapping or shifting the Prompt/Response split, remembers width and collapsed state, and pairs with an inline **Session switcher dropdown** right-aligned above the Prompt area (showing `` on remotely open sessions and triggering the `Session Already Open` modal if selected).
 - **Full session management:**
   - Reorder via drag-and-drop, `↑` / `↓` buttons, or `Alt+Up` / `Alt+Down` (**top session is always the default on launch**).
   - Create (`+`), duplicate (`\uf24d`, opens a themed modal to either **` Fork`** — cloning the session and automatically compressing its context history in the background — or start **` Fresh`** with empty context while keeping the session's model and attached skills), rename (`\uf040` / double-click / `F2`), and delete (`−`, with a themed `` warning confirmation modal showing message/token impact and defaulting focus to ` Cancel`).

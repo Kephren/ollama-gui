@@ -1371,6 +1371,8 @@ class OllamaGUI(Window):
         self.gpu_var = tk.StringVar(value="GPU --")
         self.ctx_label_var = tk.StringVar(value="Ctx: 0 / --")
         self.session_var = tk.StringVar(value="")
+        self.session_combo_var = tk.StringVar(value="")
+        self._session_display_to_name: dict[str, str] = {}
         self.status_var = tk.StringVar(value="Ready")
         self.sessions: dict[str, str] = {}
         self.session_messages: dict[str, list[dict[str, str]]] = {}
@@ -2349,15 +2351,22 @@ class OllamaGUI(Window):
             "Auto web search — fetches top DuckDuckGo results and attaches them to your prompt",
         )
 
-        self.prompt_session_label = ttk.Label(
+        self.session_combo = ThemedDropdown(
             self.body_host,
-            textvariable=self.session_var,
-            style="SessionBadge.TLabel",
-            anchor="e",
-            cursor="hand2",
+            textvariable=self.session_combo_var,
+            readonly=True,
+            width=18,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=self._on_session_combo_selected,
+            max_visible=12,
+            min_popup_width=220,
         )
-        self.prompt_session_label.bind("<Button-1>", lambda _e: self._toggle_sidebar())
-        self._attach_tooltip(self.prompt_session_label, "Active session (click or Ctrl+B to toggle Sessions sidebar)")
+        self._attach_tooltip(
+            self.session_combo,
+            "Switch active session (\uf023 = open in another window)",
+        )
 
         self.prompt_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
         self.prompt_text = tk.Text(
@@ -2503,7 +2512,7 @@ class OllamaGUI(Window):
 
         # Keep right-anchored controls stacked above left strips if the window gets very narrow
         self.telemetry_frame.lift()
-        self.prompt_session_label.lift()
+        self.session_combo.lift()
         self.submit_btn.lift()
         self.model_right.lift()
 
@@ -2762,7 +2771,7 @@ class OllamaGUI(Window):
 
         sb_w = max(12, self.prompt_scroll.winfo_reqwidth())
         o_hdr_h = max(28, self.formatted_cb.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
-        p_hdr_h = max(24, self.prompt_toggles.winfo_reqheight(), self.prompt_session_label.winfo_reqheight())
+        p_hdr_h = max(28, self.prompt_toggles.winfo_reqheight(), self.session_combo.winfo_reqheight())
         send_h = max(28, self.submit_btn.winfo_reqheight())
         send_w = max(84, self.submit_btn.winfo_reqwidth())
         status_h = max(20, self.status_label.winfo_reqheight())
@@ -2832,8 +2841,11 @@ class OllamaGUI(Window):
         p_text_y = p_hdr_y + p_hdr_h + 4
         p_text_h = max(28, prompt_bottom - p_text_y)
 
+        toggles_w = self.prompt_toggles.winfo_reqwidth()
+        max_sess_w = max(90, (w - 15) - (text_left + toggles_w + 10))
+        sess_dd_w = min(self.session_combo.winfo_reqwidth(), max_sess_w)
         self._place_if_changed(self.prompt_toggles, text_left, p_hdr_y, height=p_hdr_h)
-        self._place_if_changed(self.prompt_session_label, w - 15, p_hdr_y, anchor="ne")
+        self._place_if_changed(self.session_combo, w - 15, p_hdr_y, sess_dd_w, p_hdr_h, anchor="ne")
         self._place_if_changed(self.prompt_text, text_left, p_text_y, text_w, p_text_h)
         self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
 
@@ -5305,6 +5317,43 @@ class OllamaGUI(Window):
                 self.session_list.selection_remove(self.session_list.selection())
         finally:
             self._reordering = False
+        self._sync_session_combo(active_name)
+
+    def _sync_session_combo(self, active_name: str) -> None:
+        if not hasattr(self, "session_combo"):
+            return
+        display_items: list[str] = []
+        mapping: dict[str, str] = {}
+        for name in self.sessions:
+            display = f"\uf023  {name}" if name in self._remote_locks else name
+            display_items.append(display)
+            mapping[display] = name
+        self._session_display_to_name = mapping
+        self.session_combo.set_values(display_items)
+        self.session_combo_var.set(active_name if active_name else "")
+
+    def _on_session_combo_selected(self, chosen_display: str = "") -> None:
+        raw = chosen_display or self.session_combo_var.get()
+        target = self._session_display_to_name.get(raw, raw)
+        if target not in self.sessions and raw.startswith("\uf023  "):
+            stripped = raw[len("\uf023  "):]
+            if stripped in self.sessions:
+                target = stripped
+        current = self.session_var.get()
+        if not target or target not in self.sessions or target == current:
+            self.session_combo_var.set(current)
+            return
+
+        # Fresh-check live presence so remotely locked sessions open the decision modal
+        self._remote_locks = _scan_remote_session_locks()
+        if target in self._remote_locks:
+            self.session_combo_var.set(current)
+            self._apply_active_session_tag(current)
+            self._open_locked_session_dialog(target, on_startup=False)
+            return
+
+        self._switch_to_session(target, forced=False)
+        self.prompt_text.focus_set()
 
     def _refresh_session_list_items(self) -> None:
         """Rebuild sidebar Treeview rows without reloading the active transcript."""
@@ -6281,7 +6330,7 @@ class OllamaGUI(Window):
             foreground=self._computed_colors["warn"],
         )
         self._apply_active_session_tag(self.session_var.get())
-        for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo):
+        for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo, self.session_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
         for cb in (self.formatted_cb, self.thinking_cb, self.search_cb):
             cb.configure(style=self._toggle_style)
