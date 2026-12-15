@@ -128,6 +128,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 
 ### Per-Session Skills (`SKILL.md` / `SKILLS.md`)
 - **Top-bar `  Skills` picker (`Skills (N)` when active, `Alt+K`):** Attach one or more Markdown skill files per session, with live token estimates and hover summary tooltip.
+- **Bundled auto-enabled feature skills (`skills/`):** Ships self-contained [`skills/web-search/SKILL.md`](skills/web-search/SKILL.md) and [`skills/image-search/SKILL.md`](skills/image-search/SKILL.md) inside the repo — automatically pinned when **` Online`** and **` Images`** are toggled ON (and zero tokens when OFF), shown with `[auto: Online]` / `[auto: Images]` badges in the Skills tooltip and picker. Attaching your own custom `web-search` or `image-search` skill cleanly overrides the bundled copy without duplicating.
 - **Pinned `role: "system"` injection:** Loaded skills are read fresh from disk on every submit (live edits apply immediately), stripped of YAML frontmatter, and pinned at message index `0` so Ollama reuses its KV cache across turns and auto-compression never summarizes your skills away.
 - **Auto-discovery folders:**
   1. `~/.config/ollama-gui/skills/` (personal `ollama-gui` skills; also where **`+ New Skill…`** scaffolds new `SKILL.md` templates)

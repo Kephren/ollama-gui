@@ -68,6 +68,9 @@ OMARCHY_THEME_DIRS = (
     Path.home() / ".config/omarchy/themes",
 )
 DEFAULT_SKILLS_DIR = Path.home() / ".config/ollama-gui/skills"
+BUNDLED_SKILLS_DIR = APP_DIR / "skills"
+BUNDLED_WEB_SEARCH_SKILL = BUNDLED_SKILLS_DIR / "web-search" / "SKILL.md"
+BUNDLED_IMAGE_SEARCH_SKILL = BUNDLED_SKILLS_DIR / "image-search" / "SKILL.md"
 SKILL_SEARCH_DIRS = (
     DEFAULT_SKILLS_DIR,
     Path.home() / ".agents/skills",
@@ -439,6 +442,45 @@ def _discover_skill_files() -> list[Path]:
                 seen.add(resolved)
                 found.append(p)
     return found
+
+
+def _auto_feature_skills(online_enabled: bool, images_enabled: bool) -> list[tuple[str, Path]]:
+    """Return [(feature_label, skill_path), ...] for bundled repo skills auto-enabled by toggles."""
+    auto: list[tuple[str, Path]] = []
+    if online_enabled and BUNDLED_WEB_SEARCH_SKILL.is_file():
+        auto.append(("Online", BUNDLED_WEB_SEARCH_SKILL))
+    if online_enabled and images_enabled and BUNDLED_IMAGE_SEARCH_SKILL.is_file():
+        auto.append(("Images", BUNDLED_IMAGE_SEARCH_SKILL))
+    return auto
+
+
+def _merge_effective_skill_paths(
+    manual_paths: list[str],
+    online_enabled: bool,
+    images_enabled: bool,
+) -> list[str]:
+    """Combine manual session skills with toggle-managed bundled skills without duplicating by name."""
+    effective: list[str] = list(manual_paths)
+    manual_names: set[str] = set()
+    for raw_p in manual_paths:
+        p = Path(raw_p).expanduser()
+        if not p.is_file():
+            continue
+        try:
+            name, _desc, _body, _est = _parse_skill_file(p)
+            if name:
+                manual_names.add(name.strip().lower())
+        except Exception:
+            pass
+    for _label, bundled_path in _auto_feature_skills(online_enabled, images_enabled):
+        try:
+            b_name, _desc, _body, _est = _parse_skill_file(bundled_path)
+            if b_name and b_name.strip().lower() in manual_names:
+                continue
+        except Exception:
+            pass
+        effective.append(str(bundled_path))
+    return effective
 
 
 def _build_skill_system_message(skill_paths: list[str]) -> tuple[dict[str, str] | None, int]:
@@ -3475,6 +3517,7 @@ class OllamaGUI(Window):
                 state="normal" if online else "disabled",
                 cursor="hand2" if online else "",
             )
+        self._update_skills_button()
         if hasattr(self, "body_host") and self._last_body_w > 0:
             self._layout_body()
 
@@ -3508,6 +3551,7 @@ class OllamaGUI(Window):
             self._save_config()
         if enabled:
             self._image_failed.clear()
+        self._update_skills_button()
         if session and "![" in self.sessions.get(session, ""):
             self._schedule_render(immediate=True)
         if enabled:
@@ -5024,7 +5068,12 @@ class OllamaGUI(Window):
             self._send_to_queue("done", "cancelled")
             return
 
-        skill_sys_msg, skill_tokens = _build_skill_system_message(skill_paths)
+        effective_skill_paths = _merge_effective_skill_paths(
+            skill_paths,
+            online_enabled=(search_mode != "off"),
+            images_enabled=images_enabled,
+        )
+        skill_sys_msg, skill_tokens = _build_skill_system_message(effective_skill_paths)
 
         # Proactive auto-compression if adding this prompt would cross the threshold
         projected_ctx = max(last_ctx_used, skill_tokens) + max(1, len(combined_prompt) // 4)
@@ -5068,24 +5117,16 @@ class OllamaGUI(Window):
             sys_parts.append(str(skill_sys_msg["content"]))
         if use_online_tools:
             today = time.strftime("%Y-%m-%d")
-            img_guidance = (
-                " You can also search Wikimedia/Wikipedia for free-license photos and embed 1 to 3 returned images "
-                "inline using Markdown [![Short caption](exact_image_url)](full_url) placed side-by-side on one line "
-                "separated by spaces when the user asks to see pictures or when a visual reference clearly helps "
-                "(also use a fetched page preview image only when visually helpful). Never invent or guess image URLs."
+            cap_note = (
+                "Live web search, webpage reading, and Wikimedia/Wikipedia inline image lookup are available."
                 if images_enabled
-                else ""
+                else "Live web search and webpage reading are available."
             )
             sys_parts.append(
                 f"[Online mode — Current date: {today}]\n"
-                "You have optional live web search and webpage reading capabilities available. "
-                "Think first and answer directly from your own knowledge whenever possible "
-                "(do not search the web for coding, writing, math, explanations, or follow-ups on this conversation). "
-                "Only search the web when the user asks for recent, live, or uncertain real-world facts, "
-                "and only open a webpage when a search snippet lacks needed detail."
-                f"{img_guidance} "
-                "Present your answer naturally without mentioning internal tool or function names, "
-                "and cite web sources with clickable Markdown [Title](url) links using only exact URLs returned."
+                f"{cap_note} Follow the active web-search"
+                + (" and image-search" if images_enabled else "")
+                + " skill instructions above."
             )
         if sys_parts:
             messages.append({"role": "system", "content": "\n\n---\n\n".join(sys_parts)})
@@ -7861,18 +7902,48 @@ class OllamaGUI(Window):
         session = self.session_var.get()
         return list(self.session_skills.get(session, []))
 
+    def _active_auto_feature_skills(self) -> list[tuple[str, Path]]:
+        online = bool(self.auto_search_var.get())
+        images = online and bool(self.images_var.get())
+        candidates = _auto_feature_skills(online, images)
+        if not candidates:
+            return []
+        manual_names: set[str] = set()
+        for raw_p in self._active_skill_paths():
+            p = Path(raw_p).expanduser()
+            if p.is_file():
+                try:
+                    nm, _d, _b, _e = _parse_skill_file(p)
+                    if nm:
+                        manual_names.add(nm.strip().lower())
+                except Exception:
+                    pass
+        filtered: list[tuple[str, Path]] = []
+        for label, bpath in candidates:
+            try:
+                bnm, _d, _b, _e = _parse_skill_file(bpath)
+                if bnm and bnm.strip().lower() in manual_names:
+                    continue
+            except Exception:
+                pass
+            filtered.append((label, bpath))
+        return filtered
+
     def _update_skills_button(self) -> None:
         if not hasattr(self, "skills_btn"):
             return
-        active = [p for p in self._active_skill_paths() if Path(p).expanduser().is_file()]
-        if active:
-            self.skills_btn.configure(text=f"\uf19d  Skills ({len(active)})", style="AccentOutline.TButton")
+        manual_active = [p for p in self._active_skill_paths() if Path(p).expanduser().is_file()]
+        auto_active = self._active_auto_feature_skills()
+        total = len(manual_active) + len(auto_active)
+        if total:
+            self.skills_btn.configure(text=f"\uf19d  Skills ({total})", style="AccentOutline.TButton")
         else:
             self.skills_btn.configure(text="\uf19d  Skills", style="TButton")
 
     def _skills_tooltip_text(self) -> str:
         active = self._active_skill_paths()
-        if not active:
+        auto_active = self._active_auto_feature_skills()
+        if not active and not auto_active:
             return f"Attach SKILL.md / SKILLS.md files to this session (Alt+K)\nDefault folder: {DEFAULT_SKILLS_DIR}"
         lines: list[str] = []
         total_tok = 0
@@ -7887,6 +7958,13 @@ class OllamaGUI(Window):
                     lines.append(f"• {p.name}")
             else:
                 lines.append(f"• {p.name} (missing)")
+        for label, bpath in auto_active:
+            try:
+                name, _desc, _body, est = _parse_skill_file(bpath)
+                total_tok += est
+                lines.append(f"• {name} (~{est:,} tok) [auto: {label}]")
+            except Exception:
+                lines.append(f"• {bpath.parent.name} [auto: {label}]")
         header = f"Active skills for '{self.session_var.get()}' (~{total_tok:,} tok):"
         return "\n".join([header, *lines])
 
@@ -7957,16 +8035,23 @@ class OllamaGUI(Window):
             except Exception:
                 return str(Path(p).expanduser())
 
+        rendered_auto_paths: list[str] = []
+
         def _sync_selection() -> None:
             selected = [path_str for path_str, var in check_vars.items() if var.get()]
             self.session_skills[session] = selected
             self._update_skills_button()
             self._save_config()
-            _refresh_summary()
-            self.status_var.set(f"Skills updated ({len(selected)} active) — saved")
+            now_auto = [str(p) for _, p in self._active_auto_feature_skills()]
+            if now_auto != rendered_auto_paths:
+                _rebuild_rows()
+            else:
+                _refresh_summary()
+            self.status_var.set(f"Skills updated ({len(selected)} manual) — saved")
 
         def _refresh_summary() -> None:
             selected = self.session_skills.get(session, [])
+            auto_skills = self._active_auto_feature_skills()
             tot = 0
             valid = 0
             for raw_p in selected:
@@ -7978,9 +8063,18 @@ class OllamaGUI(Window):
                         tot += est
                     except Exception:
                         pass
+            for _lbl, bp in auto_skills:
+                if bp.is_file():
+                    valid += 1
+                    try:
+                        _, _, _, est = _parse_skill_file(bp)
+                        tot += est
+                    except Exception:
+                        pass
             if valid:
                 unit = "skill" if valid == 1 else "skills"
-                summary_var.set(f"Active: {valid} {unit} (~{tot:,} tok) • pinned as system prompt")
+                auto_note = f" ({len(auto_skills)} auto)" if auto_skills else ""
+                summary_var.set(f"Active: {valid} {unit}{auto_note} (~{tot:,} tok) • pinned as system prompt")
             else:
                 summary_var.set(f"No skills active • folder: {DEFAULT_SKILLS_DIR}")
 
@@ -7990,6 +8084,8 @@ class OllamaGUI(Window):
             check_vars.clear()
 
             active_norm = {_norm(p) for p in self.session_skills.get(session, [])}
+            auto_skills = self._active_auto_feature_skills()
+            rendered_auto_paths[:] = [str(p) for _, p in auto_skills]
             all_paths: list[Path] = []
             seen: set[str] = set()
 
@@ -8004,7 +8100,7 @@ class OllamaGUI(Window):
                     seen.add(np)
                     all_paths.append(p)
 
-            if not all_paths:
+            if not all_paths and not auto_skills:
                 tk.Label(
                     inner,
                     text=(
@@ -8022,6 +8118,50 @@ class OllamaGUI(Window):
                 return
 
             home_str = str(Path.home())
+
+            # Show auto-enabled bundled feature skills at the top (toggle-controlled)
+            for feat_label, bp in auto_skills:
+                try:
+                    sname, sdesc, _sbody, est = _parse_skill_file(bp)
+                    title = f"{sname}  (~{est:,} tok)  [auto: {feat_label}]"
+                except Exception:
+                    sdesc, title = "", f"{bp.parent.name}  [auto: {feat_label}]"
+                auto_var = tk.BooleanVar(value=True)
+                row = tk.Frame(inner, bg=panel, pady=4, padx=8)
+                row.pack(fill="x", anchor="w")
+                cb = tk.Checkbutton(
+                    row,
+                    text=title,
+                    variable=auto_var,
+                    state="disabled",
+                    bg=panel,
+                    fg=accent,
+                    disabledforeground=accent,
+                    selectcolor=bg,
+                    activebackground=panel,
+                    anchor="w",
+                    font=("sans-serif", ui_sz, "bold"),
+                )
+                cb.pack(fill="x", anchor="w")
+                bp_str = str(bp)
+                short_path = bp_str.replace(home_str, "~", 1) if bp_str.startswith(home_str) else bp_str
+                sub_text = f"Auto-enabled by {feat_label} toggle  •  {short_path}"
+                if len(sub_text) > 110:
+                    sub_text = sub_text[:107] + "…"
+                sub_lbl = tk.Label(
+                    row,
+                    text=sub_text,
+                    bg=panel,
+                    fg=muted,
+                    anchor="w",
+                    font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+                    padx=22,
+                )
+                sub_lbl.pack(fill="x", anchor="w")
+                for w in (row, cb, sub_lbl):
+                    w.bind("<Button-4>", lambda _e: canvas.yview_scroll(-3, "units"))
+                    w.bind("<Button-5>", lambda _e: canvas.yview_scroll(3, "units"))
+
             for p in all_paths:
                 np = _norm(p)
                 exists = p.is_file()
