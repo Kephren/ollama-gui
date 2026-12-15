@@ -1301,6 +1301,7 @@ class OllamaGUI(Window):
         self.minsize(640, 460)
 
         # Configuration and state
+        self._default_api_base = DEFAULT_API_BASE
         self.api_base = DEFAULT_API_BASE
         self.api_var = tk.StringVar(value=self.api_base)
         self.model_var = tk.StringVar(value="")
@@ -1317,8 +1318,10 @@ class OllamaGUI(Window):
         self.session_ctx_used: dict[str, int] = {}
         self.session_skills: dict[str, list[str]] = {}
         self.session_models: dict[str, str] = {}
+        self.session_apis: dict[str, str] = {}
         self.session_compress_info: dict[str, str] = {}
         self._available_models: list[str] = []
+        self._models_req_id: int = 0
         self.auto_search_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         self.formatted_mode_var = tk.BooleanVar(value=True)
@@ -2041,6 +2044,7 @@ class OllamaGUI(Window):
         ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
         self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
+        self.api_entry.bind("<Return>", lambda _e: (self._update_api_base(), "break")[1])
         ttk.Button(top_frame, text="\uf0c7  Save API", command=self._update_api_base, style="TButton").pack(
             side="left", padx=(6, 0)
         )
@@ -2902,12 +2906,19 @@ class OllamaGUI(Window):
             with request.urlopen(f"{api_base}/api/ps", timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             models = data.get("models", []) if isinstance(data, dict) else []
-            self._send_to_queue("ps", models)
+            self._send_to_queue("ps", (api_base, models))
         except Exception:
-            self._send_to_queue("ps", None)
+            self._send_to_queue("ps", (api_base, None))
 
-    def _on_ps_loaded(self, models: object) -> None:
+    def _on_ps_loaded(self, payload: object) -> None:
         self._ps_polling = False
+        if isinstance(payload, tuple) and len(payload) == 2:
+            api_base, models = payload
+            if api_base != self.api_base:
+                self._trigger_ps_poll()
+                return
+        else:
+            models = payload
         if not isinstance(models, list) or not models:
             self._gpu_pct = None
             self.gpu_var.set("GPU --")
@@ -3002,8 +3013,11 @@ class OllamaGUI(Window):
 
     def _refresh_models(self) -> None:
         self._model_info_cache.clear()
-        self.status_var.set("Loading models...")
-        threading.Thread(target=self._fetch_models_thread, args=(self.api_base,), daemon=True).start()
+        self._models_req_id += 1
+        req_id = self._models_req_id
+        api_base = self.api_base
+        self.status_var.set(f"Loading models from {api_base}...")
+        threading.Thread(target=self._fetch_models_thread, args=(api_base, req_id), daemon=True).start()
 
     def _on_preload_model(self) -> None:
         self._on_ctx_changed()
@@ -3072,19 +3086,42 @@ class OllamaGUI(Window):
         ctx_note = f" • ctx: {ctx_limit:,}" if ctx_limit > 0 else ""
         self.status_var.set(f"Preloaded {model} in {elapsed:.1f}s{ctx_note}")
 
-    def _fetch_models_thread(self, api_base: str) -> None:
+    def _fetch_models_thread(self, api_base: str, req_id: int) -> None:
         try:
             with request.urlopen(f"{api_base}/api/tags", timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-                self._send_to_queue("models", models)
-                self._send_to_queue("status", f"Loaded {len(models)} models")
+                self._send_to_queue(
+                    "models",
+                    {"api_base": api_base, "req_id": req_id, "ok": True, "models": models},
+                )
         except Exception as exc:  # Broad to show any connection issue
-            self._send_to_queue("status", "Could not load models")
-            message = f"Failed to load models from Ollama at {api_base}. Is the server running?\n\n{exc}"
-            self._send_to_queue("append", f"\n[error] {message}\n")
+            self._send_to_queue(
+                "models",
+                {"api_base": api_base, "req_id": req_id, "ok": False, "error": str(exc)},
+            )
 
-    def _update_models_ui(self, models: list[str]) -> None:
+    def _update_models_ui(self, payload: object) -> None:
+        if isinstance(payload, dict):
+            req_api = str(payload.get("api_base", ""))
+            req_id = int(payload.get("req_id", -1))
+            if req_id != self._models_req_id or req_api != self.api_base:
+                return
+            if not payload.get("ok"):
+                self._available_models = []
+                self.model_combo.set_values([])
+                self._model_serving_ctx = 0
+                self._model_max_ctx = 0
+                self._update_ctx_display()
+                err = str(payload.get("error", "")).strip()
+                err_short = (err[:90] + "…") if len(err) > 90 else err
+                suffix = f" ({err_short})" if err_short else ""
+                self.status_var.set(f"Could not load models from {req_api}{suffix}")
+                return
+            models = list(payload.get("models", []))
+        else:
+            models = list(payload) if isinstance(payload, list) else []
+
         self._available_models = list(models)
         if not models:
             self.model_var.set("")
@@ -3092,6 +3129,7 @@ class OllamaGUI(Window):
             self._model_serving_ctx = 0
             self._model_max_ctx = 0
             self._update_ctx_display()
+            self.status_var.set(f"Loaded 0 models from {self.api_base}")
             return
 
         self.model_combo.set_values(models)
@@ -3104,6 +3142,7 @@ class OllamaGUI(Window):
         chosen = self.model_var.get().strip()
         if session and chosen and not self.session_models.get(session):
             self.session_models[session] = chosen
+        self.status_var.set(f"Loaded {len(models)} models")
         self._fetch_model_info(chosen)
 
     def _on_model_selected(self, _value: str = "") -> None:
@@ -3112,6 +3151,7 @@ class OllamaGUI(Window):
         if model:
             if session:
                 self.session_models[session] = model
+                self._dirty_sessions.add(session)
                 self._save_config()
             self._fetch_model_info(model)
         self.prompt_text.focus_set()
@@ -3121,7 +3161,7 @@ class OllamaGUI(Window):
             return
         if model in self._model_info_cache:
             serving_ctx, max_ctx, supports_thinking = self._model_info_cache[model]
-            self._on_model_info_loaded((model, serving_ctx, max_ctx, supports_thinking))
+            self._on_model_info_loaded((self.api_base, model, serving_ctx, max_ctx, supports_thinking))
             return
         threading.Thread(
             target=self._fetch_model_info_thread, args=(self.api_base, model), daemon=True
@@ -3171,10 +3211,12 @@ class OllamaGUI(Window):
             serving_ctx = 4096
             max_ctx = 4096
             supports_thinking = False
-        self._send_to_queue("model_info", (model, serving_ctx, max_ctx, supports_thinking))
+        self._send_to_queue("model_info", (api_base, model, serving_ctx, max_ctx, supports_thinking))
 
     def _on_model_info_loaded(self, payload: object) -> None:
-        model, serving_ctx, max_ctx, supports_thinking = payload  # type: ignore[misc]
+        api_base, model, serving_ctx, max_ctx, supports_thinking = payload  # type: ignore[misc]
+        if api_base != self.api_base:
+            return
         self._model_info_cache[model] = (serving_ctx, max_ctx, supports_thinking)
         if model != self.model_var.get().strip():
             return
@@ -3392,6 +3434,7 @@ class OllamaGUI(Window):
         session_name = self.session_var.get()
         if session_name:
             self.session_models[session_name] = model
+            self.session_apis[session_name] = self.api_base
         self._active_gen_session = session_name
         self._active_gen_model = model
         history = list(self.session_messages.get(session_name, []))
@@ -4583,12 +4626,19 @@ class OllamaGUI(Window):
     # Session management & config
     # ---------------------------
 
+    def _session_api_base(self, session_name: str) -> str:
+        saved = self.session_apis.get(session_name, "").strip().rstrip("/")
+        return saved or self._default_api_base
+
     def _load_config(self) -> None:
         if CONFIG_PATH.exists():
             try:
                 data, mtime_ns = _read_config_disk_locked()
                 self._last_config_mtime_ns = mtime_ns
-                self.api_base = str(data.get("api_base", DEFAULT_API_BASE))
+                self._default_api_base = (
+                    str(data.get("api_base", DEFAULT_API_BASE)).strip().rstrip("/") or DEFAULT_API_BASE
+                )
+                self.api_base = self._default_api_base
                 self.api_var.set(self.api_base)
                 self.sessions = data.get("sessions", {})
                 if not isinstance(self.sessions, dict):
@@ -4634,6 +4684,13 @@ class OllamaGUI(Window):
                     self.session_models = {
                         k: str(v) for k, v in saved_models.items() if isinstance(v, str) and v.strip()
                     }
+                saved_apis = data.get("session_apis", {})
+                if isinstance(saved_apis, dict):
+                    self.session_apis = {
+                        k: str(v).strip().rstrip("/")
+                        for k, v in saved_apis.items()
+                        if isinstance(v, str) and v.strip()
+                    }
                 saved_comp_info = data.get("session_compress_info", {})
                 if isinstance(saved_comp_info, dict):
                     self.session_compress_info = {
@@ -4660,8 +4717,10 @@ class OllamaGUI(Window):
                 self.auto_compress_var.set(bool(data.get("auto_compress", True)))
                 self.thinking_var.set(bool(data.get("thinking_enabled", True)))
             except Exception:
+                self._default_api_base = DEFAULT_API_BASE
                 self.api_base = DEFAULT_API_BASE
                 self.sessions = {}
+                self.session_apis = {}
         else:
             # First run: default to following Omarchy's active theme if present
             if _load_omarchy_current_theme() is not None:
@@ -4670,7 +4729,10 @@ class OllamaGUI(Window):
         if not self.sessions:
             self.sessions = {"Session 1": ""}
         # Top session in the ordered list is always the default on launch.
-        self.session_var.set(next(iter(self.sessions.keys())))
+        initial_session = next(iter(self.sessions.keys()))
+        self.session_var.set(initial_session)
+        self.api_base = self._session_api_base(initial_session)
+        self.api_var.set(self.api_base)
 
     def _claim_session(self, session_name: str | None) -> None:
         self._claimed_session = session_name if session_name else None
@@ -4705,6 +4767,12 @@ class OllamaGUI(Window):
         disk_models = data.get("session_models")
         if isinstance(disk_models, dict) and isinstance(disk_models.get(session_name), str) and disk_models[session_name].strip():
             self.session_models[session_name] = disk_models[session_name]
+
+        disk_apis = data.get("session_apis")
+        if isinstance(disk_apis, dict) and isinstance(disk_apis.get(session_name), str) and disk_apis[session_name].strip():
+            self.session_apis[session_name] = disk_apis[session_name].strip().rstrip("/")
+        else:
+            self.session_apis.pop(session_name, None)
 
         disk_comp = data.get("session_compress_info")
         if isinstance(disk_comp, dict) and isinstance(disk_comp.get(session_name), str) and disk_comp[session_name].strip():
@@ -4751,6 +4819,7 @@ class OllamaGUI(Window):
             ("session_ctx_used", "session_ctx_used"),
             ("session_skills", "session_skills"),
             ("session_models", "session_models"),
+            ("session_apis", "session_apis"),
             ("session_compress_info", "session_compress_info"),
         ):
             disk_map = data.get(key)
@@ -4764,6 +4833,8 @@ class OllamaGUI(Window):
                     val = disk_map[k]
                     if attr == "session_ctx_used" and isinstance(val, (int, float)):
                         local_map[k] = int(val)
+                    elif attr == "session_apis" and isinstance(val, str) and val.strip():
+                        local_map[k] = val.strip().rstrip("/")
                     elif attr == "session_compress_info" and isinstance(val, str):
                         local_map[k] = re.sub(r"^(?:⚡|\uf187)\s*", "\uf187  ", val)
                     else:
@@ -4809,19 +4880,20 @@ class OllamaGUI(Window):
                     d_ctx = dict(disk.get("session_ctx_used", {})) if isinstance(disk.get("session_ctx_used"), dict) else {}
                     d_skills = dict(disk.get("session_skills", {})) if isinstance(disk.get("session_skills"), dict) else {}
                     d_models = dict(disk.get("session_models", {})) if isinstance(disk.get("session_models"), dict) else {}
+                    d_apis = dict(disk.get("session_apis", {})) if isinstance(disk.get("session_apis"), dict) else {}
                     d_comp = dict(disk.get("session_compress_info", {})) if isinstance(disk.get("session_compress_info"), dict) else {}
 
                     # Apply explicit renames in order
                     for old_n, new_n in self._renamed_sessions:
                         if old_n in d_sessions and new_n not in d_sessions:
                             d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
-                        for dm in (d_msgs, d_ctx, d_skills, d_models, d_comp):
+                        for dm in (d_msgs, d_ctx, d_skills, d_models, d_apis, d_comp):
                             if old_n in dm:
                                 dm[new_n] = dm.pop(old_n)
 
                     # Apply explicit deletions
                     for del_n in self._deleted_sessions:
-                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_models, d_comp):
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_models, d_apis, d_comp):
                             dm.pop(del_n, None)
 
                     # Write only sessions owned/mutated by this window (or all on first save)
@@ -4843,6 +4915,10 @@ class OllamaGUI(Window):
                             d_skills[s] = self.session_skills[s]
                         if s in self.session_models:
                             d_models[s] = self.session_models[s]
+                        if s in self.session_apis:
+                            d_apis[s] = self.session_apis[s]
+                        else:
+                            d_apis.pop(s, None)
                         if s in self.session_compress_info:
                             d_comp[s] = self.session_compress_info[s]
                         else:
@@ -4860,12 +4936,13 @@ class OllamaGUI(Window):
                         d_sessions = ordered
 
                     payload = {
-                        "api_base": self.api_base,
+                        "api_base": self._default_api_base,
                         "sessions": d_sessions,
                         "session_messages": d_msgs,
                         "session_ctx_used": d_ctx,
                         "session_skills": d_skills,
                         "session_models": d_models,
+                        "session_apis": d_apis,
                         "session_compress_info": d_comp,
                         "active_session": self.session_var.get() or disk.get("active_session", ""),
                         "theme": self._theme,
@@ -5070,13 +5147,36 @@ class OllamaGUI(Window):
         self._render_markdown(content, scroll_to_end=True)
         self.output_text.see("end")
         self.after_idle(lambda: self.output_text.yview_moveto(1.0))
+
+        target_api = self._session_api_base(session_name)
+        api_changed = target_api != self.api_base
         saved_model = self.session_models.get(session_name, "")
-        if saved_model and (not self._available_models or saved_model in self._available_models):
-            if self.model_var.get().strip() != saved_model:
-                self.model_var.set(saved_model)
-                self._fetch_model_info(saved_model)
+        if api_changed:
+            self.api_base = target_api
+            self.api_var.set(target_api)
+            self._available_models = []
+            self._model_info_cache.clear()
+            self._model_serving_ctx = 0
+            self._model_max_ctx = 0
+            self._gpu_pct = None
+            self.gpu_var.set("GPU --")
+            self._gpu_tooltip_text = "No model loaded in Ollama"
+            self._update_gpu_label_style()
+            self.model_combo.set_values([])
+            self.model_var.set(saved_model)
+        else:
+            if self.api_var.get().strip().rstrip("/") != self.api_base:
+                self.api_var.set(self.api_base)
+            if saved_model and (not self._available_models or saved_model in self._available_models):
+                if self.model_var.get().strip() != saved_model:
+                    self.model_var.set(saved_model)
+                    self._fetch_model_info(saved_model)
+
         saved_comp = self.session_compress_info.get(session_name, "")
-        if saved_comp and not self._busy:
+        if api_changed:
+            self._refresh_models()
+            self._trigger_ps_poll()
+        elif saved_comp and not self._busy:
             self.status_var.set(saved_comp)
         self._update_ctx_display()
         self._update_skills_button()
@@ -5095,6 +5195,7 @@ class OllamaGUI(Window):
         cur_model = self.model_var.get().strip()
         if cur_model:
             self.session_models[name] = cur_model
+        self.session_apis[name] = self.api_base
         self._dirty_sessions.add(name)
         self._order_dirty = True
         self._claim_session(name)
@@ -5137,6 +5238,7 @@ class OllamaGUI(Window):
         src_model = self.session_models.get(source, self.model_var.get().strip())
         if src_model:
             self.session_models[new_name] = src_model
+        self.session_apis[new_name] = self._session_api_base(source)
 
         self._dirty_sessions.add(new_name)
         self._order_dirty = True
@@ -5599,6 +5701,8 @@ class OllamaGUI(Window):
             self.session_skills[new_name] = self.session_skills.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
+        if current in self.session_apis:
+            self.session_apis[new_name] = self.session_apis.pop(current)
         if current in self.session_compress_info:
             self.session_compress_info[new_name] = self.session_compress_info.pop(current)
         if getattr(self, "_active_gen_session", None) == current:
@@ -5678,6 +5782,7 @@ class OllamaGUI(Window):
             self.session_ctx_used.pop(name, None)
             self.session_skills.pop(name, None)
             self.session_models.pop(name, None)
+            self.session_apis.pop(name, None)
             self.session_compress_info.pop(name, None)
             self._deleted_sessions.add(name)
             self._dirty_sessions.discard(name)
@@ -5739,10 +5844,32 @@ class OllamaGUI(Window):
         if not new_api:
             messagebox.showwarning("API required", "API URL cannot be empty.")
             return
+        self.api_var.set(new_api)
+        session = self.session_var.get()
+        changed = new_api != self.api_base
         self.api_base = new_api
-        self.status_var.set(f"API set to {self.api_base}")
+        if session:
+            self.session_apis[session] = new_api
+            self._dirty_sessions.add(session)
+        else:
+            self._default_api_base = new_api
         self._save_config()
-        self._refresh_models()
+        if changed or not self._available_models:
+            if changed:
+                self._available_models = []
+                self._model_info_cache.clear()
+                self._model_serving_ctx = 0
+                self._model_max_ctx = 0
+                self._gpu_pct = None
+                self.gpu_var.set("GPU --")
+                self._gpu_tooltip_text = "No model loaded in Ollama"
+                self._update_gpu_label_style()
+                self.model_combo.set_values([])
+            self._refresh_models()
+            self._trigger_ps_poll()
+        else:
+            label = f"API saved for '{session}': {self.api_base}" if session else f"API set to {self.api_base}"
+            self.status_var.set(label)
 
     def _apply_theme_live(self) -> None:
         """Re-run style setup and update all non-ttk widgets immediately."""
@@ -6427,6 +6554,8 @@ class OllamaGUI(Window):
             self.session_skills[new_name] = self.session_skills.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
+        if current in self.session_apis:
+            self.session_apis[new_name] = self.session_apis.pop(current)
         if current in self.session_compress_info:
             self.session_compress_info[new_name] = self.session_compress_info.pop(current)
         self._renamed_sessions.append((current, new_name))
