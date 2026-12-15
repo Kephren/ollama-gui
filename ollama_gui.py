@@ -14,8 +14,11 @@ User-local patched override (~/.local/bin/ollama-gui) featuring:
 
 import atexit
 import base64
+from collections import OrderedDict
 import copy
 import fcntl
+import hashlib
+from io import BytesIO
 import ipaddress
 import json
 import os
@@ -42,6 +45,12 @@ try:
     from markdown_it import MarkdownIt
 except ImportError:
     MarkdownIt = None
+
+try:
+    from PIL import Image as _PILImage, ImageOps as _PILImageOps  # type: ignore[import-not-found]
+except ImportError:
+    _PILImage = None
+    _PILImageOps = None
 
 
 DEFAULT_API_BASE = "http://localhost:11434"
@@ -464,6 +473,12 @@ class _WebSearchBlockedError(Exception):
 MAX_TOOL_ROUNDS = 3
 WEB_FETCH_MAX_BYTES = 512_000
 WEB_FETCH_MAX_CHARS = 5_000
+IMAGE_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "ollama-gui" / "images"
+IMAGE_MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+IMAGE_MEMORY_CACHE_MAX = 36
+IMAGE_DISK_CACHE_MAX_FILES = 120
+IMAGE_ALLOWED_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"})
+_WIKIMEDIA_USER_AGENT = "ollama-gui/1.0 (https://github.com/Kephren/ollama-gui; local desktop client)"
 
 OLLAMA_WEB_TOOLS: list[dict[str, object]] = [
     {
@@ -509,9 +524,35 @@ OLLAMA_WEB_TOOLS: list[dict[str, object]] = [
     },
 ]
 
+OLLAMA_IMAGE_TOOL: dict[str, object] = {
+    "type": "function",
+    "function": {
+        "name": "image_search",
+        "description": (
+            "Search Wikipedia and Wikimedia Commons for free-license photos of people, places, "
+            "animals, landmarks, objects, or historical subjects. Use when the user asks to see "
+            "a picture or photo of something, or when a visual reference clearly helps."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Subject to find photos of (e.g. 'Henry Cavill', 'Eiffel Tower', 'Snow leopard').",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": "How many photos to return (1 to 3, default 3).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 
 class _ReadableHTMLParser(HTMLParser):
-    """Pure-stdlib HTML-to-readable-text extractor that skips scripts/styles/nav chrome."""
+    """Pure-stdlib HTML-to-readable-text extractor that also captures og:image / twitter:image metadata."""
 
     _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "nav", "footer", "aside", "iframe", "form", "button"})
     _BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section", "pre", "blockquote"})
@@ -520,9 +561,20 @@ class _ReadableHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
         self._parts: list[str] = []
+        self._og_image: str | None = None
+        self._twitter_image: str | None = None
 
-    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        if t == "meta":
+            attr_map = {k.lower(): (v or "").strip() for k, v in attrs if k}
+            prop = (attr_map.get("property") or attr_map.get("name") or "").lower()
+            content = attr_map.get("content", "")
+            if content:
+                if prop in ("og:image:secure_url", "og:image") and not self._og_image:
+                    self._og_image = content
+                elif prop in ("twitter:image", "twitter:image:src") and not self._twitter_image:
+                    self._twitter_image = content
         if t in self._SKIP_TAGS:
             self._skip_depth += 1
         elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
@@ -538,6 +590,10 @@ class _ReadableHTMLParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0 and data:
             self._parts.append(data)
+
+    @property
+    def preview_image(self) -> str | None:
+        return self._og_image or self._twitter_image
 
     def get_text(self, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
         raw = "".join(self._parts)
@@ -578,20 +634,35 @@ def _validate_public_http_url(url: str) -> str:
     return parsed.geturl()
 
 
-def _fetch_web_page_text(url: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
+def _normalize_preview_image_url(raw_img: str | None, base_url: str) -> str | None:
+    if not raw_img:
+        return None
+    resolved = parse.urljoin(base_url, raw_img.strip())
+    parsed = parse.urlparse(resolved)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    low_path = parsed.path.lower()
+    if low_path.endswith((".svg", ".ico", ".pdf", ".mp4", ".webm")):
+        return None
+    return resolved
+
+
+def _fetch_web_page_with_meta(url: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> tuple[str, str | None]:
     safe_url = _validate_public_http_url(url)
     req = request.Request(
         safe_url,
         headers={
-            "User-Agent": "ollama-gui/1.0 (local desktop client)",
+            "User-Agent": _WIKIMEDIA_USER_AGENT,
             "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
         },
     )
+    final_url = safe_url
     try:
         with request.urlopen(req, timeout=12) as resp:
             status = getattr(resp, "status", 200)
             if status in (403, 429):
                 raise _WebSearchBlockedError(f"Page blocked/rate-limited (HTTP {status})")
+            final_url = getattr(resp, "url", safe_url) or safe_url
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw_bytes = resp.read(WEB_FETCH_MAX_BYTES)
     except error.HTTPError as exc:
@@ -599,15 +670,231 @@ def _fetch_web_page_text(url: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
             raise _WebSearchBlockedError(f"Page blocked/rate-limited (HTTP {exc.code})") from exc
         raise
     text = raw_bytes.decode("utf-8", errors="replace")
+    og_image: str | None = None
     if "html" in ctype or "<html" in text[:512].lower():
         parser = _ReadableHTMLParser()
         parser.feed(text)
         extracted = parser.get_text(max_chars=max_chars)
+        og_image = _normalize_preview_image_url(parser.preview_image, final_url)
     else:
         extracted = text.strip()[:max_chars]
     if not extracted:
-        return "(Page returned no readable text — may require JavaScript.)"
-    return extracted
+        extracted = "(Page returned no readable text — may require JavaScript.)"
+    return extracted, og_image
+
+
+def _fetch_web_page_text(url: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
+    text, _og = _fetch_web_page_with_meta(url, max_chars=max_chars)
+    return text
+
+
+def _wikimedia_basename_key(title_or_url: str) -> str:
+    """Normalize a Wikimedia filename/URL for deduplication between Wikipedia and Commons."""
+    s = parse.unquote(title_or_url).strip()
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    s = s.split("?", 1)[0]
+    if s.lower().startswith("file:"):
+        s = s[5:]
+    # Strip leading thumbnail size prefix like "500px-"
+    s = re.sub(r"^\d+px-", "", s)
+    return re.sub(r"[\s_]+", "_", s).lower()
+
+
+def _clean_wikimedia_title(raw_title: str) -> str:
+    t = raw_title.strip()
+    if t.lower().startswith("file:"):
+        t = t[5:]
+    t = re.sub(r"\.(?:jpe?g|png|webp|gif)$", "", t, flags=re.IGNORECASE)
+    return " ".join(t.replace("_", " ").split())
+
+
+def _fetch_wikimedia_images(query: str, max_images: int = 3) -> list[dict[str, str]]:
+    """Query Wikipedia pageimages (canonical lead portrait) + Wikimedia Commons JSON API."""
+    clean_q = _build_search_query(query, max_len=120)
+    if not clean_q:
+        return []
+    limit = max(1, min(4, int(max_images)))
+    headers = {"User-Agent": _WIKIMEDIA_USER_AGENT, "Accept": "application/json"}
+    results: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    # 1. Wikipedia lead infobox image (highest precision for people/places/animals/things)
+    try:
+        wp_qs = parse.urlencode(
+            {
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": clean_q,
+                "gsrlimit": 3,
+                "prop": "pageimages|info",
+                "piprop": "thumbnail|original",
+                "pithumbsize": 500,
+                "inprop": "url",
+                "format": "json",
+            }
+        )
+        wp_req = request.Request(f"https://en.wikipedia.org/w/api.php?{wp_qs}", headers=headers)
+        with request.urlopen(wp_req, timeout=10) as resp:
+            wp_data = json.loads(resp.read(262_144).decode("utf-8", errors="replace"))
+        pages = wp_data.get("query", {}).get("pages", {})
+        if isinstance(pages, dict):
+            sorted_pages = sorted(pages.values(), key=lambda p: int(p.get("index", 999)))
+            for page in sorted_pages:
+                thumb = page.get("thumbnail") or {}
+                orig = page.get("original") or {}
+                thumb_url = str(thumb.get("source") or "").strip()
+                orig_url = str(orig.get("source") or thumb_url).strip()
+                if not thumb_url or not thumb_url.startswith(("http://", "https://")):
+                    continue
+                # Prefer genuine raster photos over vector logos/icons
+                if ".svg" in orig_url.lower() or ".pdf" in orig_url.lower():
+                    continue
+                dedup = _wikimedia_basename_key(orig_url or thumb_url)
+                if dedup in seen_keys:
+                    continue
+                seen_keys.add(dedup)
+                title = str(page.get("title") or clean_q).strip()
+                page_url = str(page.get("fullurl") or orig_url).strip()
+                results.append(
+                    {
+                        "title": title,
+                        "thumb_url": thumb_url,
+                        "full_url": orig_url,
+                        "page_url": page_url,
+                        "source": "Wikipedia",
+                    }
+                )
+                # Take the top canonical Wikipedia lead image, then diversify via Commons
+                break
+    except Exception:
+        pass
+
+    # 2. Wikimedia Commons search for additional free-license photos
+    if len(results) < limit:
+        try:
+            cm_qs = parse.urlencode(
+                {
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": clean_q,
+                    "gsrnamespace": 6,
+                    "gsrlimit": 10,
+                    "prop": "imageinfo",
+                    "iiprop": "url|mime|size",
+                    "iiurlwidth": 500,
+                    "format": "json",
+                }
+            )
+            cm_req = request.Request(f"https://commons.wikimedia.org/w/api.php?{cm_qs}", headers=headers)
+            with request.urlopen(cm_req, timeout=10) as resp:
+                cm_data = json.loads(resp.read(262_144).decode("utf-8", errors="replace"))
+            pages = cm_data.get("query", {}).get("pages", {})
+            if isinstance(pages, dict):
+                sorted_pages = sorted(pages.values(), key=lambda p: int(p.get("index", 999)))
+                for page in sorted_pages:
+                    if len(results) >= limit:
+                        break
+                    infos = page.get("imageinfo")
+                    if not isinstance(infos, list) or not infos:
+                        continue
+                    info = infos[0] if isinstance(infos[0], dict) else {}
+                    mime = str(info.get("mime") or "").lower()
+                    if mime not in ("image/jpeg", "image/png", "image/webp"):
+                        continue
+                    w = int(info.get("width") or 0)
+                    h = int(info.get("height") or 0)
+                    if w < 150 or h < 150:
+                        continue
+                    thumb_url = str(info.get("thumburl") or info.get("url") or "").strip()
+                    full_url = str(info.get("url") or thumb_url).strip()
+                    page_url = str(info.get("descriptionurl") or full_url).strip()
+                    if not thumb_url.startswith(("http://", "https://")):
+                        continue
+                    raw_title = str(page.get("title") or "")
+                    dedup = _wikimedia_basename_key(raw_title or full_url)
+                    if dedup in seen_keys:
+                        continue
+                    seen_keys.add(dedup)
+                    results.append(
+                        {
+                            "title": _clean_wikimedia_title(raw_title) or clean_q,
+                            "thumb_url": thumb_url,
+                            "full_url": full_url,
+                            "page_url": page_url,
+                            "source": "Wikimedia Commons",
+                        }
+                    )
+        except Exception:
+            pass
+
+    return results[:limit]
+
+
+_VISUAL_PROMPT_RE = re.compile(
+    r"\b(?:picture|pictures|photo|photos|photograph|photographs|image|images|pic|pics|portrait|look like|looks like|show me)\b",
+    re.IGNORECASE,
+)
+
+
+def _prune_image_disk_cache() -> None:
+    """Keep ~/.cache/ollama-gui/images/ bounded without slowing down normal renders."""
+    try:
+        if not IMAGE_CACHE_DIR.is_dir():
+            return
+        files = [p for p in IMAGE_CACHE_DIR.glob("*.png") if p.is_file()]
+        if len(files) <= IMAGE_DISK_CACHE_MAX_FILES:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in files[IMAGE_DISK_CACHE_MAX_FILES:]:
+            try:
+                stale.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _download_and_resize_thumbnail(url: str, max_w: int, max_h: int) -> bytes:
+    """Download a public http(s) image safely, resize with Pillow, and return PNG bytes."""
+    if _PILImage is None:
+        raise RuntimeError("Pillow is required for inline image thumbnails")
+    safe_url = _validate_public_http_url(url)
+    req = request.Request(
+        safe_url,
+        headers={
+            "User-Agent": _WIKIMEDIA_USER_AGENT,
+            "Accept": "image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5",
+        },
+    )
+    with request.urlopen(req, timeout=12) as resp:
+        status = getattr(resp, "status", 200)
+        if status >= 400:
+            raise ValueError(f"HTTP {status}")
+        ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype and not ctype.startswith("image/") and ctype != "application/octet-stream":
+            raise ValueError(f"Not an image ({ctype})")
+        if ctype == "image/svg+xml":
+            raise ValueError("SVG images are not supported inline")
+        clen = resp.headers.get("Content-Length")
+        if clen and clen.isdigit() and int(clen) > IMAGE_MAX_DOWNLOAD_BYTES:
+            raise ValueError("Image exceeds size limit")
+        raw = resp.read(IMAGE_MAX_DOWNLOAD_BYTES + 1)
+        if len(raw) > IMAGE_MAX_DOWNLOAD_BYTES:
+            raise ValueError("Image exceeds size limit")
+
+    with _PILImage.open(BytesIO(raw)) as im:
+        if _PILImageOps is not None:
+            try:
+                im = _PILImageOps.exif_transpose(im)
+            except Exception:
+                pass
+        if im.mode not in ("RGB", "RGBA"):
+            im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+        im.thumbnail((max_w, max_h), _PILImage.Resampling.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
 
 
 def _open_url_in_default_browser(url: str) -> None:
@@ -1442,9 +1729,15 @@ def _flatten_inline_tokens(children: list[object] | None) -> list[tuple[str, dic
             elif tok.content:
                 spans.append((tok.content, _style()))
         elif ttype == "image":
-            alt = tok.content or (tok.attrs.get("alt", "") if isinstance(tok.attrs, dict) else "") or "image"
-            src_url = tok.attrs.get("src", "") if isinstance(tok.attrs, dict) else ""
-            spans.append((str(alt), _style(link=str(src_url) if src_url else link_href)))
+            alt = tok.content or (tok.attrs.get("alt", "") if isinstance(tok.attrs, dict) else "")
+            if not alt and getattr(tok, "children", None):
+                alt = "".join(getattr(c, "content", "") or "" for c in tok.children)
+            alt = str(alt or "image").strip()
+            src_url = str(tok.attrs.get("src", "") if isinstance(tok.attrs, dict) else "").strip()
+            if src_url.startswith(("http://", "https://")):
+                spans.append((alt, _style(image_src=src_url, image_alt=alt, link=link_href or src_url)))
+            else:
+                spans.append((alt, _style(link=src_url if src_url else link_href)))
         elif tok.content:
             spans.append((tok.content, _style()))
 
@@ -1631,6 +1924,7 @@ class OllamaGUI(Window):
         self.session_ctx_used: dict[str, int] = {}
         self.session_skills: dict[str, list[str]] = {}
         self.session_online: dict[str, bool] = {}
+        self.session_images: dict[str, bool] = {}
         self.session_models: dict[str, str] = {}
         self.session_apis: dict[str, str] = {}
         self.session_model_settings: dict[str, dict[str, dict[str, object]]] = {}
@@ -1639,9 +1933,15 @@ class OllamaGUI(Window):
         self._models_req_id: int = 0
         self._legacy_model_settings: dict[str, object] | None = None
         self.auto_search_var = tk.BooleanVar(value=False)
+        self.images_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         self.formatted_mode_var = tk.BooleanVar(value=True)
         self.thinking_var = tk.BooleanVar(value=True)
+        self._image_photo_cache: OrderedDict[str, tk.PhotoImage] = OrderedDict()
+        self._rendered_images: list[tk.PhotoImage] = []
+        self._image_loading: set[str] = set()
+        self._image_failed: set[str] = set()
+        self._image_dl_sem = threading.Semaphore(4)
         # Queue used to marshal messages from worker threads back to the UI thread.
         self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -1730,6 +2030,7 @@ class OllamaGUI(Window):
         self.configure(bg=self._theme["bg"])
         self._setup_style()
         self._build_layout()
+        self._update_online_controls()
         self._bind_shortcuts()
         self._start_queue_processor()
         self._start_omarchy_theme_watcher()
@@ -2671,6 +2972,23 @@ class OllamaGUI(Window):
             self.search_cb,
             "Online mode (saved per session, Ctrl+Shift+W) — off = 100% local/private; on = AI-first with web tools + direct search button",
         )
+        self.images_cb = ttk.Checkbutton(
+            self.prompt_toggles,
+            text="\uf03e  Images",
+            variable=self.images_var,
+            command=self._on_images_toggled,
+            style=self._toggle_style,
+            cursor="hand2",
+        )
+        self.images_cb.pack(side="left", padx=(14, 0))
+        self._attach_tooltip(
+            self.images_cb,
+            lambda: (
+                "Inline images (saved per session, Ctrl+Shift+I) — fetch Wikimedia/Wikipedia photos & page preview images"
+                if self.auto_search_var.get()
+                else "Inline images (Ctrl+Shift+I) — enable Online mode first to allow image fetching"
+            ),
+        )
 
         self.session_combo = ThemedDropdown(
             self.body_host,
@@ -3066,6 +3384,7 @@ class OllamaGUI(Window):
         self._bind_main(("<Control-Shift-A>", "<Control-Shift-a>"), self._on_compact_now)
         self._bind_main(("<Control-Shift-T>", "<Control-Shift-t>"), self._toggle_thinking_shortcut)
         self._bind_main(("<Control-Shift-W>", "<Control-Shift-w>"), self._toggle_search_shortcut)
+        self._bind_main(("<Control-Shift-I>", "<Control-Shift-i>"), self._toggle_images_shortcut)
         self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._toggle_raw_mode)
 
     def _focus_dropdown(self, dd: ThemedDropdown, open_list: bool = False) -> str:
@@ -3103,6 +3422,14 @@ class OllamaGUI(Window):
         self._on_search_toggled()
         return "break"
 
+    def _toggle_images_shortcut(self) -> str:
+        if not self.auto_search_var.get():
+            self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) first to toggle Images")
+            return "break"
+        self.images_var.set(not self.images_var.get())
+        self._on_images_toggled()
+        return "break"
+
     def _cycle_session(self, delta: int) -> str:
         ThemedDropdown.close_any()
         keys = list(self.sessions.keys())
@@ -3133,6 +3460,9 @@ class OllamaGUI(Window):
         self.status_var.set(f"Font size: {self._font_size}pt — saved")
         return "break"
 
+    def _images_display_enabled(self) -> bool:
+        return bool(self.auto_search_var.get()) and bool(self.images_var.get())
+
     def _update_online_controls(self) -> None:
         online = bool(self.auto_search_var.get())
         if hasattr(self, "submit_btn") and not self._busy:
@@ -3140,6 +3470,11 @@ class OllamaGUI(Window):
             self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
         if hasattr(self, "direct_search_btn"):
             self.direct_search_btn.configure(state="disabled" if self._busy else "normal")
+        if hasattr(self, "images_cb"):
+            self.images_cb.configure(
+                state="normal" if online else "disabled",
+                cursor="hand2" if online else "",
+            )
         if hasattr(self, "body_host") and self._last_body_w > 0:
             self._layout_body()
 
@@ -3151,10 +3486,34 @@ class OllamaGUI(Window):
             self._dirty_sessions.add(session)
             self._save_config()
         self._update_online_controls()
+        if session and "![" in self.sessions.get(session, ""):
+            self._schedule_render(immediate=True)
         if online:
-            self.status_var.set("Online mode enabled (AI-first with web tools) — saved")
+            if self.images_var.get():
+                self.status_var.set("Online mode + Inline Images enabled — saved")
+            else:
+                self.status_var.set("Online mode enabled (AI-first with web tools) — saved")
         else:
             self.status_var.set("Online mode disabled (local/private only) — saved")
+
+    def _on_images_toggled(self) -> None:
+        if not self.auto_search_var.get():
+            self._update_online_controls()
+            return
+        enabled = bool(self.images_var.get())
+        session = self.session_var.get()
+        if session:
+            self.session_images[session] = enabled
+            self._dirty_sessions.add(session)
+            self._save_config()
+        if enabled:
+            self._image_failed.clear()
+        if session and "![" in self.sessions.get(session, ""):
+            self._schedule_render(immediate=True)
+        if enabled:
+            self.status_var.set("Inline Images enabled (Wikimedia + page previews) — saved")
+        else:
+            self.status_var.set("Inline Images disabled (text & links only) — saved")
 
     def _on_formatted_mode_changed(self) -> None:
         self._schedule_render(immediate=True)
@@ -3561,6 +3920,10 @@ class OllamaGUI(Window):
                 self._on_compact_finished(payload)
             elif message_type == "preload_done":
                 self._on_preload_finished(payload)
+            elif message_type == "image_loaded":
+                self._on_image_loaded(payload)
+            elif message_type == "image_failed":
+                self._on_image_failed(payload)
 
         # Keep processing messages regularly.
         self.after(100, self._process_queue)
@@ -4136,6 +4499,7 @@ class OllamaGUI(Window):
             return
 
         online_enabled = bool(self.auto_search_var.get())
+        images_enabled = online_enabled and bool(self.images_var.get())
         if direct_web_search and online_enabled:
             search_mode = "direct"
         elif online_enabled:
@@ -4181,6 +4545,7 @@ class OllamaGUI(Window):
                 prompt,
                 self.api_base,
                 search_mode,
+                images_enabled,
                 self._model_supports_tools,
                 session_name,
                 history,
@@ -4418,8 +4783,13 @@ class OllamaGUI(Window):
         tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
         self.status_var.set(f"\uf187  {prefix} {cnt} msgs ({tok_note})")
 
-    def _execute_web_tool_call(self, fn_name: str, raw_args: object) -> tuple[str, str]:
-        """Execute web search or page fetch locally (accepting common model tool/arg aliases)."""
+    def _execute_web_tool_call(
+        self,
+        fn_name: str,
+        raw_args: object,
+        images_enabled: bool = False,
+    ) -> tuple[str, str]:
+        """Execute web search, page fetch, or Wikimedia image search locally."""
         if isinstance(raw_args, str):
             try:
                 args = json.loads(raw_args)
@@ -4433,6 +4803,61 @@ class OllamaGUI(Window):
         norm_fn = fn_name.strip().lower().replace("-", "_")
         is_search = norm_fn in ("web_search", "search", "search_web", "internet_search", "ddg_search", "google_search")
         is_fetch = norm_fn in ("web_fetch", "fetch", "fetch_url", "fetch_page", "open_url", "read_page", "read_url", "browse")
+        is_image = norm_fn in (
+            "image_search",
+            "search_images",
+            "search_image",
+            "find_image",
+            "find_images",
+            "get_image",
+            "get_images",
+            "wikimedia_search",
+            "wikipedia_image",
+        )
+
+        if is_image:
+            if not images_enabled:
+                return "Inline images are disabled for this session.", ""
+            raw_q = args.get("query") or args.get("q") or args.get("subject") or args.get("keywords") or ""
+            query = _build_search_query(str(raw_q), max_len=120)
+            if not query:
+                return "Error: empty image query.", ""
+            raw_cnt = args.get("count") or args.get("limit") or args.get("max_images") or 3
+            try:
+                count = max(1, min(3, int(raw_cnt)))
+            except Exception:
+                count = 3
+            self._send_to_queue("status", f'\uf03e  Finding images for "{query}"...')
+            try:
+                imgs = _fetch_wikimedia_images(query, max_images=count)
+                if not imgs:
+                    callout = f"> [!NOTE]\n> **\uf03e Image lookup (`{query}`):** No Wikimedia photos found.\n\n"
+                    return (
+                        f"No free-license photos found on Wikipedia/Wikimedia Commons for '{query}'. "
+                        "Explain plainly to the user if no photo is available, or read an article if relevant."
+                    ), callout
+                lines = [f"[Image results for '{query}' from Wikipedia & Wikimedia Commons]"]
+                pills: list[str] = []
+                for idx, item in enumerate(imgs, start=1):
+                    title = item["title"]
+                    thumb_url = item["thumb_url"]
+                    full_url = item["full_url"]
+                    page_url = item["page_url"]
+                    src = item["source"]
+                    lines.append(f"{idx}. {title} ({src})")
+                    lines.append(f"   Markdown embed: [![{title}]({thumb_url})]({full_url})")
+                    lines.append(f"   Source page: {page_url}")
+                    safe_title = title.replace("[", "(").replace("]", ")")
+                    if len(safe_title) > 38:
+                        safe_title = safe_title[:35].rstrip() + "…"
+                    pills.append(f"[{safe_title}]({page_url})")
+                callout = f"> [!NOTE]\n> **\uf03e Images (`{query}`):** " + " • ".join(pills) + "\n\n"
+                return "\n".join(lines), callout
+            except Exception as exc:
+                err_short = str(exc).strip()[:80]
+                self._send_to_queue("status", f"Image lookup failed ({err_short})")
+                callout = f"> [!WARNING]\n> **Image lookup failed ({err_short})**.\n\n"
+                return f"Image lookup failed ({err_short}).", callout
 
         if is_search:
             raw_q = args.get("query") or args.get("q") or args.get("search_query") or args.get("keywords") or ""
@@ -4448,7 +4873,7 @@ class OllamaGUI(Window):
                 today = time.strftime("%Y-%m-%d")
                 top = results[:5]
                 lines = [f"[Web search results for '{query}' — Current date: {today}]"]
-                pills: list[str] = []
+                pills = []
                 for i, (title, url, snippet) in enumerate(top, start=1):
                     lines.append(f"{i}. {title}")
                     lines.append(f"   URL: {url}")
@@ -4478,12 +4903,18 @@ class OllamaGUI(Window):
             host = parse.urlparse(target_url).netloc or target_url[:40]
             self._send_to_queue("status", f"\uf0ac  Reading {host}...")
             try:
-                page_text = _fetch_web_page_text(target_url, max_chars=WEB_FETCH_MAX_CHARS)
+                page_text, og_image = _fetch_web_page_with_meta(target_url, max_chars=WEB_FETCH_MAX_CHARS)
                 short_disp = target_url.replace("https://", "").replace("http://", "")
                 if len(short_disp) > 54:
                     short_disp = short_disp[:51].rstrip() + "…"
                 callout = f"> [!NOTE]\n> **\uf0ac Read page:** [{short_disp}]({target_url})\n\n"
-                return f"[Fetched text from {target_url}]\n{page_text}", callout
+                tool_body = f"[Fetched text from {target_url}]\n{page_text}"
+                if images_enabled and og_image:
+                    tool_body += (
+                        f"\n\n[Page preview image: {og_image}]\n"
+                        f"(Embed as [![Preview]({og_image})]({target_url}) only if visually helpful to the user.)"
+                    )
+                return tool_body, callout
             except _WebSearchBlockedError as exc:
                 self._send_to_queue("status", f"{exc} ({host})")
                 callout = f"> [!WARNING]\n> **Could not read {host} ({exc})**.\n\n"
@@ -4502,6 +4933,7 @@ class OllamaGUI(Window):
         prompt: str,
         api_base: str,
         search_mode: str,
+        images_enabled: bool,
         model_supports_tools: bool,
         session_name: str,
         history: list[dict[str, str]],
@@ -4543,8 +4975,24 @@ class OllamaGUI(Window):
                             safe_title = safe_title[:45].rstrip() + "…"
                         link_pills.append(f"[{safe_title}]({url})")
                     search_block = "\n".join(lines)
+                    img_extra = ""
+                    if images_enabled and _VISUAL_PROMPT_RE.search(prompt):
+                        try:
+                            imgs = _fetch_wikimedia_images(query, max_images=3)
+                        except Exception:
+                            imgs = []
+                        if imgs:
+                            img_lines = ["\n\n[Available Wikimedia photos]"]
+                            for idx, item in enumerate(imgs, start=1):
+                                img_lines.append(
+                                    f"{idx}. {item['title']} ({item['source']}) — embed: [![{item['title']}]({item['thumb_url']})]({item['full_url']}) | source: {item['page_url']}"
+                                )
+                            img_extra = (
+                                "\n".join(img_lines)
+                                + "\nEmbed 1 to 3 relevant photos inline using those exact Markdown embeds on a single line separated by spaces."
+                            )
                     combined_prompt = (
-                        f"{search_block}\n\n"
+                        f"{search_block}{img_extra}\n\n"
                         "Organize and summarize these web search results clearly (using concise headings or bullets where helpful), "
                         "cite sources as clickable Markdown [Title](url) links, and state plainly if the snippets do not cover part of the request.\n\n"
                         f"User request:\n{prompt}"
@@ -4620,13 +5068,22 @@ class OllamaGUI(Window):
             sys_parts.append(str(skill_sys_msg["content"]))
         if use_online_tools:
             today = time.strftime("%Y-%m-%d")
+            img_guidance = (
+                " You can also search Wikimedia/Wikipedia for free-license photos and embed 1 to 3 returned images "
+                "inline using Markdown [![Short caption](exact_image_url)](full_url) placed side-by-side on one line "
+                "separated by spaces when the user asks to see pictures or when a visual reference clearly helps "
+                "(also use a fetched page preview image only when visually helpful). Never invent or guess image URLs."
+                if images_enabled
+                else ""
+            )
             sys_parts.append(
                 f"[Online mode — Current date: {today}]\n"
-                "You have optional live web search and webpage reading tools available. "
+                "You have optional live web search and webpage reading capabilities available. "
                 "Think first and answer directly from your own knowledge whenever possible "
                 "(do not search the web for coding, writing, math, explanations, or follow-ups on this conversation). "
                 "Only search the web when the user asks for recent, live, or uncertain real-world facts, "
-                "and only open a webpage when a search snippet lacks needed detail. "
+                "and only open a webpage when a search snippet lacks needed detail."
+                f"{img_guidance} "
                 "Present your answer naturally without mentioning internal tool or function names, "
                 "and cite web sources with clickable Markdown [Title](url) links using only exact URLs returned."
             )
@@ -4666,7 +5123,7 @@ class OllamaGUI(Window):
                 if options:
                     payload["options"] = options
                 if tools_active and round_idx < MAX_TOOL_ROUNDS:
-                    payload["tools"] = OLLAMA_WEB_TOOLS
+                    payload["tools"] = (OLLAMA_WEB_TOOLS + [OLLAMA_IMAGE_TOOL]) if images_enabled else OLLAMA_WEB_TOOLS
 
                 data = json.dumps(payload).encode("utf-8")
                 req = request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -4820,7 +5277,9 @@ class OllamaGUI(Window):
                         fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                         fn_name = str(fn_obj.get("name") or "")
                         fn_args = fn_obj.get("arguments")
-                        tool_text, callout = self._execute_web_tool_call(fn_name, fn_args)
+                        tool_text, callout = self._execute_web_tool_call(
+                            fn_name, fn_args, images_enabled=images_enabled
+                        )
                         if callout:
                             self._send_to_queue("append", callout)
                         messages.append(
@@ -4913,8 +5372,110 @@ class OllamaGUI(Window):
         self._save_config()
 
     # ---------------------------
-    # Markdown rendering (markdown-it-py AST)
+    # Inline image cache & Markdown rendering (markdown-it-py AST)
     # ---------------------------
+
+    def _image_thumb_bounds(self) -> tuple[int, int]:
+        max_h = max(140, min(280, int(round(105 * getattr(self, "_ui_scaling", DEFAULT_UI_SCALING)))))
+        max_w = int(round(max_h * 1.85))
+        return max_w, max_h
+
+    def _image_disk_cache_path(self, url: str) -> Path:
+        max_w, max_h = self._image_thumb_bounds()
+        key = hashlib.sha256(f"{url}|{max_w}x{max_h}".encode("utf-8")).hexdigest()[:32]
+        return IMAGE_CACHE_DIR / f"{key}.png"
+
+    def _store_photo_in_cache(self, url: str, photo: tk.PhotoImage) -> None:
+        self._image_photo_cache[url] = photo
+        self._image_photo_cache.move_to_end(url)
+        while len(self._image_photo_cache) > IMAGE_MEMORY_CACHE_MAX:
+            self._image_photo_cache.popitem(last=False)
+
+    def _request_image_load(self, url: str) -> None:
+        if not url or url in self._image_photo_cache or url in self._image_loading or url in self._image_failed:
+            return
+        if not self._images_display_enabled():
+            return
+        # Fast-path: already resized on disk cache (instant, zero network)
+        cache_path = self._image_disk_cache_path(url)
+        if cache_path.is_file():
+            try:
+                png_bytes = cache_path.read_bytes()
+                if png_bytes:
+                    photo = tk.PhotoImage(
+                        data=base64.b64encode(png_bytes).decode("ascii"),
+                        master=self,
+                    )
+                    self._store_photo_in_cache(url, photo)
+                    try:
+                        os.utime(cache_path, None)
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                try:
+                    cache_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+        self._image_loading.add(url)
+        max_w, max_h = self._image_thumb_bounds()
+
+        def _worker() -> None:
+            acquired = self._image_dl_sem.acquire(timeout=30)
+            if not acquired:
+                self._send_to_queue("image_failed", {"url": url, "error": "queue timeout"})
+                return
+            try:
+                png_bytes = _download_and_resize_thumbnail(url, max_w, max_h)
+                try:
+                    IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    tmp = cache_path.with_suffix(f".tmp.{_MY_PID}")
+                    tmp.write_bytes(png_bytes)
+                    os.replace(tmp, cache_path)
+                    _prune_image_disk_cache()
+                except Exception:
+                    pass
+                self._send_to_queue("image_loaded", {"url": url, "png_bytes": png_bytes})
+            except Exception as exc:
+                self._send_to_queue("image_failed", {"url": url, "error": str(exc)[:80]})
+            finally:
+                self._image_dl_sem.release()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_image_loaded(self, info: object) -> None:
+        if not isinstance(info, dict):
+            return
+        url = str(info.get("url") or "")
+        png_bytes = info.get("png_bytes")
+        self._image_loading.discard(url)
+        if not url or not isinstance(png_bytes, (bytes, bytearray)):
+            return
+        try:
+            photo = tk.PhotoImage(
+                data=base64.b64encode(bytes(png_bytes)).decode("ascii"),
+                master=self,
+            )
+        except Exception:
+            self._image_failed.add(url)
+            self._schedule_render(immediate=not self._busy)
+            return
+        self._store_photo_in_cache(url, photo)
+        self._image_failed.discard(url)
+        self._schedule_render(immediate=not self._busy)
+
+    def _on_image_failed(self, info: object) -> None:
+        if not isinstance(info, dict):
+            return
+        url = str(info.get("url") or "")
+        self._image_loading.discard(url)
+        if not url:
+            return
+        if len(self._image_failed) >= 128:
+            self._image_failed.clear()
+        self._image_failed.add(url)
+        self._schedule_render(immediate=not self._busy)
 
     def _make_link_tag(self, url: str) -> str:
         t = self.output_text
@@ -4929,6 +5490,19 @@ class OllamaGUI(Window):
         t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
         t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
         return link_tag
+
+    def _make_image_tag(self, click_url: str) -> str:
+        t = self.output_text
+        self._link_counter += 1
+        img_tag = f"md_img_{self._link_counter}"
+        t.tag_bind(
+            img_tag,
+            "<ButtonRelease-1>",
+            lambda _e, u=click_url: None if t.tag_ranges("sel") else _open_url_in_default_browser(u),
+        )
+        t.tag_bind(img_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+        t.tag_bind(img_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+        return img_tag
 
     def _emit_inline_spans(
         self,
@@ -4966,10 +5540,63 @@ class OllamaGUI(Window):
             link_base = "md_link"
 
         link_tag_cache: dict[str, str] = {}
+        show_inline_imgs = (not monospace) and (not thinking) and self._images_display_enabled()
 
-        for text, st in spans:
+        for idx, (text, st) in enumerate(spans):
+            img_src = st.get("image_src")
+            if isinstance(img_src, str) and img_src:
+                alt = str(st.get("image_alt") or text or "image").strip()
+                click_url = str(st.get("link") or img_src).strip()
+                if show_inline_imgs:
+                    photo = self._image_photo_cache.get(img_src)
+                    if photo is None and img_src not in self._image_failed:
+                        self._request_image_load(img_src)
+                        photo = self._image_photo_cache.get(img_src)
+                    if photo is not None:
+                        self._image_photo_cache.move_to_end(img_src)
+                        self._rendered_images.append(photo)
+                        img_idx = t.index("end-1c")
+                        t.image_create("end", image=photo, padx=4, pady=4, align="center")
+                        img_tag = self._make_image_tag(click_url)
+                        t.tag_add(img_tag, img_idx, f"{img_idx}+1c")
+                        continue
+                    short_alt = alt if len(alt) <= 36 else alt[:33].rstrip() + "…"
+                    label_txt = (
+                        f"[\uf03e  {short_alt}]"
+                        if img_src in self._image_failed
+                        else f"[\uf03e  Loading {short_alt}…]"
+                    )
+                    ltag = link_tag_cache.get(click_url)
+                    if ltag is None:
+                        ltag = self._make_link_tag(click_url)
+                        link_tag_cache[click_url] = ltag
+                    t.insert("end", label_txt, base_tags + (link_base, ltag))
+                    continue
+                # Images toggle OFF (or table/thinking): render clean clickable text link
+                short_alt = alt if len(alt) <= 48 else alt[:45].rstrip() + "…"
+                ltag = link_tag_cache.get(click_url)
+                if ltag is None:
+                    ltag = self._make_link_tag(click_url)
+                    link_tag_cache[click_url] = ltag
+                t.insert("end", f"[\uf03e  {short_alt}]", base_tags + (link_base, ltag))
+                continue
+
             if not text:
                 continue
+
+            # Coalesce a softbreak directly between two inline images into spacing for a compact filmstrip row
+            if (
+                show_inline_imgs
+                and text == "\n"
+                and st.get("is_break")
+                and idx > 0
+                and idx + 1 < len(spans)
+                and spans[idx - 1][1].get("image_src")
+                and spans[idx + 1][1].get("image_src")
+            ):
+                t.insert("end", "  ", base_tags)
+                continue
+
             extra: list[str] = []
             is_bold = bool(st.get("bold"))
             is_italic = bool(st.get("italic"))
@@ -5469,11 +6096,12 @@ class OllamaGUI(Window):
         saved_index = t.index("@0,0")
 
         t.configure(state="normal")
-        # Clean up dynamic link tags from prior render
+        # Clean up dynamic link & image tags from prior render
         for tag in t.tag_names():
-            if tag.startswith("md_link_"):
+            if tag.startswith(("md_link_", "md_img_")):
                 t.tag_delete(tag)
         self._link_counter = 0
+        self._rendered_images.clear()
         t.delete("1.0", "end")
 
         content = raw_text.lstrip("\n")
@@ -5795,6 +6423,11 @@ class OllamaGUI(Window):
                     self.session_online = {
                         k: bool(v) for k, v in saved_online.items() if isinstance(k, str)
                     }
+                saved_images = data.get("session_images", {})
+                if isinstance(saved_images, dict):
+                    self.session_images = {
+                        k: bool(v) for k, v in saved_images.items() if isinstance(k, str)
+                    }
                 saved_models = data.get("session_models", {})
                 if isinstance(saved_models, dict):
                     self.session_models = {
@@ -5862,6 +6495,7 @@ class OllamaGUI(Window):
         if initial_model:
             self.model_var.set(initial_model)
         self.auto_search_var.set(bool(self.session_online.get(initial_session, False)))
+        self.images_var.set(bool(self.session_images.get(initial_session, False)))
         self._apply_model_settings(initial_session, self.api_base, initial_model)
 
     def _claim_session(self, session_name: str | None) -> None:
@@ -5899,6 +6533,12 @@ class OllamaGUI(Window):
             self.session_online[session_name] = bool(disk_online[session_name])
         else:
             self.session_online.pop(session_name, None)
+
+        disk_images = data.get("session_images")
+        if isinstance(disk_images, dict) and session_name in disk_images:
+            self.session_images[session_name] = bool(disk_images[session_name])
+        else:
+            self.session_images.pop(session_name, None)
 
         disk_models = data.get("session_models")
         if isinstance(disk_models, dict) and isinstance(disk_models.get(session_name), str) and disk_models[session_name].strip():
@@ -5961,6 +6601,7 @@ class OllamaGUI(Window):
             ("session_ctx_used", "session_ctx_used"),
             ("session_skills", "session_skills"),
             ("session_online", "session_online"),
+            ("session_images", "session_images"),
             ("session_models", "session_models"),
             ("session_apis", "session_apis"),
             ("session_model_settings", "session_model_settings"),
@@ -5977,7 +6618,7 @@ class OllamaGUI(Window):
                     val = disk_map[k]
                     if attr == "session_ctx_used" and isinstance(val, (int, float)):
                         local_map[k] = int(val)
-                    elif attr == "session_online":
+                    elif attr in ("session_online", "session_images"):
                         local_map[k] = bool(val)
                     elif attr == "session_apis" and isinstance(val, str) and val.strip():
                         local_map[k] = val.strip().rstrip("/")
@@ -6028,6 +6669,7 @@ class OllamaGUI(Window):
                     d_ctx = dict(disk.get("session_ctx_used", {})) if isinstance(disk.get("session_ctx_used"), dict) else {}
                     d_skills = dict(disk.get("session_skills", {})) if isinstance(disk.get("session_skills"), dict) else {}
                     d_online = dict(disk.get("session_online", {})) if isinstance(disk.get("session_online"), dict) else {}
+                    d_images = dict(disk.get("session_images", {})) if isinstance(disk.get("session_images"), dict) else {}
                     d_models = dict(disk.get("session_models", {})) if isinstance(disk.get("session_models"), dict) else {}
                     d_apis = dict(disk.get("session_apis", {})) if isinstance(disk.get("session_apis"), dict) else {}
                     d_mcfg = dict(disk.get("session_model_settings", {})) if isinstance(disk.get("session_model_settings"), dict) else {}
@@ -6037,13 +6679,13 @@ class OllamaGUI(Window):
                     for old_n, new_n in self._renamed_sessions:
                         if old_n in d_sessions and new_n not in d_sessions:
                             d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
-                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_models, d_apis, d_mcfg, d_comp):
                             if old_n in dm:
                                 dm[new_n] = dm.pop(old_n)
 
                     # Apply explicit deletions
                     for del_n in self._deleted_sessions:
-                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_models, d_apis, d_mcfg, d_comp):
                             dm.pop(del_n, None)
 
                     # Write only sessions owned/mutated by this window (or all on first save)
@@ -6073,6 +6715,10 @@ class OllamaGUI(Window):
                             d_online[s] = bool(self.session_online[s])
                         else:
                             d_online.pop(s, None)
+                        if s in self.session_images:
+                            d_images[s] = bool(self.session_images[s])
+                        else:
+                            d_images.pop(s, None)
                         if s in self.session_models:
                             d_models[s] = self.session_models[s]
                         if s in self.session_apis:
@@ -6106,6 +6752,7 @@ class OllamaGUI(Window):
                         "session_ctx_used": d_ctx,
                         "session_skills": d_skills,
                         "session_online": d_online,
+                        "session_images": d_images,
                         "session_models": d_models,
                         "session_apis": d_apis,
                         "session_model_settings": d_mcfg,
@@ -6349,6 +6996,10 @@ class OllamaGUI(Window):
         self._drag_changed = False
 
     def _load_session_text(self, session_name: str) -> None:
+        self.auto_search_var.set(bool(self.session_online.get(session_name, False)))
+        self.images_var.set(bool(self.session_images.get(session_name, False)))
+        self._update_online_controls()
+
         content = self.sessions.get(session_name, "").lstrip("\n")
         self._output_autoscroll = True
         self._render_markdown(content, scroll_to_end=True)
@@ -6397,8 +7048,6 @@ class OllamaGUI(Window):
             self._trigger_ps_poll()
         elif saved_comp and not self._busy:
             self.status_var.set(saved_comp)
-        self.auto_search_var.set(bool(self.session_online.get(session_name, False)))
-        self._update_online_controls()
         self._update_ctx_display()
         self._update_skills_button()
 
@@ -6414,6 +7063,7 @@ class OllamaGUI(Window):
         self.session_ctx_used[name] = 0
         self.session_skills[name] = []
         self.session_online[name] = False
+        self.session_images[name] = False
         cur_model = self.model_var.get().strip()
         if cur_model:
             self.session_models[name] = cur_model
@@ -6472,6 +7122,7 @@ class OllamaGUI(Window):
 
         self.session_skills[new_name] = list(self.session_skills.get(source, []))
         self.session_online[new_name] = bool(self.session_online.get(source, False))
+        self.session_images[new_name] = bool(self.session_images.get(source, False))
         src_api = self._session_api_base(source)
         src_model = self._session_model_for_api(source, src_api) or self.model_var.get().strip()
         if src_model:
@@ -6948,6 +7599,8 @@ class OllamaGUI(Window):
             self.session_skills[new_name] = self.session_skills.pop(current)
         if current in self.session_online:
             self.session_online[new_name] = self.session_online.pop(current)
+        if current in self.session_images:
+            self.session_images[new_name] = self.session_images.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
@@ -7033,6 +7686,7 @@ class OllamaGUI(Window):
             self.session_ctx_used.pop(name, None)
             self.session_skills.pop(name, None)
             self.session_online.pop(name, None)
+            self.session_images.pop(name, None)
             self.session_models.pop(name, None)
             self.session_apis.pop(name, None)
             self.session_model_settings.pop(name, None)
@@ -7195,7 +7849,7 @@ class OllamaGUI(Window):
         self._apply_active_session_tag(self.session_var.get())
         for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo, self.session_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
-        for cb in (self.formatted_cb, self.thinking_cb, self.search_cb):
+        for cb in (self.formatted_cb, self.thinking_cb, self.search_cb, self.images_cb):
             cb.configure(style=self._toggle_style)
         self.api_entry.configure(font=self._fonts["ui"])
         self._update_ctx_display()
@@ -7599,6 +8253,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + A", "Compact / archive context now"),
                     ("Ctrl + Shift + T", "Toggle Thinking mode"),
                     ("Ctrl + Shift + W", "Toggle Online mode (saved per session)"),
+                    ("Ctrl + Shift + I", "Toggle Inline Images (requires Online)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
                 ],
             ),
@@ -8014,6 +8669,8 @@ class OllamaGUI(Window):
             self.session_skills[new_name] = self.session_skills.pop(current)
         if current in self.session_online:
             self.session_online[new_name] = self.session_online.pop(current)
+        if current in self.session_images:
+            self.session_images[new_name] = self.session_images.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:

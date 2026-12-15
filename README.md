@@ -16,7 +16,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 - **True multi-window concurrency:** Run as many windows side by side as you like — live PID presence tracking flags remotely open sessions in amber (``), `fcntl.flock` atomic merge-saves prevent cross-window data loss, and an interactive **`Session Already Open`** modal lets you switch, **`Fork`**, start **`Fresh`**, or **`Force`** open cleanly.
 - **Long-context & GPU mastery:** Real background auto-compression at 85% `num_ctx` (plus on-demand compaction and auto-compressed session forking), one-click VRAM preloading, live `Ctx:` / `GPU %` / `tk/s` telemetry, instant stream cancellation, and an automatic repetition-loop circuit breaker.
 - **Full AST Markdown, LaTeX & Thinking output:** Powered by `markdown-it-py` for exact-width GFM tables, nested blockquotes & GitHub alerts, Unicode LaTeX math, formatted `[thinking]` cards, instant `Formatted`/`Raw` toggling, and drag-to-copy selection in Response.
-- **Private-first Hybrid Online Mode (zero API keys, zero Docker):** Local/offline by default (`  Send`); flip **` Online`** (saved per session) for AI-first native tool-calling (live web search + webpage reading only when the model actually needs external facts) plus a one-click **`[]`** button next to `Send` for direct web search + AI summaries with clickable browser links.
+- **Private-first Hybrid Online Mode & Inline Images (zero API keys, zero Docker):** Local/offline by default (`  Send`); flip **` Online`** (saved per session) for AI-first native tool-calling (live web search + webpage reading only when the model actually needs external facts) plus a one-click **`[]`** button next to `Send` for direct web search + AI summaries with clickable browser links. Optionally flip **` Images`** (requires `Online`, saved per session) to embed crisp Wikimedia/Wikipedia photos and article preview images inline right inside Response.
 - **Reusable per-session Skills & desktop-native polish:** Pin live-reloaded `SKILL.md` prompts at index `0` for KV-cache reuse, enjoy flicker-free single-pass resizing with a collapsible sidebar, inline Session switcher, sticky Response auto-scroll (`` jump-to-bottom), Hyprland-safe dropdowns/tooltips, 3-plane keyboard shortcuts (`Ctrl+/`), custom SVG app icon, and live Omarchy theme syncing.
 
 ---
@@ -49,7 +49,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 │ │ ┃ TIP: Keep Turbo LoRA at 0.8–0.9 and bump steps to 8 if outputs look overcooked.         │ │ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
 │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
-│ [●] Thinking   [○]   Online                                                [ComfyUI         ▾] │
+│ [●] Thinking   [○]   Online   [○]   Images                                [ComfyUI         ▾] │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
@@ -119,6 +119,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **Private & local by default:** When `Online` is OFF, `ollama-gui` makes zero web calls and sends zero tool schemas (`  Send`).
   - **AI-first Online mode (`  Send`):** Turning `Online` ON switches the Send button to **`  Send`** and equips tool-capable models (auto-detected via `/api/show`) with pure-stdlib live web search (DuckDuckGo Lite snippets) and SSRF-safe webpage reading (HTML-to-text, capped at 3 tool rounds, with alias-tolerant tool/argument dispatch and natural replies without internal tool jargon). The model thinks first and answers locally whenever possible, calling the web only when live/uncertain facts are needed and streaming clickable `[Title](url)` citations (opening in your default browser via non-blocking `xdg-open`). Models without tool support gracefully fall back to direct search.
   - **Direct Web Search + AI Summary (`[]` next to `Send`, `Ctrl+Shift+Enter`):** Visible only when `Online` is ON; immediately runs a fast DuckDuckGo Lite snippet search and asks the model to organize and summarize the results with clickable source links. Rate-limit / anti-bot challenges are clearly reported in the status bar and Response callout without crashing.
+  - **Optional Inline Images (` Images` toggle, `Ctrl+Shift+I`, saved per session, requires `Online`):** Disabled whenever `Online` is OFF (guaranteeing zero background image requests in local mode). When enabled, equips tool-capable models (and visual direct searches) with official **Wikipedia `pageimages` + Wikimedia Commons JSON API** photo lookup (canonical lead portraits + filtered JPEG/PNG/WebP photos — zero fragile scraping) plus **`og:image` / `twitter:image`** article preview extraction during webpage reads. Thumbnails download asynchronously in the background (SSRF-validated, capped at 8 MB), resize smoothly with Pillow into a compact clickable horizontal filmstrip (clicking opens full-size in your default browser), and stay fast and lean via a bounded LRU RAM cache + `~/.cache/ollama-gui/images/` disk cache. Toggling `Formatted` off shows the raw Markdown `![...](url)`.
 
 ### Loop Protection & Stream Control
 - **Transforming `  Send` / `  Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
@@ -214,6 +215,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+A` | Compact / **A**rchive context now (``) |
 | `Ctrl+Shift+T` | Toggle **T**hinking mode |
 | `Ctrl+Shift+W` | Toggle **` Online`** mode (saved per session) |
+| `Ctrl+Shift+I` | Toggle **` Images`** inline thumbnails (saved per session, requires `Online`) |
 | `Ctrl+Shift+F` | Toggle **F**ormatted / Raw Markdown view |
 
 ---
@@ -221,7 +223,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 ## Requirements & Install (Arch Linux)
 
 ```sh
-sudo pacman -S python tk python-ttkbootstrap python-markdown-it-py wl-clipboard
+sudo pacman -S python tk python-ttkbootstrap python-markdown-it-py python-pillow wl-clipboard
 ```
 
 Symlink into `~/.local/bin` and `~/.local/share/applications`:
@@ -235,4 +237,4 @@ This creates:
 - `~/.local/share/applications/ollama-gui.desktop` → `ollama-gui.desktop`
 - `~/.local/share/icons/hicolor/scalable/apps/ollama-gui.svg` → `assets/ollama-gui-icon.svg` (plus 256×256 PNG fallback)
 
-User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Online` toggle, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`).
+User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Online` and `Images` toggles, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`). Resized inline image thumbnails are cached in `~/.cache/ollama-gui/images/`.
