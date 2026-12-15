@@ -12,10 +12,10 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [«] API: [localhost:11434] [ Save API] [ Theme] [ Skills(2)]  Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s │
+│ [«] API: [localhost:11434] [ Save API] [ Theme] [ Skills(2)]                                 │
 ├─────────────────┬───────────────────────────────────────────────────────────────────────────────┤
 │ Sessions        │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
-│ ┌─────────────┐ │ Response                                Auto-compressed 6 msgs (72k → ~1.1k) │
+│ ┌─────────────┐ │ [●] Formatted                       Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s  │
 │ │ Coding Chat │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ ComfyUI     │ │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
 │ │ Research    │ │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
@@ -32,12 +32,12 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ │             │ │ │  q4_0 │ ~5.7 MiB     │ ~160K–180K tokens                                │▼│ │
 │ │             │ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
 │ │             │ │ ───────────────────────────────────────────────────────────────────────────── │
-│ │             │ │ Prompt                                                            Coding Chat │
+│ │             │ │ [●] Thinking   [○]  Search                                       Coding Chat │
 │ │             │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │             │ │ │ Ask a follow-up... (6 lines high by default)                            │█│ │
 │ └─────────────┘ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│  [ ↑ ][ ↓ ][ ✎ ]│ [ ] Raw [ ] Auto web search                [✓] Thinking [ Compact] [ Send]  │
-│  [ + ][ ❐ ][ − ]│ Done • 248 tok @ 42.3 tk/s • prompt: 1,420 tok (310 tk/s) • 6.2s              │
+│  [ ↑ ][ ↓ ][ ✎ ]│                                                                   [  Send]   │
+│  [ + ][ ❐ ][ − ]│  Auto-compressed 6 msgs (72k → ~1.1k)                           [  Compact] │
 └─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -45,22 +45,22 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [»] API: [localhost:11434] [ Save API] [ Theme] [ Skills(1)]  Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s │
+│ [»] API: [localhost:11434] [ Save API] [ Theme] [ Skills(1)]                                 │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
-│ Response                                                                                        │
+│ [●] Formatted                                         Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s  │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
 │ │                                                                                           │ │ │
 │ │ ┃ TIP: Keep Turbo LoRA at 0.8–0.9 and bump steps to 8 if outputs look overcooked.         │ │ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
 │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
-│ Prompt                                                                                  ComfyUI │
+│ [●] Thinking   [○]  Search                                                             ComfyUI │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
-│ [ ] Raw [ ] Auto web search                                      [✓] Thinking [ Compact] [ Stop] │
-│ Generating with gemma4-26b-uncensored:latest...                                                 │
+│                                                                                     [  Stop]   │
+│ Generating with gemma4-26b-uncensored:latest...                                    [  Compact] │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -93,16 +93,16 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
   - **Tables:** Aligned monospace columns computed from exact rendered character widths, column alignment (`:---`, `:---:`, `---:`), full inline Markdown/LaTeX inside header & body cells, plus multi-line `<br>` cell splitting.
   - **Blockquotes:** Full nested AST rendering inside `> ` blocks — nested quotes (`> >`), headings, lists, horizontal rules, GitHub callout alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), and fenced code blocks.
   - **LaTeX math to Unicode:** Integrated into the `markdown-it-py` block & inline parser — converts inline `$...$`, `\(...\)`, and display `$$...$$` / `\[...\]` into Unicode (arrows like `$\rightarrow$` → `→`, Greek alphabet, fractions, roots, operators/relations, superscripts/subscripts) while leaving currency (`$5 and $10`, `$5-$10`) and code spans strictly untouched.
-  - **Thinking toggle & formatted `[thinking]` blocks (`☑ Thinking`):** Capability-aware toggle (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
-  - **Raw view toggle (`☑ Raw` / `Ctrl+Shift+R`):** Instantly switch between formatted Markdown and untouched raw monospace text while keeping your scroll position.
+  - **Thinking toggle & formatted `[thinking]` blocks (`● Thinking`):** Capability-aware `round-toggle` switch (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
+  - **Formatted / Raw toggle (`● Formatted` / `Ctrl+Shift+R`):** Default-on `round-toggle` above the Response pane to switch between formatted Markdown and untouched raw monospace text while keeping your scroll position.
 
 ### Context Management & Real Auto-Compression
 - **Multi-turn `/api/chat` history** stored per session with accurate token tracking (`prompt_eval_count + eval_count`).
 - **Automatic context compression (`☑ Auto compress`, on by default):**
   - Triggers at **≥ 85% of active `num_ctx`** — both proactively before a large prompt crosses the threshold and automatically after a turn finishes.
   - Summarizes older turns (including rolling up prior summaries) via Ollama (`temperature=0.2`, `think=False`) while keeping the most recent user+assistant turn verbatim and leaving your full visible chat log untouched.
-  - Displays the latest compression summary right-aligned on the **Response** header line (e.g. ` Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
-- **On-demand ` Compact` button:** Compress older turns at any time.
+  - Reports live compression progress and summaries right in the universal green bottom status bar (e.g. ` Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
+- **On-demand ` Compact` button:** Stacked directly under ` Send` on the status bar row to compress older turns at any time.
 
 ### Loop Protection & Stream Control
 - **Transforming `Send` / `Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
