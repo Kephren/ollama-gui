@@ -21,7 +21,6 @@ import os
 import queue
 import re
 import shutil
-import ssl
 import subprocess
 import threading
 import time
@@ -453,6 +452,21 @@ def _build_skill_system_message(skill_paths: list[str]) -> tuple[dict[str, str] 
         + "\n\n---\n\n".join(sections)
     )
     return {"role": "system", "content": content}, total_tokens
+
+
+class _WebSearchBlockedError(Exception):
+    """Raised when the search endpoint returns a rate-limit or anti-bot challenge."""
+
+
+def _build_search_query(prompt: str, max_len: int = 200) -> str:
+    """Turn a multi-line or code-heavy prompt into a concise search query."""
+    stripped = re.sub(r"```[\s\S]*?```", " ", prompt).strip()
+    base = stripped if stripped else prompt
+    one_line = " ".join(base.split())
+    if len(one_line) <= max_len:
+        return one_line
+    cut = one_line[:max_len].rsplit(" ", 1)[0].strip()
+    return cut or one_line[:max_len]
 
 
 def _read_initial_scaling() -> float:
@@ -2478,7 +2492,7 @@ class OllamaGUI(Window):
         self.search_cb.pack(side="left", padx=(14, 0))
         self._attach_tooltip(
             self.search_cb,
-            "Auto web search — fetches top DuckDuckGo results (Ctrl+Shift+W)",
+            "Auto web search — fetches DuckDuckGo Lite snippets + current date (Ctrl+Shift+W)",
         )
 
         self.session_combo = ThemedDropdown(
@@ -4150,21 +4164,57 @@ class OllamaGUI(Window):
         ctx_limit: int,
     ) -> None:
         combined_prompt = prompt
+        web_display_note = ""
         if use_search:
+            self._send_to_queue("status", "Searching web (DuckDuckGo Lite)...")
             try:
-                results = self._fetch_ddg_results(prompt)
+                query = _build_search_query(prompt)
+                results = self._fetch_ddg_results(query)
                 if results:
-                    lines = ["[web search results]"]
-                    for i, (title, url) in enumerate(results[:5], start=1):
-                        lines.append(f"{i}. {title}\n{url}")
+                    today = time.strftime("%Y-%m-%d")
+                    top_results = results[:5]
+                    lines = [f"[Web search results — Current date: {today}]"]
+                    link_pills: list[str] = []
+                    for i, (title, url, snippet) in enumerate(top_results, start=1):
+                        lines.append(f"{i}. {title}")
+                        lines.append(f"   URL: {url}")
+                        if snippet:
+                            lines.append(f"   Snippet: {snippet}")
+                        safe_title = title.replace("[", "(").replace("]", ")")
+                        if len(safe_title) > 48:
+                            safe_title = safe_title[:45].rstrip() + "…"
+                        link_pills.append(f"[{safe_title}]({url})")
                     search_block = "\n".join(lines)
-                    combined_prompt = f"{search_block}\n\n{prompt}"
-                    self._send_to_queue("append", f"\n[using web search results]\n{search_block}\n\n")
-                    self._send_to_queue("status", "Search results added to prompt")
+                    combined_prompt = (
+                        f"{search_block}\n\n"
+                        "Use the web search results above when relevant, cite sources as Markdown links, "
+                        "and state clearly if the results do not answer the question.\n\n"
+                        f"User request:\n{prompt}"
+                    )
+                    web_display_note = (
+                        f"> [!NOTE]\n> **Web search ({len(top_results)} results):** "
+                        + " • ".join(link_pills)
+                        + "\n\n"
+                    )
+                    self._send_to_queue(
+                        "status", f"Attached {len(top_results)} web results — generating with {model}..."
+                    )
                 else:
-                    self._send_to_queue("append", "\n[web] No results found; proceeding without search context.\n")
+                    web_display_note = "> [!NOTE]\n> **Web search:** No results found — proceeding with local model.\n\n"
+                    self._send_to_queue("status", f"Web search returned 0 results — generating with {model}...")
+            except _WebSearchBlockedError as exc:
+                web_display_note = (
+                    f"> [!WARNING]\n> **{exc}** — proceeding without web search.\n\n"
+                )
+                self._send_to_queue("status", f"{exc} — proceeding without web search")
             except Exception as exc:
-                self._send_to_queue("append", f"\n[web] Search failed: {exc}\nProceeding without search context.\n")
+                err_short = str(exc).strip()
+                if len(err_short) > 80:
+                    err_short = err_short[:77].rstrip() + "…"
+                web_display_note = (
+                    f"> [!WARNING]\n> **Web search failed ({err_short})** — proceeding without web search.\n\n"
+                )
+                self._send_to_queue("status", f"Web search failed ({err_short}) — proceeding without web search")
 
         if self._cancel_event.is_set():
             self._send_to_queue("done", "cancelled")
@@ -4205,7 +4255,7 @@ class OllamaGUI(Window):
             self._send_to_queue("done", "cancelled")
             return
 
-        self._send_to_queue("append", f"\n\n[model: {model}]\n> {combined_prompt}\n\n")
+        self._send_to_queue("append", f"\n\n[model: {model}]\n> {prompt}\n\n{web_display_note}")
 
         messages: list[dict[str, str]] = []
         if skill_sys_msg is not None:
@@ -5098,15 +5148,31 @@ class OllamaGUI(Window):
         ):
             self._start_background_compact(session, model, msgs, reason="auto")
 
-    def _parse_ddg_results(self, html: str) -> list[tuple[str, str]]:
-        items: list[tuple[str, str]] = []
-        # Extract anchors with result__a class.
-        for href, title in re.findall(r'result__a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html):
-            clean_title = unescape(re.sub("<.*?>", "", title)).strip()
+    def _parse_ddg_results(self, html: str) -> list[tuple[str, str, str]]:
+        """Extract (title, normalized_url, snippet) tuples from DuckDuckGo Lite HTML."""
+        anchors = re.findall(r'<a\b[^>]*class=["\'][^"\']*result-link[^"\']*["\'][^>]*>.*?</a>', html, re.S | re.I)
+        snippets = re.findall(
+            r'<td\b[^>]*class=["\'][^"\']*result-snippet[^"\']*["\'][^>]*>(.*?)</td>',
+            html,
+            re.S | re.I,
+        )
+        items: list[tuple[str, str, str]] = []
+        for idx, anchor in enumerate(anchors):
+            m_href = re.search(r'href=["\']([^"\']+)["\']', anchor, re.I)
+            if not m_href:
+                continue
+            raw_href = unescape(m_href.group(1)).strip()
+            if "duckduckgo.com/y.js" in raw_href:
+                continue  # Skip sponsored ad entries
+            clean_title = unescape(" ".join(re.sub(r"<.*?>", "", anchor).split())).strip()
             if not clean_title:
                 continue
-            normalized = self._normalize_ddg_link(unescape(href))
-            items.append((clean_title, normalized))
+            normalized = self._normalize_ddg_link(raw_href)
+            if not normalized.startswith(("http://", "https://")):
+                continue
+            raw_snip = snippets[idx] if idx < len(snippets) else ""
+            clean_snip = unescape(" ".join(re.sub(r"<.*?>", "", raw_snip).split())).strip()
+            items.append((clean_title, normalized, clean_snip))
             if len(items) >= 8:
                 break
         return items
@@ -5123,15 +5189,26 @@ class OllamaGUI(Window):
             return "https:" + href
         return href
 
-    def _fetch_ddg_results(self, query: str) -> list[tuple[str, str]]:
+    def _fetch_ddg_results(self, query: str) -> list[tuple[str, str, str]]:
         q = parse.quote_plus(query)
-        url = f"https://duckduckgo.com/html/?q={q}&kl=us-en"
-        req = request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        # Use unverified context to avoid local MITM/self-signed failures.
-        insecure_ctx = ssl._create_unverified_context()
-        with request.urlopen(req, timeout=15, context=insecure_ctx) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
-        return self._parse_ddg_results(html)
+        url = f"https://lite.duckduckgo.com/lite/?q={q}"
+        req = request.Request(url, headers={"User-Agent": "ollama-gui/1.0 (local desktop client)"})
+        try:
+            with request.urlopen(req, timeout=15) as resp:
+                status = getattr(resp, "status", 200)
+                html = resp.read().decode("utf-8", errors="replace")
+        except error.HTTPError as exc:
+            if exc.code in (202, 403, 429):
+                raise _WebSearchBlockedError(f"Web search rate-limited/blocked (HTTP {exc.code})") from exc
+            raise
+        if status in (202, 403, 429):
+            raise _WebSearchBlockedError(f"Web search rate-limited/blocked (HTTP {status})")
+        results = self._parse_ddg_results(html)
+        if not results:
+            low = html.lower()
+            if any(tok in low for tok in ("anomaly", "captcha", "bot-check", "challenge", "too many requests")):
+                raise _WebSearchBlockedError("Web search rate-limited/blocked by anti-bot challenge")
+        return results
 
     # ---------------------------
     # Session management & config
