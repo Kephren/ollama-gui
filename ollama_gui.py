@@ -730,6 +730,18 @@ def _fetch_web_page_text(url: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
     return text
 
 
+def _strip_tracking_params(url: str) -> str:
+    """Remove utm_* query params so returned Wikimedia image URLs stay short and clean."""
+    try:
+        parsed = parse.urlparse(url)
+        if not parsed.query:
+            return url
+        kept = [(k, v) for k, v in parse.parse_qsl(parsed.query, keep_blank_values=True) if not k.lower().startswith("utm_")]
+        return parse.urlunparse(parsed._replace(query=parse.urlencode(kept)))
+    except Exception:
+        return url
+
+
 def _wikimedia_basename_key(title_or_url: str) -> str:
     """Normalize a Wikimedia filename/URL for deduplication between Wikipedia and Commons."""
     s = parse.unquote(title_or_url).strip()
@@ -785,8 +797,8 @@ def _fetch_wikimedia_images(query: str, max_images: int = 3) -> list[dict[str, s
             for page in sorted_pages:
                 thumb = page.get("thumbnail") or {}
                 orig = page.get("original") or {}
-                thumb_url = str(thumb.get("source") or "").strip()
-                orig_url = str(orig.get("source") or thumb_url).strip()
+                thumb_url = _strip_tracking_params(str(thumb.get("source") or "").strip())
+                orig_url = _strip_tracking_params(str(orig.get("source") or thumb_url).strip())
                 if not thumb_url or not thumb_url.startswith(("http://", "https://")):
                     continue
                 # Prefer genuine raster photos over vector logos/icons
@@ -848,8 +860,8 @@ def _fetch_wikimedia_images(query: str, max_images: int = 3) -> list[dict[str, s
                     h = int(info.get("height") or 0)
                     if w < 150 or h < 150:
                         continue
-                    thumb_url = str(info.get("thumburl") or info.get("url") or "").strip()
-                    full_url = str(info.get("url") or thumb_url).strip()
+                    thumb_url = _strip_tracking_params(str(info.get("thumburl") or info.get("url") or "").strip())
+                    full_url = _strip_tracking_params(str(info.get("url") or thumb_url).strip())
                     page_url = str(info.get("descriptionurl") or full_url).strip()
                     if not thumb_url.startswith(("http://", "https://")):
                         continue
@@ -3968,6 +3980,11 @@ class OllamaGUI(Window):
                 self._on_image_loaded(payload)
             elif message_type == "image_failed":
                 self._on_image_failed(payload)
+            elif message_type == "prefetch_images":
+                if isinstance(payload, list):
+                    for img_u in payload:
+                        if isinstance(img_u, str) and img_u:
+                            self._request_image_load(img_u)
 
         # Keep processing messages regularly.
         self.after(100, self._process_queue)
@@ -4895,6 +4912,7 @@ class OllamaGUI(Window):
                     if len(safe_title) > 38:
                         safe_title = safe_title[:35].rstrip() + "…"
                     pills.append(f"[{safe_title}]({page_url})")
+                self._send_to_queue("prefetch_images", [it["thumb_url"] for it in imgs])
                 callout = f"> [!NOTE]\n> **\uf03e Images (`{query}`):** " + " • ".join(pills) + "\n\n"
                 return "\n".join(lines), callout
             except Exception as exc:
@@ -5117,16 +5135,17 @@ class OllamaGUI(Window):
             sys_parts.append(str(skill_sys_msg["content"]))
         if use_online_tools:
             today = time.strftime("%Y-%m-%d")
-            cap_note = (
-                "Live web search, webpage reading, and Wikimedia/Wikipedia inline image lookup are available."
-                if images_enabled
-                else "Live web search and webpage reading are available."
-            )
+            if images_enabled:
+                cap_note = (
+                    "Tools available right now: `web_search`, `web_fetch`, and `image_search`. "
+                    "For any visual, appearance, or photo request (e.g. 'show me a picture of X' or 'what does X look like'), "
+                    "call `image_search` FIRST and copy its exact `Markdown embed:` strings verbatim — never invent or simulate image URLs."
+                )
+            else:
+                cap_note = "Tools available right now: `web_search` and `web_fetch`."
             sys_parts.append(
                 f"[Online mode — Current date: {today}]\n"
-                f"{cap_note} Follow the active web-search"
-                + (" and image-search" if images_enabled else "")
-                + " skill instructions above."
+                f"{cap_note} Follow the active skill instructions above and never mention internal tool names in your reply."
             )
         if sys_parts:
             messages.append({"role": "system", "content": "\n\n---\n\n".join(sys_parts)})
