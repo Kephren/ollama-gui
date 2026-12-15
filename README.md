@@ -48,7 +48,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 │ │ ┃ TIP: Keep Turbo LoRA at 0.8–0.9 and bump steps to 8 if outputs look overcooked.         │ │ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
 │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
-│ [●] Thinking   [○]   Search                                                [ComfyUI         ▾] │
+│ [●] Thinking   [○]   Online                                                [ComfyUI         ▾] │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
@@ -114,6 +114,10 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - Summarizes older turns (including rolling up prior summaries) via Ollama (`temperature=0.2`, `think=False`) while keeping the most recent user+assistant turn verbatim and leaving your full visible chat log untouched.
   - Reports live compression progress and summaries right in the universal green bottom status bar (e.g. `  Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
 - **On-demand `` Compact button (`Ctrl+Shift+A`):** Icon button (`SymbolOutline.TButton`, matching Preload) placed right next to the `Ctx:` meter to compress older turns at any time.
+- **Hybrid Offline / ` Online` mode (`Ctrl+Shift+W`, saved per session, default OFF):**
+  - **Private & local by default:** When `Online` is OFF, `ollama-gui` makes zero web calls and sends zero tool schemas (`  Send`).
+  - **AI-first Online mode (`  Send`):** Turning `Online` ON switches the Send button to **`  Send`** and equips tool-capable models (auto-detected via `/api/show`) with pure-stdlib **`web_search`** (DuckDuckGo Lite snippets) and **`web_fetch`** (SSRF-safe HTML-to-text reader, capped at 3 tool rounds). The model thinks first and answers locally whenever possible, calling the web only when live/uncertain facts are needed and streaming clickable `[Title](url)` citations (opening in your default browser via non-blocking `xdg-open`). Models without tool support gracefully fall back to direct search.
+  - **Direct Web Search + AI Summary (`[]` next to `Send`, `Ctrl+Shift+Enter`):** Visible only when `Online` is ON; immediately runs a fast DuckDuckGo Lite snippet search and asks the model to organize and summarize the results with clickable source links. Rate-limit / anti-bot challenges are clearly reported in the status bar and Response callout without crashing.
 
 ### Loop Protection & Stream Control
 - **Transforming `  Send` / `  Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
@@ -174,6 +178,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Enter` | Send prompt (clears Prompt and resets cursor to top) |
+| `Ctrl+Shift+Enter` | Direct web search + AI summary (when ` Online` is enabled) |
 | `Ctrl+.` | Stop active generation or preload |
 | `Esc` | Close open dropdown / modal, or focus Prompt |
 | `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |
@@ -207,7 +212,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+BackSpace` | Delete selected session (opens confirmation modal) |
 | `Ctrl+Shift+A` | Compact / **A**rchive context now (``) |
 | `Ctrl+Shift+T` | Toggle **T**hinking mode |
-| `Ctrl+Shift+W` | Toggle Auto **W**eb Search (``) |
+| `Ctrl+Shift+W` | Toggle **` Online`** mode (saved per session) |
 | `Ctrl+Shift+F` | Toggle **F**ormatted / Raw Markdown view |
 
 ---
@@ -229,4 +234,4 @@ This creates:
 - `~/.local/share/applications/ollama-gui.desktop` → `ollama-gui.desktop`
 - `~/.local/share/icons/hicolor/scalable/apps/ollama-gui.svg` → `assets/ollama-gui-icon.svg` (plus 256×256 PNG fallback)
 
-User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`).
+User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Online` toggle, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`).

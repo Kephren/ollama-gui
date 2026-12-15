@@ -16,11 +16,13 @@ import atexit
 import base64
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -28,6 +30,7 @@ import tkinter as tk
 import tomllib
 import webbrowser
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simpledialog
 from urllib import error, parse, request
@@ -456,6 +459,178 @@ def _build_skill_system_message(skill_paths: list[str]) -> tuple[dict[str, str] 
 
 class _WebSearchBlockedError(Exception):
     """Raised when the search endpoint returns a rate-limit or anti-bot challenge."""
+
+
+MAX_TOOL_ROUNDS = 3
+WEB_FETCH_MAX_BYTES = 512_000
+WEB_FETCH_MAX_CHARS = 5_000
+
+OLLAMA_WEB_TOOLS: list[dict[str, object]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": (
+                "Search the live web via DuckDuckGo Lite and return titles, URLs, and snippets. "
+                "Use ONLY when the user asks for recent, live, or uncertain real-world facts — "
+                "do not call for coding, writing, math, or questions you already know."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Short, focused keyword search query (3 to 10 words).",
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": (
+                "Fetch and extract readable plain text from a public http/https webpage URL "
+                "when a search snippet needs more detail."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The exact http:// or https:// URL to read.",
+                    }
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+
+class _ReadableHTMLParser(HTMLParser):
+    """Pure-stdlib HTML-to-readable-text extractor that skips scripts/styles/nav chrome."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "nav", "footer", "aside", "iframe", "form", "button"})
+    _BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section", "pre", "blockquote"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
+        raw = "".join(self._parts)
+        lines = [" ".join(ln.split()) for ln in raw.splitlines()]
+        cleaned = "\n".join(ln for ln in lines if ln)
+        if len(cleaned) > max_chars:
+            cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip() + "…"
+        return cleaned
+
+
+def _validate_public_http_url(url: str) -> str:
+    """Validate that url is a public http/https endpoint (blocks localhost/private/LAN SSRF)."""
+    parsed = parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only public http:// and https:// URLs are allowed")
+    host = parsed.hostname.lower().strip(".")
+    if host in ("localhost",) or host.endswith((".local", ".localhost", ".internal")):
+        raise ValueError(f"Blocked local host: {host}")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve host '{host}': {exc}") from exc
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        ip_str = sockaddr[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_reserved
+                or ip_obj.is_multicast
+                or ip_obj.is_unspecified
+            ):
+                raise ValueError(f"Blocked non-public IP address for '{host}'")
+        except ValueError:
+            raise
+    return parsed.geturl()
+
+
+def _fetch_web_page_text(url: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
+    safe_url = _validate_public_http_url(url)
+    req = request.Request(
+        safe_url,
+        headers={
+            "User-Agent": "ollama-gui/1.0 (local desktop client)",
+            "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
+        },
+    )
+    try:
+        with request.urlopen(req, timeout=12) as resp:
+            status = getattr(resp, "status", 200)
+            if status in (403, 429):
+                raise _WebSearchBlockedError(f"Page blocked/rate-limited (HTTP {status})")
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw_bytes = resp.read(WEB_FETCH_MAX_BYTES)
+    except error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise _WebSearchBlockedError(f"Page blocked/rate-limited (HTTP {exc.code})") from exc
+        raise
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if "html" in ctype or "<html" in text[:512].lower():
+        parser = _ReadableHTMLParser()
+        parser.feed(text)
+        extracted = parser.get_text(max_chars=max_chars)
+    else:
+        extracted = text.strip()[:max_chars]
+    if not extracted:
+        return "(Page returned no readable text — may require JavaScript.)"
+    return extracted
+
+
+def _open_url_in_default_browser(url: str) -> None:
+    """Open an http(s) URL in the OS default browser without blocking the Tk UI thread."""
+    u = url.strip()
+    if not u.startswith(("http://", "https://")):
+        return
+    xdg = shutil.which("xdg-open")
+    if xdg:
+        try:
+            subprocess.Popen(
+                [xdg, u],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        webbrowser.open(u)
+    except Exception:
+        pass
 
 
 def _build_search_query(prompt: str, max_len: int = 200) -> str:
@@ -1455,6 +1630,7 @@ class OllamaGUI(Window):
         self.session_messages: dict[str, list[dict[str, str]]] = {}
         self.session_ctx_used: dict[str, int] = {}
         self.session_skills: dict[str, list[str]] = {}
+        self.session_online: dict[str, bool] = {}
         self.session_models: dict[str, str] = {}
         self.session_apis: dict[str, str] = {}
         self.session_model_settings: dict[str, dict[str, dict[str, object]]] = {}
@@ -1494,12 +1670,13 @@ class OllamaGUI(Window):
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
         self._model_supports_thinking: bool = False
+        self._model_supports_tools: bool = False
         self._model_default_temp: float | None = None
         self._model_default_rep: float | None = None
         self._ctx_override: int | None = None
         self._temp_override: float | None = None
         self._repeat_penalty_override: float | None = DEFAULT_REPEAT_PENALTY
-        self._model_info_cache: dict[str, tuple[int, int, bool, float, float]] = {}
+        self._model_info_cache: dict[str, tuple[int, int, bool, bool, float, float]] = {}
         self._last_turn_had_metrics = False
         self._busy = False
         self._just_compressed = False
@@ -2483,7 +2660,7 @@ class OllamaGUI(Window):
         )
         self.search_cb = ttk.Checkbutton(
             self.prompt_toggles,
-            text="\uf0ac  Search",
+            text="\uf0ac  Online",
             variable=self.auto_search_var,
             command=self._on_search_toggled,
             style=self._toggle_style,
@@ -2492,7 +2669,7 @@ class OllamaGUI(Window):
         self.search_cb.pack(side="left", padx=(14, 0))
         self._attach_tooltip(
             self.search_cb,
-            "Auto web search — fetches DuckDuckGo Lite snippets + current date (Ctrl+Shift+W)",
+            "Online mode (saved per session, Ctrl+Shift+W) — off = 100% local/private; on = AI-first with web tools + direct search button",
         )
 
         self.session_combo = ThemedDropdown(
@@ -2533,13 +2710,38 @@ class OllamaGUI(Window):
         self.prompt_scroll.configure(command=self.prompt_text.yview)
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
+        self.prompt_text.bind("<Control-Shift-Return>", self._on_direct_search_shortcut)
+        self.prompt_text.bind("<Control-Shift-KP_Enter>", self._on_direct_search_shortcut)
         self.prompt_text.focus_set()
 
-        # Bottom row below Prompt: Universal status bar (left) + Send/Stop button (right)
+        # Bottom row below Prompt: Universal status bar (left) + optional direct search [] + Send/Stop (right)
+        self.direct_search_btn = ttk.Button(
+            self.body_host,
+            text="\uf002",
+            command=self._on_direct_search,
+            style="SymbolOutline.TButton",
+            width=2,
+            cursor="hand2",
+        )
+        self._attach_tooltip(
+            self.direct_search_btn,
+            "Direct web search + AI summary (Ctrl+Shift+Enter)",
+        )
         self.submit_btn = ttk.Button(
             self.body_host, text="\uf1d8  Send", command=self._on_generate, style="Accent.TButton", width=9
         )
-        self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
+        self._attach_tooltip(
+            self.submit_btn,
+            lambda: (
+                "Stop generation (Ctrl+.)"
+                if self._busy
+                else (
+                    "Send in Online mode — AI decides if web search is needed (Ctrl+Enter)"
+                    if self.auto_search_var.get()
+                    else "Send prompt (local/private — Ctrl+Enter)"
+                )
+            ),
+        )
 
         # Universal status & event message bar (shares bottom row with Send)
         self.status_label = ttk.Label(
@@ -2658,6 +2860,7 @@ class OllamaGUI(Window):
         # Keep right-anchored controls stacked above left strips if the window gets very narrow
         self.telemetry_frame.lift()
         self.session_combo.lift()
+        self.direct_search_btn.lift()
         self.submit_btn.lift()
         self.model_right.lift()
 
@@ -2930,9 +3133,28 @@ class OllamaGUI(Window):
         self.status_var.set(f"Font size: {self._font_size}pt — saved")
         return "break"
 
+    def _update_online_controls(self) -> None:
+        online = bool(self.auto_search_var.get())
+        if hasattr(self, "submit_btn") and not self._busy:
+            send_label = "\uf0ac  Send" if online else "\uf1d8  Send"
+            self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
+        if hasattr(self, "direct_search_btn"):
+            self.direct_search_btn.configure(state="disabled" if self._busy else "normal")
+        if hasattr(self, "body_host") and self._last_body_w > 0:
+            self._layout_body()
+
     def _on_search_toggled(self) -> None:
-        state = "enabled" if self.auto_search_var.get() else "disabled"
-        self.status_var.set(f"Auto web search {state}")
+        online = bool(self.auto_search_var.get())
+        session = self.session_var.get()
+        if session:
+            self.session_online[session] = online
+            self._dirty_sessions.add(session)
+            self._save_config()
+        self._update_online_controls()
+        if online:
+            self.status_var.set("Online mode enabled (AI-first with web tools) — saved")
+        else:
+            self.status_var.set("Online mode disabled (local/private only) — saved")
 
     def _on_formatted_mode_changed(self) -> None:
         self._schedule_render(immediate=True)
@@ -3029,14 +3251,21 @@ class OllamaGUI(Window):
         self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
         self._place_if_changed(self.model_right, w, model_y, mr_w, model_h, anchor="ne")
 
-        # Bottom row: Universal Status (left) + Send/Stop button (right)
+        # Bottom row: Universal Status (left) + optional Direct Search [] + Send/Stop button (right)
         text_left = chat_x + 17
         scroll_x = w - 15 - sb_w
         text_w = max(80, scroll_x - text_left)
 
         bot_row_y = h - bot_row_h
         status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
-        status_w = max(60, (w - 15 - send_w - 10) - text_left)
+        if self.auto_search_var.get():
+            ds_w = max(28, self.direct_search_btn.winfo_reqwidth())
+            status_w = max(60, (w - 15 - send_w - ds_w - 16) - text_left)
+            self._place_if_changed(self.direct_search_btn, w - 15 - send_w - 6, bot_row_y, ds_w, send_h, anchor="ne")
+        else:
+            self.direct_search_btn.place_forget()
+            self._place_cache.pop(self.direct_search_btn, None)
+            status_w = max(60, (w - 15 - send_w - 10) - text_left)
         self._place_if_changed(self.status_label, text_left, status_y, status_w, status_h)
         self._place_if_changed(self.submit_btn, w - 15, bot_row_y, send_w, send_h, anchor="ne")
 
@@ -3514,9 +3743,9 @@ class OllamaGUI(Window):
         if not model:
             return
         if model in self._model_info_cache:
-            serving_ctx, max_ctx, supports_thinking, default_temp, default_rep = self._model_info_cache[model]
+            serving_ctx, max_ctx, supports_thinking, supports_tools, default_temp, default_rep = self._model_info_cache[model]
             self._on_model_info_loaded(
-                (self.api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep)
+                (self.api_base, model, serving_ctx, max_ctx, supports_thinking, supports_tools, default_temp, default_rep)
             )
             return
         threading.Thread(
@@ -3527,6 +3756,7 @@ class OllamaGUI(Window):
         serving_ctx = 0
         max_ctx = 0
         supports_thinking = False
+        supports_tools = False
         default_temp = OLLAMA_DEFAULT_TEMP
         default_rep = OLLAMA_DEFAULT_REPEAT_PENALTY
         try:
@@ -3542,6 +3772,7 @@ class OllamaGUI(Window):
             caps = data.get("capabilities", [])
             if isinstance(caps, list):
                 supports_thinking = any(str(c).lower() == "thinking" for c in caps)
+                supports_tools = any(str(c).lower() == "tools" for c in caps)
             model_info = data.get("model_info", {})
             if isinstance(model_info, dict):
                 for k, v in model_info.items():
@@ -3582,11 +3813,12 @@ class OllamaGUI(Window):
             serving_ctx = 4096
             max_ctx = 4096
             supports_thinking = False
+            supports_tools = False
             default_temp = OLLAMA_DEFAULT_TEMP
             default_rep = OLLAMA_DEFAULT_REPEAT_PENALTY
         self._send_to_queue(
             "model_info",
-            (api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep),
+            (api_base, model, serving_ctx, max_ctx, supports_thinking, supports_tools, default_temp, default_rep),
         )
 
     def _auto_ctx_label(self) -> str:
@@ -3604,15 +3836,23 @@ class OllamaGUI(Window):
         return not s or s.lower().startswith("auto") or AUTO_SYMBOL in s
 
     def _on_model_info_loaded(self, payload: object) -> None:
-        api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep = payload  # type: ignore[misc]
+        api_base, model, serving_ctx, max_ctx, supports_thinking, supports_tools, default_temp, default_rep = payload  # type: ignore[misc]
         if api_base != self.api_base:
             return
-        self._model_info_cache[model] = (serving_ctx, max_ctx, supports_thinking, default_temp, default_rep)
+        self._model_info_cache[model] = (
+            serving_ctx,
+            max_ctx,
+            supports_thinking,
+            supports_tools,
+            default_temp,
+            default_rep,
+        )
         if model != self.model_var.get().strip():
             return
         self._model_serving_ctx = serving_ctx
         self._model_max_ctx = max_ctx
         self._model_supports_thinking = bool(supports_thinking)
+        self._model_supports_tools = bool(supports_tools)
         self._model_default_temp = float(default_temp)
         self._model_default_rep = float(default_rep)
         if hasattr(self, "thinking_cb"):
@@ -3775,7 +4015,10 @@ class OllamaGUI(Window):
             if busy:
                 self.submit_btn.configure(text="\uf04d  Stop", style="Danger.TButton", command=self._on_stop_generation)
             else:
-                self.submit_btn.configure(text="\uf1d8  Send", style="Accent.TButton", command=self._on_generate)
+                send_label = "\uf0ac  Send" if self.auto_search_var.get() else "\uf1d8  Send"
+                self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
+        if hasattr(self, "direct_search_btn"):
+            self.direct_search_btn.configure(state="disabled" if busy else "normal")
 
     def _on_stop_generation(self) -> str:
         if not self._busy:
@@ -3853,10 +4096,20 @@ class OllamaGUI(Window):
             c.create_rectangle(1, 2, fill_w, h - 3, fill=fill, outline="")
 
     def _on_submit_shortcut(self, _event: object) -> str:
-        self._on_generate()
+        self._on_generate(direct_web_search=False)
         return "break"
 
-    def _on_generate(self) -> None:
+    def _on_direct_search_shortcut(self, _event: object) -> str:
+        if not self.auto_search_var.get():
+            self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) to use direct web search")
+            return "break"
+        self._on_generate(direct_web_search=True)
+        return "break"
+
+    def _on_direct_search(self) -> None:
+        self._on_generate(direct_web_search=True)
+
+    def _on_generate(self, direct_web_search: bool = False) -> None:
         ThemedDropdown.close_any()
         self._on_ctx_changed(announce=False)
         self._on_temp_changed(announce=False)
@@ -3877,6 +4130,14 @@ class OllamaGUI(Window):
             messagebox.showwarning("Prompt required", "Please enter a prompt.")
             return
 
+        online_enabled = bool(self.auto_search_var.get())
+        if direct_web_search and online_enabled:
+            search_mode = "direct"
+        elif online_enabled:
+            search_mode = "online"
+        else:
+            search_mode = "off"
+
         self.prompt_text.delete("1.0", "end")
         self.prompt_text.mark_set("insert", "1.0")
         self.prompt_text.see("1.0")
@@ -3889,7 +4150,12 @@ class OllamaGUI(Window):
         self._just_compressed = False
         self._last_turn_had_metrics = False
         self.tps_var.set("… tk/s")
-        self.status_var.set(f"Generating with {model}...")
+        if search_mode == "direct":
+            self.status_var.set(f"\uf002  Searching web for {model}...")
+        elif search_mode == "online":
+            self.status_var.set(f"\uf0ac  Generating with {model} (Online)...")
+        else:
+            self.status_var.set(f"Generating with {model}...")
         self._autoname_session_from_prompt(prompt)
         session_name = self.session_var.get()
         if session_name:
@@ -3909,7 +4175,8 @@ class OllamaGUI(Window):
                 model,
                 prompt,
                 self.api_base,
-                self.auto_search_var.get(),
+                search_mode,
+                self._model_supports_tools,
                 session_name,
                 history,
                 skill_paths,
@@ -4146,12 +4413,85 @@ class OllamaGUI(Window):
         tok_note = f"{old_ctx:,} → ~{new_ctx:,} tok" if old_ctx > 0 else f"~{new_ctx:,} tok"
         self.status_var.set(f"\uf187  {prefix} {cnt} msgs ({tok_note})")
 
+    def _execute_web_tool_call(self, fn_name: str, raw_args: object) -> tuple[str, str]:
+        """Execute web_search or web_fetch locally and return (tool_result_for_model, markdown_callout)."""
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args)
+            except Exception:
+                args = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+
+        if fn_name == "web_search":
+            query = _build_search_query(str(args.get("query") or ""))
+            if not query:
+                return "Error: empty search query.", ""
+            self._send_to_queue("status", f'\uf0ac  Searching "{query}"...')
+            try:
+                results = self._fetch_ddg_results(query)
+                if not results:
+                    callout = f"> [!NOTE]\n> **\uf0ac Web search (`{query}`):** No results found.\n\n"
+                    return f"No web results found for query: {query}", callout
+                today = time.strftime("%Y-%m-%d")
+                top = results[:5]
+                lines = [f"[Web search results for '{query}' — Current date: {today}]"]
+                pills: list[str] = []
+                for i, (title, url, snippet) in enumerate(top, start=1):
+                    lines.append(f"{i}. {title}")
+                    lines.append(f"   URL: {url}")
+                    if snippet:
+                        lines.append(f"   Snippet: {snippet}")
+                    safe_title = title.replace("[", "(").replace("]", ")")
+                    if len(safe_title) > 46:
+                        safe_title = safe_title[:43].rstrip() + "…"
+                    pills.append(f"[{safe_title}]({url})")
+                callout = f"> [!NOTE]\n> **\uf0ac Web search (`{query}`):** " + " • ".join(pills) + "\n\n"
+                return "\n".join(lines), callout
+            except _WebSearchBlockedError as exc:
+                self._send_to_queue("status", f"{exc} — continuing with local model")
+                callout = f"> [!WARNING]\n> **{exc}** — continuing with local model.\n\n"
+                return f"Search unavailable ({exc}). Answer from local knowledge and note live search was blocked.", callout
+            except Exception as exc:
+                err_short = str(exc).strip()[:80]
+                self._send_to_queue("status", f"Web search failed ({err_short})")
+                callout = f"> [!WARNING]\n> **Web search failed ({err_short})**.\n\n"
+                return f"Search failed ({err_short}). Answer from local knowledge.", callout
+
+        if fn_name == "web_fetch":
+            target_url = str(args.get("url") or "").strip()
+            if not target_url:
+                return "Error: empty URL.", ""
+            host = parse.urlparse(target_url).netloc or target_url[:40]
+            self._send_to_queue("status", f"\uf0ac  Reading {host}...")
+            try:
+                page_text = _fetch_web_page_text(target_url, max_chars=WEB_FETCH_MAX_CHARS)
+                short_disp = target_url.replace("https://", "").replace("http://", "")
+                if len(short_disp) > 54:
+                    short_disp = short_disp[:51].rstrip() + "…"
+                callout = f"> [!NOTE]\n> **\uf0ac Read page:** [{short_disp}]({target_url})\n\n"
+                return f"[Fetched text from {target_url}]\n{page_text}", callout
+            except _WebSearchBlockedError as exc:
+                self._send_to_queue("status", f"{exc} ({host})")
+                callout = f"> [!WARNING]\n> **Could not read {host} ({exc})**.\n\n"
+                return f"Could not fetch {target_url}: {exc}. Use available search snippets instead.", callout
+            except Exception as exc:
+                err_short = str(exc).strip()[:80]
+                self._send_to_queue("status", f"Could not read {host} ({err_short})")
+                callout = f"> [!WARNING]\n> **Could not read {host} ({err_short})**.\n\n"
+                return f"Could not fetch {target_url}: {err_short}. Use available search snippets instead.", callout
+
+        return f"Unknown tool: {fn_name}", ""
+
     def _generate_with_optional_search(
         self,
         model: str,
         prompt: str,
         api_base: str,
-        use_search: bool,
+        search_mode: str,
+        model_supports_tools: bool,
         session_name: str,
         history: list[dict[str, str]],
         skill_paths: list[str],
@@ -4165,8 +4505,15 @@ class OllamaGUI(Window):
     ) -> None:
         combined_prompt = prompt
         web_display_note = ""
-        if use_search:
-            self._send_to_queue("status", "Searching web (DuckDuckGo Lite)...")
+
+        # If Online AI-first mode is requested on a model without tool-calling support, fall back cleanly to direct search
+        effective_mode = search_mode
+        if search_mode == "online" and not model_supports_tools:
+            effective_mode = "direct"
+            self._send_to_queue("status", f"{model} lacks tool calling — running direct web search...")
+
+        if effective_mode == "direct":
+            self._send_to_queue("status", "\uf002  Searching web (DuckDuckGo Lite)...")
             try:
                 query = _build_search_query(prompt)
                 results = self._fetch_ddg_results(query)
@@ -4187,25 +4534,23 @@ class OllamaGUI(Window):
                     search_block = "\n".join(lines)
                     combined_prompt = (
                         f"{search_block}\n\n"
-                        "Use the web search results above when relevant, cite sources as Markdown links, "
-                        "and state clearly if the results do not answer the question.\n\n"
+                        "Organize and summarize these web search results clearly (using concise headings or bullets where helpful), "
+                        "cite sources as clickable Markdown [Title](url) links, and state plainly if the snippets do not cover part of the request.\n\n"
                         f"User request:\n{prompt}"
                     )
                     web_display_note = (
-                        f"> [!NOTE]\n> **Web search ({len(top_results)} results):** "
+                        f"> [!NOTE]\n> **\uf002 Web search ({len(top_results)} results):** "
                         + " • ".join(link_pills)
                         + "\n\n"
                     )
                     self._send_to_queue(
-                        "status", f"Attached {len(top_results)} web results — generating with {model}..."
+                        "status", f"Attached {len(top_results)} web results — summarizing with {model}..."
                     )
                 else:
-                    web_display_note = "> [!NOTE]\n> **Web search:** No results found — proceeding with local model.\n\n"
+                    web_display_note = "> [!NOTE]\n> **\uf002 Web search:** No results found — proceeding with local model.\n\n"
                     self._send_to_queue("status", f"Web search returned 0 results — generating with {model}...")
             except _WebSearchBlockedError as exc:
-                web_display_note = (
-                    f"> [!WARNING]\n> **{exc}** — proceeding without web search.\n\n"
-                )
+                web_display_note = f"> [!WARNING]\n> **{exc}** — proceeding without web search.\n\n"
                 self._send_to_queue("status", f"{exc} — proceeding without web search")
             except Exception as exc:
                 err_short = str(exc).strip()
@@ -4257,14 +4602,28 @@ class OllamaGUI(Window):
 
         self._send_to_queue("append", f"\n\n[model: {model}]\n> {prompt}\n\n{web_display_note}")
 
-        messages: list[dict[str, str]] = []
-        if skill_sys_msg is not None:
-            messages.append(skill_sys_msg)
+        use_online_tools = effective_mode == "online" and model_supports_tools
+        messages: list[dict[str, object]] = []
+        sys_parts: list[str] = []
+        if skill_sys_msg is not None and skill_sys_msg.get("content"):
+            sys_parts.append(str(skill_sys_msg["content"]))
+        if use_online_tools:
+            today = time.strftime("%Y-%m-%d")
+            sys_parts.append(
+                f"[Online mode — Current date: {today}]\n"
+                "You have optional web_search(query) and web_fetch(url) tools. "
+                "Think first and answer directly from your own knowledge whenever possible "
+                "(do not search the web for coding, writing, math, explanations, or follow-ups on this conversation). "
+                "Only call web_search when the user asks for recent, live, or uncertain real-world facts, "
+                "and only call web_fetch when a search snippet lacks needed detail. "
+                "When using web results, synthesize clearly and cite sources with clickable Markdown [Title](url) links "
+                "using only exact URLs returned by the tools."
+            )
+        if sys_parts:
+            messages.append({"role": "system", "content": "\n\n---\n\n".join(sys_parts)})
         messages.extend(history)
         messages.append({"role": "user", "content": combined_prompt})
-        payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
-        if think_mode is not None:
-            payload["think"] = think_mode
+
         options: dict[str, object] = {}
         if num_ctx is not None:
             options["num_ctx"] = num_ctx
@@ -4273,106 +4632,151 @@ class OllamaGUI(Window):
         if repeat_penalty is not None:
             options["repeat_penalty"] = repeat_penalty
             options["repeat_last_n"] = REPEAT_LAST_N
-        if options:
-            payload["options"] = options
 
         url = f"{api_base}/api/chat"
-        data = json.dumps(payload).encode("utf-8")
-        req = request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-
         first_token_ts: float | None = None
         last_tps_emit = 0.0
         stream_chunks = 0
         assistant_chunks: list[str] = []
-        loop_tail = ""
-        in_thinking = False
         stopped_reason: str | None = None
+        final_metrics: dict[str, object] | None = None
+        max_rounds = (MAX_TOOL_ROUNDS + 1) if use_online_tools else 1
+        tools_active = use_online_tools
 
         try:
-            with request.urlopen(req, timeout=600) as resp:
-                self._active_resp = resp
-                for raw_line in resp:
-                    if self._cancel_event.is_set():
-                        stopped_reason = "cancelled"
-                        break
-                    try:
-                        line = raw_line.decode("utf-8").strip()
-                        if not line:
-                            continue
-                        chunk = json.loads(line)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
+            for round_idx in range(max_rounds):
+                if self._cancel_event.is_set():
+                    stopped_reason = "cancelled"
+                    break
 
-                    msg = chunk.get("message") or {}
-                    thinking = msg.get("thinking") or ""
-                    content = msg.get("content") or ""
+                payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
+                if think_mode is not None:
+                    payload["think"] = think_mode
+                if options:
+                    payload["options"] = options
+                if tools_active and round_idx < MAX_TOOL_ROUNDS:
+                    payload["tools"] = OLLAMA_WEB_TOOLS
 
-                    if thinking:
-                        if first_token_ts is None:
-                            first_token_ts = time.monotonic()
-                        if not in_thinking:
-                            in_thinking = True
-                            self._send_to_queue("append", "[thinking]\n")
-                        self._send_to_queue("append", thinking)
-                        loop_tail = (loop_tail + thinking)[-2400:]
-                        stream_chunks += 1
+                data = json.dumps(payload).encode("utf-8")
+                req = request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
 
-                    if content:
-                        if first_token_ts is None:
-                            first_token_ts = time.monotonic()
-                        if in_thinking:
-                            in_thinking = False
-                            loop_tail = ""
-                            self._send_to_queue("append", "\n[/thinking]\n\n")
-                        self._send_to_queue("append", content)
-                        assistant_chunks.append(content)
-                        loop_tail = (loop_tail + content)[-2400:]
-                        stream_chunks += 1
+                round_content_parts: list[str] = []
+                round_tool_calls: list[dict[str, object]] = []
+                loop_tail = ""
+                in_thinking = False
+                retry_without_tools = False
 
-                    # Automatic repetition-loop circuit breaker (checked every 16 chunks)
-                    if stream_chunks >= 24 and stream_chunks % 16 == 0 and self._detect_repetition_loop(loop_tail):
-                        stopped_reason = "loop"
-                        if in_thinking:
-                            in_thinking = False
-                            self._send_to_queue("append", "\n[/thinking]\n")
-                        self._send_to_queue(
-                            "append",
-                            "\n\n[stopped] Repetition loop detected — stopped automatically.\n",
-                        )
+                try:
+                    resp_ctx = request.urlopen(req, timeout=600)
+                except error.HTTPError as exc:
+                    if tools_active and round_idx == 0 and exc.code == 400:
+                        # Model rejected tools payload despite capabilities list: retry cleanly without tools
+                        tools_active = False
+                        retry_without_tools = True
+                        self._send_to_queue("status", f"{model} rejected tools — answering locally...")
+                        resp_ctx = None
+                    else:
+                        raise
+
+                if retry_without_tools:
+                    payload.pop("tools", None)
+                    req = request.Request(
+                        url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    resp_ctx = request.urlopen(req, timeout=600)
+
+                assert resp_ctx is not None
+                with resp_ctx as resp:
+                    self._active_resp = resp
+                    for raw_line in resp:
+                        if self._cancel_event.is_set():
+                            stopped_reason = "cancelled"
+                            break
                         try:
-                            resp.close()
-                        except Exception:
-                            pass
-                        break
+                            line = raw_line.decode("utf-8").strip()
+                            if not line:
+                                continue
+                            chunk = json.loads(line)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
 
-                    if first_token_ts is not None and stream_chunks > 1:
-                        now = time.monotonic()
-                        if now - last_tps_emit >= 0.15:
-                            elapsed = now - first_token_ts
-                            if elapsed > 0.05:
-                                self._send_to_queue("tps", f"{stream_chunks / elapsed:.1f} tk/s")
-                                last_tps_emit = now
+                        msg = chunk.get("message") or {}
+                        thinking = msg.get("thinking") or ""
+                        content = msg.get("content") or ""
+                        tcalls = msg.get("tool_calls")
+                        if isinstance(tcalls, list) and tcalls:
+                            for tc in tcalls:
+                                if isinstance(tc, dict):
+                                    round_tool_calls.append(tc)
 
-                    if chunk.get("done"):
-                        if in_thinking:
-                            in_thinking = False
-                            self._send_to_queue("append", "\n[/thinking]\n")
-                        eval_count = int(chunk.get("eval_count") or 0)
-                        eval_dur_ns = int(chunk.get("eval_duration") or 0)
-                        prompt_eval_count = int(chunk.get("prompt_eval_count") or 0)
-                        prompt_eval_dur_ns = int(chunk.get("prompt_eval_duration") or 0)
-                        total_dur_ns = int(chunk.get("total_duration") or 0)
+                        if thinking:
+                            if first_token_ts is None:
+                                first_token_ts = time.monotonic()
+                            if not in_thinking:
+                                in_thinking = True
+                                self._send_to_queue("append", "[thinking]\n")
+                            self._send_to_queue("append", thinking)
+                            loop_tail = (loop_tail + thinking)[-2400:]
+                            stream_chunks += 1
 
-                        eval_tps = (eval_count / (eval_dur_ns / 1e9)) if (eval_count > 0 and eval_dur_ns > 0) else 0.0
-                        prompt_tps = (
-                            (prompt_eval_count / (prompt_eval_dur_ns / 1e9))
-                            if (prompt_eval_count > 0 and prompt_eval_dur_ns > 0)
-                            else 0.0
-                        )
-                        ctx_used = prompt_eval_count + eval_count
-                        self._send_to_queue(
-                            "metrics",
-                            {
+                        if content:
+                            if first_token_ts is None:
+                                first_token_ts = time.monotonic()
+                            if in_thinking:
+                                in_thinking = False
+                                loop_tail = ""
+                                self._send_to_queue("append", "\n[/thinking]\n\n")
+                            self._send_to_queue("append", content)
+                            round_content_parts.append(content)
+                            assistant_chunks.append(content)
+                            loop_tail = (loop_tail + content)[-2400:]
+                            stream_chunks += 1
+
+                        # Automatic repetition-loop circuit breaker (checked every 16 chunks)
+                        if stream_chunks >= 24 and stream_chunks % 16 == 0 and self._detect_repetition_loop(loop_tail):
+                            stopped_reason = "loop"
+                            if in_thinking:
+                                in_thinking = False
+                                self._send_to_queue("append", "\n[/thinking]\n")
+                            self._send_to_queue(
+                                "append",
+                                "\n\n[stopped] Repetition loop detected — stopped automatically.\n",
+                            )
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+                            break
+
+                        if first_token_ts is not None and stream_chunks > 1:
+                            now = time.monotonic()
+                            if now - last_tps_emit >= 0.15:
+                                elapsed = now - first_token_ts
+                                if elapsed > 0.05:
+                                    self._send_to_queue("tps", f"{stream_chunks / elapsed:.1f} tk/s")
+                                    last_tps_emit = now
+
+                        if chunk.get("done"):
+                            if in_thinking:
+                                in_thinking = False
+                                self._send_to_queue("append", "\n[/thinking]\n\n")
+                            eval_count = int(chunk.get("eval_count") or 0)
+                            eval_dur_ns = int(chunk.get("eval_duration") or 0)
+                            prompt_eval_count = int(chunk.get("prompt_eval_count") or 0)
+                            prompt_eval_dur_ns = int(chunk.get("prompt_eval_duration") or 0)
+                            total_dur_ns = int(chunk.get("total_duration") or 0)
+
+                            eval_tps = (eval_count / (eval_dur_ns / 1e9)) if (eval_count > 0 and eval_dur_ns > 0) else 0.0
+                            prompt_tps = (
+                                (prompt_eval_count / (prompt_eval_dur_ns / 1e9))
+                                if (prompt_eval_count > 0 and prompt_eval_dur_ns > 0)
+                                else 0.0
+                            )
+                            ctx_used = prompt_eval_count + eval_count
+                            final_metrics = {
                                 "session": session_name,
                                 "user_text": combined_prompt,
                                 "assistant_text": "".join(assistant_chunks),
@@ -4382,19 +4786,56 @@ class OllamaGUI(Window):
                                 "prompt_tps": prompt_tps,
                                 "total_sec": total_dur_ns / 1e9 if total_dur_ns > 0 else 0.0,
                                 "ctx_used": ctx_used,
-                            },
-                        )
-                        break
+                            }
+                            break
 
-            self._active_resp = None
+                self._active_resp = None
+                if stopped_reason is not None:
+                    break
+
+                # If the model requested web tools (and we have rounds left), execute them and continue!
+                if round_tool_calls and tools_active and round_idx < MAX_TOOL_ROUNDS:
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": "".join(round_content_parts),
+                            "tool_calls": round_tool_calls,
+                        }
+                    )
+                    for tc in round_tool_calls:
+                        if self._cancel_event.is_set():
+                            stopped_reason = "cancelled"
+                            break
+                        fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        fn_name = str(fn_obj.get("name") or "")
+                        fn_args = fn_obj.get("arguments")
+                        tool_text, callout = self._execute_web_tool_call(fn_name, fn_args)
+                        if callout:
+                            self._send_to_queue("append", callout)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_name": fn_name,
+                                "content": tool_text,
+                            }
+                        )
+                    if stopped_reason is not None:
+                        break
+                    self._send_to_queue("status", f"\uf0ac  Synthesizing answer with {model}...")
+                    continue
+
+                # No tool calls emitted -> final answer complete!
+                break
+
             if stopped_reason == "cancelled":
-                if in_thinking:
-                    self._send_to_queue("append", "\n[/thinking]\n")
                 self._send_to_queue("append", "\n\n[stopped] Generation cancelled.\n")
                 self._send_to_queue("done", "cancelled")
             elif stopped_reason == "loop":
                 self._send_to_queue("done", "loop")
             else:
+                if final_metrics is not None:
+                    final_metrics["assistant_text"] = "".join(assistant_chunks)
+                    self._send_to_queue("metrics", final_metrics)
                 self._send_to_queue("done", None)
         except error.URLError as exc:
             self._active_resp = None
@@ -4472,7 +4913,7 @@ class OllamaGUI(Window):
         t.tag_bind(
             link_tag,
             "<ButtonRelease-1>",
-            lambda _e, u=url: None if t.tag_ranges("sel") else webbrowser.open(u),
+            lambda _e, u=url: None if t.tag_ranges("sel") else _open_url_in_default_browser(u),
         )
         t.tag_bind(link_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
         t.tag_bind(link_tag, "<Leave>", lambda _e: t.configure(cursor=""))
@@ -5338,6 +5779,11 @@ class OllamaGUI(Window):
                         for k, v in saved_skills.items()
                         if isinstance(v, list)
                     }
+                saved_online = data.get("session_online", {})
+                if isinstance(saved_online, dict):
+                    self.session_online = {
+                        k: bool(v) for k, v in saved_online.items() if isinstance(k, str)
+                    }
                 saved_models = data.get("session_models", {})
                 if isinstance(saved_models, dict):
                     self.session_models = {
@@ -5404,6 +5850,7 @@ class OllamaGUI(Window):
         initial_model = self._session_model_for_api(initial_session, self.api_base)
         if initial_model:
             self.model_var.set(initial_model)
+        self.auto_search_var.set(bool(self.session_online.get(initial_session, False)))
         self._apply_model_settings(initial_session, self.api_base, initial_model)
 
     def _claim_session(self, session_name: str | None) -> None:
@@ -5435,6 +5882,12 @@ class OllamaGUI(Window):
         disk_skills = data.get("session_skills")
         if isinstance(disk_skills, dict) and isinstance(disk_skills.get(session_name), list):
             self.session_skills[session_name] = [str(p) for p in disk_skills[session_name] if isinstance(p, str)]
+
+        disk_online = data.get("session_online")
+        if isinstance(disk_online, dict) and session_name in disk_online:
+            self.session_online[session_name] = bool(disk_online[session_name])
+        else:
+            self.session_online.pop(session_name, None)
 
         disk_models = data.get("session_models")
         if isinstance(disk_models, dict) and isinstance(disk_models.get(session_name), str) and disk_models[session_name].strip():
@@ -5496,6 +5949,7 @@ class OllamaGUI(Window):
             ("session_messages", "session_messages"),
             ("session_ctx_used", "session_ctx_used"),
             ("session_skills", "session_skills"),
+            ("session_online", "session_online"),
             ("session_models", "session_models"),
             ("session_apis", "session_apis"),
             ("session_model_settings", "session_model_settings"),
@@ -5512,6 +5966,8 @@ class OllamaGUI(Window):
                     val = disk_map[k]
                     if attr == "session_ctx_used" and isinstance(val, (int, float)):
                         local_map[k] = int(val)
+                    elif attr == "session_online":
+                        local_map[k] = bool(val)
                     elif attr == "session_apis" and isinstance(val, str) and val.strip():
                         local_map[k] = val.strip().rstrip("/")
                     elif attr == "session_model_settings" and isinstance(val, dict):
@@ -5560,6 +6016,7 @@ class OllamaGUI(Window):
                     d_msgs = dict(disk.get("session_messages", {})) if isinstance(disk.get("session_messages"), dict) else {}
                     d_ctx = dict(disk.get("session_ctx_used", {})) if isinstance(disk.get("session_ctx_used"), dict) else {}
                     d_skills = dict(disk.get("session_skills", {})) if isinstance(disk.get("session_skills"), dict) else {}
+                    d_online = dict(disk.get("session_online", {})) if isinstance(disk.get("session_online"), dict) else {}
                     d_models = dict(disk.get("session_models", {})) if isinstance(disk.get("session_models"), dict) else {}
                     d_apis = dict(disk.get("session_apis", {})) if isinstance(disk.get("session_apis"), dict) else {}
                     d_mcfg = dict(disk.get("session_model_settings", {})) if isinstance(disk.get("session_model_settings"), dict) else {}
@@ -5569,13 +6026,13 @@ class OllamaGUI(Window):
                     for old_n, new_n in self._renamed_sessions:
                         if old_n in d_sessions and new_n not in d_sessions:
                             d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
-                        for dm in (d_msgs, d_ctx, d_skills, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_models, d_apis, d_mcfg, d_comp):
                             if old_n in dm:
                                 dm[new_n] = dm.pop(old_n)
 
                     # Apply explicit deletions
                     for del_n in self._deleted_sessions:
-                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_models, d_apis, d_mcfg, d_comp):
                             dm.pop(del_n, None)
 
                     # Write only sessions owned/mutated by this window (or all on first save)
@@ -5601,6 +6058,10 @@ class OllamaGUI(Window):
                             d_ctx[s] = self.session_ctx_used[s]
                         if s in self.session_skills:
                             d_skills[s] = self.session_skills[s]
+                        if s in self.session_online:
+                            d_online[s] = bool(self.session_online[s])
+                        else:
+                            d_online.pop(s, None)
                         if s in self.session_models:
                             d_models[s] = self.session_models[s]
                         if s in self.session_apis:
@@ -5633,6 +6094,7 @@ class OllamaGUI(Window):
                         "session_messages": d_msgs,
                         "session_ctx_used": d_ctx,
                         "session_skills": d_skills,
+                        "session_online": d_online,
                         "session_models": d_models,
                         "session_apis": d_apis,
                         "session_model_settings": d_mcfg,
@@ -5924,6 +6386,8 @@ class OllamaGUI(Window):
             self._trigger_ps_poll()
         elif saved_comp and not self._busy:
             self.status_var.set(saved_comp)
+        self.auto_search_var.set(bool(self.session_online.get(session_name, False)))
+        self._update_online_controls()
         self._update_ctx_display()
         self._update_skills_button()
 
@@ -5938,6 +6402,7 @@ class OllamaGUI(Window):
         self.session_messages[name] = []
         self.session_ctx_used[name] = 0
         self.session_skills[name] = []
+        self.session_online[name] = False
         cur_model = self.model_var.get().strip()
         if cur_model:
             self.session_models[name] = cur_model
@@ -5995,6 +6460,7 @@ class OllamaGUI(Window):
             self.session_compress_info.pop(new_name, None)
 
         self.session_skills[new_name] = list(self.session_skills.get(source, []))
+        self.session_online[new_name] = bool(self.session_online.get(source, False))
         src_api = self._session_api_base(source)
         src_model = self._session_model_for_api(source, src_api) or self.model_var.get().strip()
         if src_model:
@@ -6469,6 +6935,8 @@ class OllamaGUI(Window):
             self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
         if current in self.session_skills:
             self.session_skills[new_name] = self.session_skills.pop(current)
+        if current in self.session_online:
+            self.session_online[new_name] = self.session_online.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
@@ -6553,6 +7021,7 @@ class OllamaGUI(Window):
             self.session_messages.pop(name, None)
             self.session_ctx_used.pop(name, None)
             self.session_skills.pop(name, None)
+            self.session_online.pop(name, None)
             self.session_models.pop(name, None)
             self.session_apis.pop(name, None)
             self.session_model_settings.pop(name, None)
@@ -7097,6 +7566,7 @@ class OllamaGUI(Window):
                 "Core Chat & Universal",
                 [
                     ("Ctrl + Enter", "Send prompt"),
+                    ("Ctrl + Shift + Enter", "Direct web search + AI summary (Online)"),
                     ("Ctrl + .", "Stop generation or preload"),
                     ("Esc", "Close popup / focus Prompt"),
                     ("Ctrl + /", "Toggle this shortcuts sheet"),
@@ -7117,7 +7587,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + BkSp", "Delete session (with confirmation)"),
                     ("Ctrl + Shift + A", "Compact / archive context now"),
                     ("Ctrl + Shift + T", "Toggle Thinking mode"),
-                    ("Ctrl + Shift + W", "Toggle Auto Web Search"),
+                    ("Ctrl + Shift + W", "Toggle Online mode (saved per session)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
                 ],
             ),
@@ -7531,6 +8001,8 @@ class OllamaGUI(Window):
             self.session_ctx_used[new_name] = self.session_ctx_used.pop(current)
         if current in self.session_skills:
             self.session_skills[new_name] = self.session_skills.pop(current)
+        if current in self.session_online:
+            self.session_online[new_name] = self.session_online.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
