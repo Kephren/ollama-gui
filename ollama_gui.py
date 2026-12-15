@@ -66,6 +66,8 @@ MAX_FONT_SIZE = 32
 AUTO_COMPRESS_THRESHOLD = 0.85
 COMPRESS_KEEP_TAIL = 2
 DEFAULT_REPEAT_PENALTY = 1.15
+OLLAMA_DEFAULT_TEMP = 0.8
+OLLAMA_DEFAULT_REPEAT_PENALTY = 1.1
 REPEAT_LAST_N = 128
 
 DEFAULT_THEME = {
@@ -1410,10 +1412,12 @@ class OllamaGUI(Window):
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
         self._model_supports_thinking: bool = False
+        self._model_default_temp: float | None = None
+        self._model_default_rep: float | None = None
         self._ctx_override: int | None = None
         self._temp_override: float | None = None
         self._repeat_penalty_override: float | None = DEFAULT_REPEAT_PENALTY
-        self._model_info_cache: dict[str, tuple[int, int, bool]] = {}
+        self._model_info_cache: dict[str, tuple[int, int, bool, float, float]] = {}
         self._last_turn_had_metrics = False
         self._busy = False
         self._just_compressed = False
@@ -2407,9 +2411,18 @@ class OllamaGUI(Window):
         )
 
         self.model_right = ttk.Frame(self.body_host)
-        ctx_icon = ttk.Label(self.model_right, text="\uf1c0", style="Symbol.TLabel")
-        ctx_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(ctx_icon, "Context size / num_ctx (Ctrl+K)")
+        self.ctx_auto_btn = ttk.Button(
+            self.model_right,
+            text="\uf1c0",
+            command=self._reset_ctx_to_auto,
+            style="SymbolOutline.TButton",
+            width=3,
+        )
+        self.ctx_auto_btn.pack(side="left", padx=(0, 3))
+        self._attach_tooltip(
+            self.ctx_auto_btn,
+            lambda: f"Context size / num_ctx (Ctrl+K) — click to reset to {self._auto_ctx_label()}",
+        )
         self.ctx_combo = ThemedDropdown(
             self.model_right,
             textvariable=self.ctx_var,
@@ -2423,45 +2436,63 @@ class OllamaGUI(Window):
             max_visible=12,
             min_popup_width=180,
         )
-        self.ctx_combo.pack(side="left", padx=(0, 8))
+        self.ctx_combo.pack(side="left", padx=(0, 6))
 
-        temp_icon = ttk.Label(self.model_right, text="\uf2c9", style="Symbol.TLabel")
-        temp_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(temp_icon, "Temperature (Ctrl+T)")
+        self.temp_auto_btn = ttk.Button(
+            self.model_right,
+            text="\uf2c9",
+            command=self._reset_temp_to_auto,
+            style="SymbolOutline.TButton",
+            width=3,
+        )
+        self.temp_auto_btn.pack(side="left", padx=(0, 3))
+        self._attach_tooltip(
+            self.temp_auto_btn,
+            lambda: f"Temperature (Ctrl+T) — click to reset to {self._auto_temp_label()}",
+        )
         self.temp_combo = ThemedDropdown(
             self.model_right,
             textvariable=self.temp_var,
             values=("Auto", "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"),
             readonly=False,
-            width=6,
+            width=9,
             font=self._fonts["ui"],
             theme=self._theme,
             computed=self._computed_colors,
             on_select=lambda _v: self._on_temp_changed(return_focus=True),
             on_commit=lambda from_enter=False: self._on_temp_changed(return_focus=from_enter),
             max_visible=10,
-            min_popup_width=100,
+            min_popup_width=120,
         )
-        self.temp_combo.pack(side="left", padx=(0, 8))
+        self.temp_combo.pack(side="left", padx=(0, 6))
 
-        rep_icon = ttk.Label(self.model_right, text="\uf079", style="Symbol.TLabel")
-        rep_icon.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(rep_icon, "Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops")
+        self.rep_auto_btn = ttk.Button(
+            self.model_right,
+            text="\uf079",
+            command=self._reset_rep_to_auto,
+            style="SymbolOutline.TButton",
+            width=3,
+        )
+        self.rep_auto_btn.pack(side="left", padx=(0, 3))
+        self._attach_tooltip(
+            self.rep_auto_btn,
+            lambda: f"Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops; click to reset to {self._auto_rep_label()}",
+        )
         self.rep_combo = ThemedDropdown(
             self.model_right,
             textvariable=self.rep_var,
             values=("Auto", "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"),
             readonly=False,
-            width=5,
+            width=9,
             font=self._fonts["ui"],
             theme=self._theme,
             computed=self._computed_colors,
             on_select=lambda _v: self._on_rep_changed(return_focus=True),
             on_commit=lambda from_enter=False: self._on_rep_changed(return_focus=from_enter),
             max_visible=10,
-            min_popup_width=96,
+            min_popup_width=120,
         )
-        self.rep_combo.pack(side="left", padx=(0, 8))
+        self.rep_combo.pack(side="left", padx=(0, 6))
 
         refresh_btn = ttk.Button(
             self.model_right, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=3
@@ -3170,6 +3201,8 @@ class OllamaGUI(Window):
                 self.model_combo.set_values([])
                 self._model_serving_ctx = 0
                 self._model_max_ctx = 0
+                self._model_default_temp = None
+                self._model_default_rep = None
                 self._update_ctx_display()
                 err = str(payload.get("error", "")).strip()
                 err_short = (err[:90] + "…") if len(err) > 90 else err
@@ -3186,6 +3219,8 @@ class OllamaGUI(Window):
             self.model_combo.set_values([])
             self._model_serving_ctx = 0
             self._model_max_ctx = 0
+            self._model_default_temp = None
+            self._model_default_rep = None
             self._update_ctx_display()
             self.status_var.set(f"Loaded 0 models from {self.api_base}")
             return
@@ -3212,6 +3247,11 @@ class OllamaGUI(Window):
         model = self.model_var.get().strip()
         session = self.session_var.get()
         if model:
+            if model not in self._model_info_cache:
+                self._model_serving_ctx = 0
+                self._model_max_ctx = 0
+                self._model_default_temp = None
+                self._model_default_rep = None
             if session:
                 self.session_models[session] = model
                 per_api = self.session_model_settings.setdefault(session, {})
@@ -3228,8 +3268,10 @@ class OllamaGUI(Window):
         if not model:
             return
         if model in self._model_info_cache:
-            serving_ctx, max_ctx, supports_thinking = self._model_info_cache[model]
-            self._on_model_info_loaded((self.api_base, model, serving_ctx, max_ctx, supports_thinking))
+            serving_ctx, max_ctx, supports_thinking, default_temp, default_rep = self._model_info_cache[model]
+            self._on_model_info_loaded(
+                (self.api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep)
+            )
             return
         threading.Thread(
             target=self._fetch_model_info_thread, args=(self.api_base, model), daemon=True
@@ -3239,6 +3281,8 @@ class OllamaGUI(Window):
         serving_ctx = 0
         max_ctx = 0
         supports_thinking = False
+        default_temp = OLLAMA_DEFAULT_TEMP
+        default_rep = OLLAMA_DEFAULT_REPEAT_PENALTY
         try:
             body = json.dumps({"name": model}).encode("utf-8")
             req = request.Request(
@@ -3263,11 +3307,24 @@ class OllamaGUI(Window):
                 if isinstance(details_ctx, int) and details_ctx > 0:
                     max_ctx = details_ctx
 
+            params = str(data.get("parameters", ""))
+            m_temp = re.search(r"^\s*temperature\s+([0-9]*\.?[0-9]+)", params, re.MULTILINE | re.IGNORECASE)
+            if m_temp:
+                try:
+                    default_temp = float(m_temp.group(1))
+                except ValueError:
+                    pass
+            m_rep = re.search(r"^\s*repeat_penalty\s+([0-9]*\.?[0-9]+)", params, re.MULTILINE | re.IGNORECASE)
+            if m_rep:
+                try:
+                    default_rep = float(m_rep.group(1))
+                except ValueError:
+                    pass
+
             srv = data.get("serving_context_length")
             if isinstance(srv, int) and srv > 0:
                 serving_ctx = srv
             else:
-                params = str(data.get("parameters", ""))
                 m = re.search(r"num_ctx\s+(\d+)", params)
                 if m:
                     serving_ctx = int(m.group(1))
@@ -3279,22 +3336,38 @@ class OllamaGUI(Window):
             serving_ctx = 4096
             max_ctx = 4096
             supports_thinking = False
-        self._send_to_queue("model_info", (api_base, model, serving_ctx, max_ctx, supports_thinking))
+            default_temp = OLLAMA_DEFAULT_TEMP
+            default_rep = OLLAMA_DEFAULT_REPEAT_PENALTY
+        self._send_to_queue(
+            "model_info",
+            (api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep),
+        )
+
+    def _auto_ctx_label(self) -> str:
+        return f"Auto ({self._model_serving_ctx:,})" if self._model_serving_ctx else "Auto"
+
+    def _auto_temp_label(self) -> str:
+        return f"Auto ({self._model_default_temp:g})" if self._model_default_temp is not None else "Auto"
+
+    def _auto_rep_label(self) -> str:
+        return f"Auto ({self._model_default_rep:g})" if self._model_default_rep is not None else "Auto"
 
     def _on_model_info_loaded(self, payload: object) -> None:
-        api_base, model, serving_ctx, max_ctx, supports_thinking = payload  # type: ignore[misc]
+        api_base, model, serving_ctx, max_ctx, supports_thinking, default_temp, default_rep = payload  # type: ignore[misc]
         if api_base != self.api_base:
             return
-        self._model_info_cache[model] = (serving_ctx, max_ctx, supports_thinking)
+        self._model_info_cache[model] = (serving_ctx, max_ctx, supports_thinking, default_temp, default_rep)
         if model != self.model_var.get().strip():
             return
         self._model_serving_ctx = serving_ctx
         self._model_max_ctx = max_ctx
         self._model_supports_thinking = bool(supports_thinking)
+        self._model_default_temp = float(default_temp)
+        self._model_default_rep = float(default_rep)
         if hasattr(self, "thinking_cb"):
             self.thinking_cb.configure(state="normal" if self._model_supports_thinking else "disabled")
 
-        auto_label = f"Auto ({serving_ctx:,})" if serving_ctx else "Auto"
+        auto_label = self._auto_ctx_label()
         presets = [
             1024, 2048, 4096, 6144, 8192, 10240, 12288, 16384,
             20480, 24576, 28672, 32768, 40960, 49152, 65536,
@@ -3312,6 +3385,21 @@ class OllamaGUI(Window):
             self.ctx_var.set(auto_label)
         else:
             self.ctx_var.set(f"{self._ctx_override:,}")
+
+        temp_auto = self._auto_temp_label()
+        self.temp_combo.set_values([temp_auto, "0.0", "0.2", "0.5", "0.7", "0.8", "1.0", "1.2", "1.5"])
+        if self._temp_override is None:
+            self.temp_var.set(temp_auto)
+        else:
+            self.temp_var.set(f"{self._temp_override:g}")
+
+        rep_auto = self._auto_rep_label()
+        self.rep_combo.set_values([rep_auto, "1.0", "1.05", "1.1", "1.12", "1.15", "1.18", "1.2", "1.25"])
+        if self._repeat_penalty_override is None:
+            self.rep_var.set(rep_auto)
+        else:
+            self.rep_var.set(f"{self._repeat_penalty_override:g}")
+
         self._update_ctx_display()
 
     def _active_ctx_limit(self) -> int:
@@ -3321,7 +3409,7 @@ class OllamaGUI(Window):
 
     def _on_ctx_changed(self, return_focus: bool = False) -> None:
         raw = self.ctx_var.get().strip()
-        auto_label = f"Auto ({self._model_serving_ctx:,})" if self._model_serving_ctx else "Auto"
+        auto_label = self._auto_ctx_label()
         if not raw or raw.lower().startswith("auto"):
             self._ctx_override = None
             self.ctx_var.set(auto_label)
@@ -3348,16 +3436,17 @@ class OllamaGUI(Window):
 
     def _on_temp_changed(self, return_focus: bool = False) -> None:
         raw = self.temp_var.get().strip()
+        auto_label = self._auto_temp_label()
         if not raw or raw.lower().startswith("auto"):
             self._temp_override = None
-            self.temp_var.set("Auto")
+            self.temp_var.set(auto_label)
         else:
             try:
                 val = max(0.0, min(2.0, float(raw)))
                 self._temp_override = val
                 self.temp_var.set(f"{val:g}")
             except ValueError:
-                self.temp_var.set("Auto" if self._temp_override is None else f"{self._temp_override:g}")
+                self.temp_var.set(auto_label if self._temp_override is None else f"{self._temp_override:g}")
         self._store_current_model_settings()
         self._save_config()
         if return_focus:
@@ -3365,9 +3454,10 @@ class OllamaGUI(Window):
 
     def _on_rep_changed(self, return_focus: bool = False) -> None:
         raw = self.rep_var.get().strip()
+        auto_label = self._auto_rep_label()
         if not raw or raw.lower().startswith("auto"):
             self._repeat_penalty_override = None
-            self.rep_var.set("Auto")
+            self.rep_var.set(auto_label)
         else:
             try:
                 val = max(0.5, min(2.0, float(raw)))
@@ -3375,12 +3465,40 @@ class OllamaGUI(Window):
                 self.rep_var.set(f"{val:g}")
             except ValueError:
                 self.rep_var.set(
-                    "Auto" if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
+                    auto_label if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
                 )
         self._store_current_model_settings()
         self._save_config()
         if return_focus:
             self.prompt_text.focus_set()
+
+    def _reset_ctx_to_auto(self) -> None:
+        self._ctx_override = None
+        auto_label = self._auto_ctx_label()
+        self.ctx_var.set(auto_label)
+        self._store_current_model_settings()
+        self._update_ctx_display()
+        self._save_config()
+        self.status_var.set(f"Context reset to {auto_label}")
+        self.prompt_text.focus_set()
+
+    def _reset_temp_to_auto(self) -> None:
+        self._temp_override = None
+        auto_label = self._auto_temp_label()
+        self.temp_var.set(auto_label)
+        self._store_current_model_settings()
+        self._save_config()
+        self.status_var.set(f"Temperature reset to {auto_label}")
+        self.prompt_text.focus_set()
+
+    def _reset_rep_to_auto(self) -> None:
+        self._repeat_penalty_override = None
+        auto_label = self._auto_rep_label()
+        self.rep_var.set(auto_label)
+        self._store_current_model_settings()
+        self._save_config()
+        self.status_var.set(f"Repeat penalty reset to {auto_label}")
+        self.prompt_text.focus_set()
 
     def _on_thinking_toggled(self) -> None:
         self._store_current_model_settings()
@@ -4749,10 +4867,11 @@ class OllamaGUI(Window):
         self._repeat_penalty_override = float(rep) if isinstance(rep, (int, float)) else None
         self.thinking_var.set(bool(cfg.get("thinking_enabled", True)))
 
-        auto_label = f"Auto ({self._model_serving_ctx:,})" if self._model_serving_ctx else "Auto"
-        self.ctx_var.set(auto_label if self._ctx_override is None else f"{self._ctx_override:,}")
-        self.temp_var.set("Auto" if self._temp_override is None else f"{self._temp_override:g}")
-        self.rep_var.set("Auto" if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}")
+        self.ctx_var.set(self._auto_ctx_label() if self._ctx_override is None else f"{self._ctx_override:,}")
+        self.temp_var.set(self._auto_temp_label() if self._temp_override is None else f"{self._temp_override:g}")
+        self.rep_var.set(
+            self._auto_rep_label() if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
+        )
         self._update_ctx_display()
 
     def _store_current_model_settings(self) -> None:
@@ -5338,6 +5457,8 @@ class OllamaGUI(Window):
             self._model_info_cache.clear()
             self._model_serving_ctx = 0
             self._model_max_ctx = 0
+            self._model_default_temp = None
+            self._model_default_rep = None
             self._gpu_pct = None
             self.gpu_var.set("GPU --")
             self._gpu_tooltip_text = "No model loaded in Ollama"
@@ -5354,6 +5475,11 @@ class OllamaGUI(Window):
                     self.model_var.set(saved_model)
                     model_changed = True
             active_model = self.model_var.get().strip()
+            if model_changed and active_model not in self._model_info_cache:
+                self._model_serving_ctx = 0
+                self._model_max_ctx = 0
+                self._model_default_temp = None
+                self._model_default_rep = None
             self._apply_model_settings(session_name, target_api, active_model)
             if model_changed and active_model:
                 self._fetch_model_info(active_model)
@@ -6079,6 +6205,8 @@ class OllamaGUI(Window):
             self._model_info_cache.clear()
             self._model_serving_ctx = 0
             self._model_max_ctx = 0
+            self._model_default_temp = None
+            self._model_default_rep = None
             self._gpu_pct = None
             self.gpu_var.set("GPU --")
             self._gpu_tooltip_text = "No model loaded in Ollama"

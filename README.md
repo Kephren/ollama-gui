@@ -135,9 +135,9 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 - **Compact symbol bottom bar** (with hover tooltips):
   - **Preload (`\uf2db` microchip):** Warms the selected model into VRAM (`POST /api/generate` with `prompt: ""` and current `num_ctx`) and immediately refreshes `GPU %`.
   - **Model (`Ctrl+M`):** Expanding dropdown.
-  - **Context (`\uf1c0`, `Ctrl+K`):** Queries `/api/show` for `serving_context_length` and `max_ctx`; presets from `1,024` to `262,144` in fine increments (including `80K`, `112K`, `160K`, `192K`, `224K`, `262K`) plus direct typing with `k` shorthand (e.g. `12k`, `88k`).
-  - **Temperature (`\uf2c9`, `Ctrl+T`):** `Auto` or `0.0`–`2.0`.
-  - **Repeat penalty (`\uf079`, `Ctrl+R`):** `Auto` or `0.5`–`2.0` (default `1.15`).
+  - **Context (`\uf1c0` Auto-reset button, `Ctrl+K`):** Queries `/api/show` for `serving_context_length` and `max_ctx` (`Auto (<ctx>)`); clicking the icon button immediately resets to Auto. Presets from `1,024` to `262,144` in fine increments (including `80K`, `112K`, `160K`, `192K`, `224K`, `262K`) plus direct typing with `k` shorthand (e.g. `12k`, `88k`).
+  - **Temperature (`\uf2c9` Auto-reset button, `Ctrl+T`):** Queries `/api/show` `parameters` for the model's default temperature (or Ollama's `0.8` default), showing `Auto (<val>)` or `0.0`–`2.0`; clicking the icon button resets to Auto.
+  - **Repeat penalty (`\uf079` Auto-reset button, `Ctrl+R`):** Queries `/api/show` `parameters` for the model's default repeat penalty (or Ollama's `1.1` default), showing `Auto (<val>)` or `0.5`–`2.0`; clicking the icon button resets to Auto.
   - **Refresh (`\uf021`):** Refreshes `/api/tags` and model metadata.
 
 ### HiDPI, Wayland/Hyprland & Omarchy Fixes
