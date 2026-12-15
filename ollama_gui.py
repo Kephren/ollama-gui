@@ -3208,7 +3208,11 @@ class OllamaGUI(Window):
         sb_w = max(12, self.prompt_scroll.winfo_reqwidth())
         o_hdr_h = max(28, self.formatted_cb.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
         p_hdr_h = max(28, self.prompt_toggles.winfo_reqheight(), self.session_combo.winfo_reqheight())
-        send_h = max(28, self.submit_btn.winfo_reqheight())
+        send_h = max(
+            28,
+            self.submit_btn.winfo_reqheight(),
+            self.direct_search_btn.winfo_reqheight(),
+        )
         send_w = max(84, self.submit_btn.winfo_reqwidth())
         status_h = max(20, self.status_label.winfo_reqheight())
         bot_row_h = max(send_h, status_h)
@@ -3259,9 +3263,10 @@ class OllamaGUI(Window):
         bot_row_y = h - bot_row_h
         status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
         if self.auto_search_var.get():
-            ds_w = max(28, self.direct_search_btn.winfo_reqwidth())
+            ds_w = max(send_h, self.direct_search_btn.winfo_reqwidth() + 4)
             status_w = max(60, (w - 15 - send_w - ds_w - 16) - text_left)
             self._place_if_changed(self.direct_search_btn, w - 15 - send_w - 6, bot_row_y, ds_w, send_h, anchor="ne")
+            self.direct_search_btn.lift()
         else:
             self.direct_search_btn.place_forget()
             self._place_cache.pop(self.direct_search_btn, None)
