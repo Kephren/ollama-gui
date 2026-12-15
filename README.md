@@ -1,8 +1,14 @@
 # ollama-gui
 
-A heavily customized Python/Tkinter (`ttkbootstrap`) desktop workbench for local and remote [Ollama](https://ollama.com/) servers, built for **HiDPI Linux / Wayland / Hyprland / Omarchy** desktops.
+**A mature, daily-driver native desktop workbench for local and remote [Ollama](https://ollama.com/) LLMs** — built in lightweight Python/Tkinter (`ttkbootstrap`) with zero Electron bloat and tuned specifically for **HiDPI Linux / Wayland / Hyprland / Omarchy** desktops.
 
-Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayoglu/Ollama-gui) (`0.2.0`) and licensed under **GPL-3.0** (see [`LICENSE`](LICENSE)).
+What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayoglu/Ollama-gui) (`0.2.0`, **GPL-3.0**, see [`LICENSE`](LICENSE)) has grown into a full-featured local LLM studio engineered for serious multi-session workflows:
+
+- **Deep, granular configuration & persistence:** Every session owns its own Ollama API endpoint, chat history, skills, and nested `(session → API URL → model)` tuning (`num_ctx`, `temperature`, `repeat_penalty`, `Thinking`) with automatic `/api/show` default detection (`✦`) and explicit `— saved` status confirmation on every UI change.
+- **True multi-window concurrency:** Run as many windows side by side as you like — live PID presence tracking flags remotely open sessions in amber (``), `fcntl.flock` atomic merge-saves prevent cross-window data loss, and an interactive **`Session Already Open`** modal lets you switch, **`Fork`**, start **`Fresh`**, or **`Force`** open cleanly.
+- **Long-context & GPU mastery:** Real background auto-compression at 85% `num_ctx` (plus on-demand compaction and auto-compressed session forking), one-click VRAM preloading, live `Ctx:` / `GPU %` / `tk/s` telemetry, instant stream cancellation, and an automatic repetition-loop circuit breaker.
+- **Full AST Markdown, LaTeX & Thinking output:** Powered by `markdown-it-py` for exact-width GFM tables, nested blockquotes & GitHub alerts, Unicode LaTeX math, formatted `[thinking]` cards, instant `Formatted`/`Raw` toggling, and drag-to-copy selection in Response.
+- **Reusable per-session Skills & desktop-native polish:** Pin live-reloaded `SKILL.md` prompts at index `0` for KV-cache reuse, enjoy flicker-free single-pass resizing with a collapsible sidebar and inline Session switcher, Hyprland-safe dropdowns/tooltips, full keyboard navigation, and live Omarchy theme syncing.
 
 ---
 
