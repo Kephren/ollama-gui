@@ -14,31 +14,29 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [«] API: [localhost:11434] [ Save API] [ Theme] [ Skills(2)]  Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s │
 ├─────────────────┬───────────────────────────────────────────────────────────────────────────────┤
-│ Sessions        │ Prompt                                                            Coding Chat │
+│ Sessions        │ Response                                Auto-compressed 6 msgs (72k → ~1.1k) │
 │ ┌─────────────┐ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
-│ │ Coding Chat │ │ │ Explain KV cache quantization and compare q8_0 vs q4_0                  │▲│ │
-│ │ ComfyUI     │ │ │                                                                         │█│ │
-│ │ Research    │ │ │                                                                         │▼│ │
-│ │ Scratch     │ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│ └─────────────┘ │ [ ] Raw [ ] Auto web search                [✓] Thinking [ Compact] [ Send] │
-│  [ ↑ ][ ↓ ][ ✎ ]│                                                                               │
-│  [ + ][ ❐ ][ − ]│ Response                                Auto-compressed 6 msgs (72k → ~1.1k) │
-│                 │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
-│                 │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
-│                 │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
-│                 │ │                                                                         │ │ │
-│                 │ │   Thinking…                                                             │ │ │
-│                 │ │   Compare memory per 1K tokens (~11.4 MiB vs ~5.7 MiB) and fit on 16GB  │ │ │
-│                 │ │                                                                         │ │ │
-│                 │ │ KV Cache Quantization                                                   │█│ │
-│                 │ │ Lowering KV precision cuts VRAM per token: q8_0 → q4_0 halves memory.   │ │ │
-│                 │ │                                                                         │ │ │
-│                 │ │  Type │ MiB / 1K tok │ Max 100% GPU Ctx (16GB)                          │ │ │
-│                 │ │ ──────┼──────────────┼─────────────────────────                         │ │ │
-│                 │ │  q8_0 │ ~11.4 MiB    │ ~88K tokens                                      │ │ │
-│                 │ │  q4_0 │ ~5.7 MiB     │ ~160K–180K tokens                                │▼│ │
-│                 │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│                 │ Done • 248 tok @ 42.3 tk/s • prompt: 1,420 tok (310 tk/s) • 6.2s              │
+│ │ Coding Chat │ │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
+│ │ ComfyUI     │ │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
+│ │ Research    │ │ │                                                                         │ │ │
+│ │ Scratch     │ │ │   Thinking…                                                             │ │ │
+│ │             │ │ │   Compare memory per 1K tokens (~11.4 MiB vs ~5.7 MiB) and fit on 16GB  │ │ │
+│ │             │ │ │                                                                         │ │ │
+│ │             │ │ │ KV Cache Quantization                                                   │█│ │
+│ │             │ │ │ Lowering KV precision cuts VRAM per token: q8_0 → q4_0 halves memory.   │ │ │
+│ │             │ │ │                                                                         │ │ │
+│ │             │ │ │  Type │ MiB / 1K tok │ Max 100% GPU Ctx (16GB)                          │ │ │
+│ │             │ │ │ ──────┼──────────────┼─────────────────────────                         │ │ │
+│ │             │ │ │  q8_0 │ ~11.4 MiB    │ ~88K tokens                                      │ │ │
+│ │             │ │ │  q4_0 │ ~5.7 MiB     │ ~160K–180K tokens                                │▼│ │
+│ │             │ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
+│ │             │ │ ───────────────────────────────────────────────────────────────────────────── │
+│ │             │ │ Prompt                                                            Coding Chat │
+│ │             │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
+│ │             │ │ │ Ask a follow-up...                                                      │█│ │
+│ └─────────────┘ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
+│  [ ↑ ][ ↓ ][ ✎ ]│ [ ] Raw [ ] Auto web search                [✓] Thinking [ Compact] [ Send]  │
+│  [ + ][ ❐ ][ − ]│ Done • 248 tok @ 42.3 tk/s • prompt: 1,420 tok (310 tk/s) • 6.2s              │
 │                 │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
 └─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -49,18 +47,18 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [»] API: [localhost:11434] [ Save API] [ Theme] [ Skills(1)]  Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Prompt                                                                                  ComfyUI │
-│ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
-│ │                                                                                           │█│ │
-│ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
-│ [ ] Raw [ ] Auto web search                                      [✓] Thinking [ Compact] [ Stop] │
-│                                                                                                 │
 │ Response                                                                                        │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
 │ │                                                                                           │ │ │
 │ │ ┃ TIP: Keep Turbo LoRA at 0.8–0.9 and bump steps to 8 if outputs look overcooked.         │ │ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
+│ ─────────────────────────────────────────────────────────────────────────────────────────────── │
+│ Prompt                                                                                  ComfyUI │
+│ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
+│ │                                                                                           │█│ │
+│ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
+│ [ ] Raw [ ] Auto web search                                      [✓] Thinking [ Compact] [ Stop] │
 │ Generating with gemma4-26b-uncensored:latest...                                                 │
 │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘

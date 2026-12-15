@@ -1246,9 +1246,9 @@ class OllamaGUI(Window):
         self._pane_positions: dict[str, int] = {}
         self._sidebar_collapsed = False
         self._sidebar_width = 220
-        self._prompt_height = 220
+        self._prompt_height = 110
         self._applied_sidebar_w = 220
-        self._applied_prompt_h = 220
+        self._applied_prompt_h = 110
         self._last_body_w = 0
         self._last_body_h = 0
         self._place_cache: dict[object, tuple[int, int, int, int, str]] = {}
@@ -1257,7 +1257,7 @@ class OllamaGUI(Window):
         self._h_drag_start_x = 0
         self._h_drag_start_w = 220
         self._v_drag_start_y = 0
-        self._v_drag_start_h = 220
+        self._v_drag_start_h = 110
         self._save_config_after_id: str | None = None
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
@@ -1909,8 +1909,8 @@ class OllamaGUI(Window):
         # Resolve saved split sizes up front so initial paint has zero delayed jump.
         saved_sidebar = self._pane_positions.get("sidebar")
         self._sidebar_width = max(110, int(saved_sidebar)) if isinstance(saved_sidebar, int) else 220
-        saved_prompt = self._pane_positions.get("prompt_height")
-        self._prompt_height = max(110, int(saved_prompt)) if isinstance(saved_prompt, int) else 220
+        saved_prompt = self._pane_positions.get("bottom_prompt_height")
+        self._prompt_height = max(72, int(saved_prompt)) if isinstance(saved_prompt, int) else 110
         self._applied_sidebar_w = 0 if self._sidebar_collapsed else self._sidebar_width
         self._applied_prompt_h = self._prompt_height
 
@@ -2508,35 +2508,7 @@ class OllamaGUI(Window):
             self._place_if_changed(self.h_sash, sw, 0, 7, h)
             self._sidebar_placed = True
 
-        # Vertical split: Prompt on top, sash, then Controls + Response + Status + Model bar
-        bottom_fixed = ctrl_h + 10 + o_hdr_h + 8 + status_h + 8 + model_h + 4
-        min_bottom_h = max(220, bottom_fixed + 60)
-        max_ph = max(110, h - 7 - min_bottom_h)
-        ph = max(110, min(max_ph, self._prompt_height))
-        self._applied_prompt_h = ph
-
-        # Prompt section (right edge of prompt_text & prompt_scroll stays locked at W - 15)
-        p_hdr_y = 4
-        text_left = chat_x + 17
-        scroll_x = w - 15 - sb_w
-        text_w = max(80, scroll_x - text_left)
-        p_text_y = p_hdr_y + p_hdr_h + 4
-        p_text_h = max(32, ph - p_text_y - 8)
-
-        self._place_if_changed(self.prompt_title_lbl, chat_x + 9, p_hdr_y)
-        self._place_if_changed(self.prompt_session_label, w - 15, p_hdr_y, anchor="ne")
-        self._place_if_changed(self.prompt_text, text_left, p_text_y, text_w, p_text_h)
-        self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
-
-        # Vertical sash
-        self._place_if_changed(self.v_sash, chat_x, ph, chat_w, 7)
-
-        # Controls bar (right strip locked to W - 15, matching scrollbar right edge)
-        ctrl_y = ph + 11
-        self._place_if_changed(self.controls_left, chat_x, ctrl_y, height=ctrl_h)
-        self._place_if_changed(self.controls_right, w - 15, ctrl_y, height=ctrl_h, anchor="ne")
-
-        # Bottom bars anchored to bottom edge
+        # Fixed bottom bars anchored to bottom edge: Model bar -> Status -> Controls bar
         model_y = h - model_h
         mr_w = min(model_right_w, max(0, chat_w - preload_w - 80))
         combo_x = chat_x + preload_w + 6
@@ -2548,10 +2520,39 @@ class OllamaGUI(Window):
         status_y = model_y - 6 - status_h
         self._place_if_changed(self.status_label, chat_x, status_y, chat_w, status_h)
 
-        # Response section fills remaining height between controls and status
-        o_hdr_y = ctrl_y + ctrl_h + 10
+        ctrl_y = status_y - 6 - ctrl_h
+        self._place_if_changed(self.controls_left, chat_x, ctrl_y, height=ctrl_h)
+        self._place_if_changed(self.controls_right, w - 15, ctrl_y, height=ctrl_h, anchor="ne")
+
+        # Vertical split: large Response canvas on top, sash, compact Prompt composer above controls
+        text_left = chat_x + 17
+        scroll_x = w - 15 - sb_w
+        text_w = max(80, scroll_x - text_left)
+
+        prompt_bottom = ctrl_y - 6
+        min_resp_h = max(140, o_hdr_h + 100)
+        max_ph = max(72, prompt_bottom - 7 - min_resp_h)
+        ph = max(72, min(max_ph, self._prompt_height))
+        self._applied_prompt_h = ph
+
+        prompt_top = prompt_bottom - ph
+        p_hdr_y = prompt_top + 4
+        p_text_y = p_hdr_y + p_hdr_h + 4
+        p_text_h = max(28, prompt_bottom - p_text_y)
+
+        self._place_if_changed(self.prompt_title_lbl, chat_x + 9, p_hdr_y)
+        self._place_if_changed(self.prompt_session_label, w - 15, p_hdr_y, anchor="ne")
+        self._place_if_changed(self.prompt_text, text_left, p_text_y, text_w, p_text_h)
+        self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
+
+        # Vertical sash between Response (top) and Prompt (bottom)
+        sash_y = prompt_top - 7
+        self._place_if_changed(self.v_sash, chat_x, sash_y, chat_w, 7)
+
+        # Response section fills the entire top area above the sash
+        o_hdr_y = 4
         o_text_y = o_hdr_y + o_hdr_h + 4
-        o_text_h = max(40, status_y - 6 - o_text_y)
+        o_text_h = max(40, (sash_y - 6) - o_text_y)
 
         self._place_if_changed(self.output_title_lbl, chat_x + 9, o_hdr_y)
         self._place_if_changed(self.compress_label, w - 15, o_hdr_y, anchor="ne")
@@ -2576,7 +2577,7 @@ class OllamaGUI(Window):
                 self._h_drag_start_w = max(110, self._applied_sidebar_w or self._sidebar_width)
             else:
                 self._v_drag_start_y = e.y_root
-                self._v_drag_start_h = max(110, self._applied_prompt_h or self._prompt_height)
+                self._v_drag_start_h = max(72, self._applied_prompt_h or self._prompt_height)
             return "break"
 
         def _on_motion(e: tk.Event) -> str:
@@ -2591,8 +2592,9 @@ class OllamaGUI(Window):
                     self._layout_body()
             else:
                 avail_h = self.body_host.winfo_height()
-                max_h = max(110, avail_h - 227)
-                new_h = max(110, min(max_h, self._v_drag_start_h + (e.y_root - self._v_drag_start_y)))
+                max_h = max(72, avail_h - 240)
+                # Prompt is below the sash: dragging UP (negative delta) grows Prompt
+                new_h = max(72, min(max_h, self._v_drag_start_h - (e.y_root - self._v_drag_start_y)))
                 if new_h != self._applied_prompt_h:
                     self._prompt_height = new_h
                     self._layout_body()
@@ -2653,8 +2655,8 @@ class OllamaGUI(Window):
     def _capture_pane_positions(self) -> None:
         if self._sidebar_width >= 110:
             self._pane_positions["sidebar"] = int(self._sidebar_width)
-        if self._prompt_height >= 110:
-            self._pane_positions["prompt_height"] = int(self._prompt_height)
+        if self._prompt_height >= 72:
+            self._pane_positions["bottom_prompt_height"] = int(self._prompt_height)
 
     def _save_pane_positions(self) -> None:
         self._capture_pane_positions()
