@@ -494,7 +494,7 @@ class ThemedDropdown(tk.Frame):
         min_popup_width: int = 0,
     ) -> None:
         self._theme = dict(theme or DEFAULT_THEME)
-        self._computed = dict(computed or {"accent_fg": "#121212", "border_subtle": "#555555"})
+        self._computed = dict(computed or {"accent_fg": "#121212", "dark_fg": "#111111", "border_subtle": "#555555"})
         self._font = font
         self._readonly = readonly
         self._var = textvariable
@@ -520,6 +520,7 @@ class ThemedDropdown(tk.Frame):
             bd=0,
         )
 
+        select_fg = self._computed.get("dark_fg", self._computed.get("accent_fg", "#111111"))
         entry_state = "readonly" if readonly else "normal"
         self.entry = tk.Entry(
             self,
@@ -535,7 +536,7 @@ class ThemedDropdown(tk.Frame):
             readonlybackground=panel,
             insertbackground=accent,
             selectbackground=accent,
-            selectforeground=self._computed["accent_fg"],
+            selectforeground=select_fg,
             cursor="hand2" if readonly else "xterm",
         )
         self.entry.pack(side="left", fill="both", expand=True, padx=(6, 2), pady=4)
@@ -593,7 +594,7 @@ class ThemedDropdown(tk.Frame):
         accent = self._theme["accent"]
         muted = self._theme["muted"]
         border = self._computed["border_subtle"]
-        accent_fg = self._computed["accent_fg"]
+        select_fg = self._computed.get("dark_fg", self._computed.get("accent_fg", "#111111"))
 
         self.configure(bg=panel, highlightbackground=border, highlightcolor=accent)
         self.entry.configure(
@@ -603,7 +604,7 @@ class ThemedDropdown(tk.Frame):
             readonlybackground=panel,
             insertbackground=accent,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=select_fg,
         )
         self.arrow.configure(font=font, bg=panel, fg=muted)
         if self._popup is not None and self._listbox is not None:
@@ -613,8 +614,9 @@ class ThemedDropdown(tk.Frame):
                 bg=panel,
                 fg=text,
                 selectbackground=accent,
-                selectforeground=accent_fg,
+                selectforeground=select_fg,
             )
+            self._apply_listbox_item_colors()
 
     def focus_input(self, open_list: bool = False) -> None:
         self.entry.focus_set()
@@ -653,6 +655,19 @@ class ThemedDropdown(tk.Frame):
         if callable(self._on_commit):
             self._on_commit(from_enter=False)
 
+    def _apply_listbox_item_colors(self) -> None:
+        lb = self._listbox
+        if lb is None:
+            return
+        select_fg = self._computed.get("dark_fg", self._computed.get("accent_fg", "#111111"))
+        warn = self._computed.get("warn", "#e5c07b")
+        text = self._theme["text"]
+        for i, item in enumerate(self._values):
+            if item.startswith("\uf023  "):
+                lb.itemconfig(i, fg=warn, selectforeground=select_fg)
+            else:
+                lb.itemconfig(i, fg=text, selectforeground=select_fg)
+
     def _populate_listbox(self) -> None:
         lb = self._listbox
         if lb is None:
@@ -660,6 +675,7 @@ class ThemedDropdown(tk.Frame):
         lb.delete(0, "end")
         for item in self._values:
             lb.insert("end", item)
+        self._apply_listbox_item_colors()
         cur = self._var.get()
         idx = 0
         if cur in self._values:
@@ -686,7 +702,7 @@ class ThemedDropdown(tk.Frame):
         panel = self._theme["panel"]
         text = self._theme["text"]
         accent = self._theme["accent"]
-        accent_fg = self._computed["accent_fg"]
+        select_fg = self._computed.get("dark_fg", self._computed.get("accent_fg", "#111111"))
 
         popup = tk.Frame(top, bg=accent, bd=1)
         inner = tk.Frame(popup, bg=panel, bd=0)
@@ -699,7 +715,7 @@ class ThemedDropdown(tk.Frame):
             bg=panel,
             fg=text,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=select_fg,
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -1412,6 +1428,8 @@ class OllamaGUI(Window):
         self._v_drag_start_y = 0
         self._v_drag_start_h = 180
         self._save_config_after_id: str | None = None
+        self._pending_save_status: str | None = None
+        self._pending_api_saved: bool = False
         self._model_serving_ctx: int = 0
         self._model_max_ctx: int = 0
         self._model_supports_thinking: bool = False
@@ -2342,6 +2360,7 @@ class OllamaGUI(Window):
             self.prompt_toggles,
             text="\uf0ac  Search",
             variable=self.auto_search_var,
+            command=self._on_search_toggled,
             style=self._toggle_style,
             cursor="hand2",
         )
@@ -2717,8 +2736,12 @@ class OllamaGUI(Window):
             self._font_size = clamped
             self._apply_theme_live()
             self._save_config()
-        self.status_var.set(f"Font size: {self._font_size}pt")
+        self.status_var.set(f"Font size: {self._font_size}pt — saved")
         return "break"
+
+    def _on_search_toggled(self) -> None:
+        state = "enabled" if self.auto_search_var.get() else "disabled"
+        self.status_var.set(f"Auto web search {state}")
 
     def _on_formatted_mode_changed(self) -> None:
         self._schedule_render(immediate=True)
@@ -2906,7 +2929,7 @@ class OllamaGUI(Window):
                 self._dragging_sash = None
                 line.configure(bg=self._computed_colors["sash"])
                 self._capture_pane_positions()
-                self._schedule_save_config()
+                self._schedule_save_config("Layout saved")
             return "break"
 
         def _on_double_click(_e: tk.Event) -> str:
@@ -2914,7 +2937,7 @@ class OllamaGUI(Window):
                 self._prompt_height = None
                 self._pane_positions.pop("composer_height", None)
                 self._layout_body()
-                self._schedule_save_config()
+                self._schedule_save_config("Prompt height reset — saved")
             return "break"
 
         for w in (sash, line):
@@ -2936,7 +2959,9 @@ class OllamaGUI(Window):
         self._hide_tooltip()
         self._layout_body()
 
-    def _schedule_save_config(self) -> None:
+    def _schedule_save_config(self, status_msg: str | None = None) -> None:
+        if status_msg is not None:
+            self._pending_save_status = status_msg
         if self._save_config_after_id is not None:
             try:
                 self.after_cancel(self._save_config_after_id)
@@ -2944,7 +2969,11 @@ class OllamaGUI(Window):
                 pass
         def _flush() -> None:
             self._save_config_after_id = None
+            msg = self._pending_save_status
+            self._pending_save_status = None
             self._save_config()
+            if msg and not self._busy:
+                self.status_var.set(msg)
         self._save_config_after_id = self.after(180, _flush)
 
     def _toggle_sidebar(self) -> str:
@@ -2959,7 +2988,8 @@ class OllamaGUI(Window):
             self._sidebar_collapsed = True
             self.sidebar_toggle_btn.configure(text="»")
         self._layout_body()
-        self._schedule_save_config()
+        msg = "Sessions sidebar hidden — saved" if self._sidebar_collapsed else "Sessions sidebar shown — saved"
+        self._schedule_save_config(msg)
         return "break"
 
     def _capture_pane_positions(self) -> None:
@@ -3118,11 +3148,14 @@ class OllamaGUI(Window):
         self._models_req_id += 1
         req_id = self._models_req_id
         api_base = self.api_base
-        self.status_var.set(f"Loading models from {api_base}...")
+        if self._pending_api_saved:
+            self.status_var.set(f"API saved ({api_base}) — loading models...")
+        else:
+            self.status_var.set(f"Loading models from {api_base}...")
         threading.Thread(target=self._fetch_models_thread, args=(api_base, req_id), daemon=True).start()
 
     def _on_preload_model(self) -> None:
-        self._on_ctx_changed()
+        self._on_ctx_changed(announce=False)
         if self._busy:
             self.status_var.set("Busy — wait for current request to finish")
             return
@@ -3220,12 +3253,16 @@ class OllamaGUI(Window):
                 err = str(payload.get("error", "")).strip()
                 err_short = (err[:90] + "…") if len(err) > 90 else err
                 suffix = f" ({err_short})" if err_short else ""
-                self.status_var.set(f"Could not load models from {req_api}{suffix}")
+                api_prefix = "API saved — could" if self._pending_api_saved else "Could"
+                self._pending_api_saved = False
+                self.status_var.set(f"{api_prefix} not load models from {req_api}{suffix}")
                 return
             models = list(payload.get("models", []))
         else:
             models = list(payload) if isinstance(payload, list) else []
 
+        was_api_saved = self._pending_api_saved
+        self._pending_api_saved = False
         self._available_models = list(models)
         if not models:
             self.model_var.set("")
@@ -3235,7 +3272,8 @@ class OllamaGUI(Window):
             self._model_default_temp = None
             self._model_default_rep = None
             self._update_ctx_display()
-            self.status_var.set(f"Loaded 0 models from {self.api_base}")
+            prefix = f"API saved ({self.api_base}) — loaded" if was_api_saved else "Loaded"
+            self.status_var.set(f"{prefix} 0 models from {self.api_base}")
             return
 
         self.model_combo.set_values(models)
@@ -3253,7 +3291,10 @@ class OllamaGUI(Window):
             api_entry["_selected_model"] = chosen
             api_entry.setdefault("models", {})
             self._apply_model_settings(session, self.api_base, chosen)
-        self.status_var.set(f"Loaded {len(models)} models")
+        if was_api_saved:
+            self.status_var.set(f"API saved ({self.api_base}) — loaded {len(models)} models")
+        else:
+            self.status_var.set(f"Loaded {len(models)} models")
         self._fetch_model_info(chosen)
 
     def _on_model_selected(self, _value: str = "") -> None:
@@ -3274,6 +3315,7 @@ class OllamaGUI(Window):
                 self._apply_model_settings(session, self.api_base, model)
                 self._dirty_sessions.add(session)
                 self._save_config()
+                self.status_var.set(f"Model set to {model} — saved")
             self._fetch_model_info(model)
         self.prompt_text.focus_set()
 
@@ -3425,7 +3467,8 @@ class OllamaGUI(Window):
             return self._ctx_override
         return self._model_serving_ctx
 
-    def _on_ctx_changed(self, return_focus: bool = False) -> None:
+    def _on_ctx_changed(self, return_focus: bool = False, announce: bool = True) -> None:
+        old_val = self._ctx_override
         raw = self.ctx_var.get().strip()
         auto_label = self._auto_ctx_label()
         if self._is_auto_value(raw):
@@ -3449,10 +3492,14 @@ class OllamaGUI(Window):
         self._store_current_model_settings()
         self._update_ctx_display()
         self._save_config()
+        if announce and (self._ctx_override != old_val or return_focus):
+            disp = f"Auto ({auto_label})" if self._ctx_override is None else f"{self._ctx_override:,}"
+            self.status_var.set(f"Context set to {disp} — saved")
         if return_focus:
             self.prompt_text.focus_set()
 
-    def _on_temp_changed(self, return_focus: bool = False) -> None:
+    def _on_temp_changed(self, return_focus: bool = False, announce: bool = True) -> None:
+        old_val = self._temp_override
         raw = self.temp_var.get().strip()
         auto_label = self._auto_temp_label()
         if self._is_auto_value(raw):
@@ -3467,10 +3514,14 @@ class OllamaGUI(Window):
                 self.temp_var.set(auto_label if self._temp_override is None else f"{self._temp_override:g}")
         self._store_current_model_settings()
         self._save_config()
+        if announce and (self._temp_override != old_val or return_focus):
+            disp = f"Auto ({auto_label})" if self._temp_override is None else f"{self._temp_override:g}"
+            self.status_var.set(f"Temperature set to {disp} — saved")
         if return_focus:
             self.prompt_text.focus_set()
 
-    def _on_rep_changed(self, return_focus: bool = False) -> None:
+    def _on_rep_changed(self, return_focus: bool = False, announce: bool = True) -> None:
+        old_val = self._repeat_penalty_override
         raw = self.rep_var.get().strip()
         auto_label = self._auto_rep_label()
         if self._is_auto_value(raw):
@@ -3487,6 +3538,9 @@ class OllamaGUI(Window):
                 )
         self._store_current_model_settings()
         self._save_config()
+        if announce and (self._repeat_penalty_override != old_val or return_focus):
+            disp = f"Auto ({auto_label})" if self._repeat_penalty_override is None else f"{self._repeat_penalty_override:g}"
+            self.status_var.set(f"Repeat penalty set to {disp} — saved")
         if return_focus:
             self.prompt_text.focus_set()
 
@@ -3497,7 +3551,7 @@ class OllamaGUI(Window):
         self._store_current_model_settings()
         self._update_ctx_display()
         self._save_config()
-        self.status_var.set(f"Context reset to Auto ({auto_label})")
+        self.status_var.set(f"Context reset to Auto ({auto_label}) — saved")
         self.prompt_text.focus_set()
 
     def _reset_temp_to_auto(self) -> None:
@@ -3506,7 +3560,7 @@ class OllamaGUI(Window):
         self.temp_var.set(auto_label)
         self._store_current_model_settings()
         self._save_config()
-        self.status_var.set(f"Temperature reset to Auto ({auto_label})")
+        self.status_var.set(f"Temperature reset to Auto ({auto_label}) — saved")
         self.prompt_text.focus_set()
 
     def _reset_rep_to_auto(self) -> None:
@@ -3515,12 +3569,14 @@ class OllamaGUI(Window):
         self.rep_var.set(auto_label)
         self._store_current_model_settings()
         self._save_config()
-        self.status_var.set(f"Repeat penalty reset to Auto ({auto_label})")
+        self.status_var.set(f"Repeat penalty reset to Auto ({auto_label}) — saved")
         self.prompt_text.focus_set()
 
     def _on_thinking_toggled(self) -> None:
         self._store_current_model_settings()
         self._save_config()
+        state = "enabled" if self.thinking_var.get() else "disabled"
+        self.status_var.set(f"Thinking {state} — saved")
 
     def _set_busy_ui(self, busy: bool) -> None:
         self._busy = busy
@@ -3611,9 +3667,9 @@ class OllamaGUI(Window):
 
     def _on_generate(self) -> None:
         ThemedDropdown.close_any()
-        self._on_ctx_changed()
-        self._on_temp_changed()
-        self._on_rep_changed()
+        self._on_ctx_changed(announce=False)
+        self._on_temp_changed(announce=False)
+        self._on_rep_changed(announce=False)
         if self._busy:
             self.status_var.set("Busy — click Stop (Ctrl+.) to cancel")
             return
@@ -5396,6 +5452,7 @@ class OllamaGUI(Window):
 
     def _switch_to_session(self, target: str, forced: bool = False) -> None:
         """Reload target from disk, claim it in presence, render, and highlight."""
+        prev_api = self.api_base
         self._reload_session_from_disk(target)
         self._claim_session(target)
         self.session_var.set(target)
@@ -5406,6 +5463,8 @@ class OllamaGUI(Window):
             pids = ", ".join(str(p) for p in self._remote_locks.get(target, []))
             suffix = f" (also open in PID {pids})" if pids else ""
             self.status_var.set(f"\uf09c  Forced open '{target}'{suffix}")
+        elif self.api_base == prev_api and not self._busy:
+            self.status_var.set(f"Switched to '{target}' — saved")
 
     def _on_session_selected(self, _: object) -> None:
         if self._reordering:
@@ -5442,9 +5501,9 @@ class OllamaGUI(Window):
         if save:
             self._save_config()
             if to_idx == 0:
-                self.status_var.set(f"Default session set to '{moved_name}'")
+                self.status_var.set(f"Default session set to '{moved_name}' — saved")
             else:
-                self.status_var.set(f"Moved '{moved_name}'")
+                self.status_var.set(f"Moved '{moved_name}' — saved")
         return True
 
     def _move_selected_session(self, delta: int) -> str:
@@ -5490,9 +5549,9 @@ class OllamaGUI(Window):
             self._save_config()
             name = self.session_var.get()
             if self._drag_start_idx == 0:
-                self.status_var.set(f"Default session set to '{name}'")
+                self.status_var.set(f"Default session set to '{name}' — saved")
             else:
-                self.status_var.set(f"Moved '{name}'")
+                self.status_var.set(f"Moved '{name}' — saved")
         self._drag_start_idx = None
         self._drag_changed = False
 
@@ -5582,6 +5641,7 @@ class OllamaGUI(Window):
         self.session_var.set(name)
         self._populate_sessions()
         self._save_config()
+        self.status_var.set(f"Created session '{name}' — saved")
 
     def _unique_copy_name(self, source: str) -> str:
         default_name = f"{source} (copy)"
@@ -5642,11 +5702,11 @@ class OllamaGUI(Window):
             fork_model = self.session_models.get(new_name, self.model_var.get().strip())
             if len(fork_history) >= 2 and fork_model and not self._busy:
                 self._start_background_compact(new_name, fork_model, fork_history, reason="fork")
-                self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}' — compressing context...")
+                self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}' (saved) — compressing context...")
             else:
-                self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}'")
+                self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}' — saved")
         else:
-            self.status_var.set(f"\uf06c  Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
+            self.status_var.set(f"\uf06c  Fresh copy '{new_name}' created — saved")
 
     def _open_locked_session_dialog(self, target_session: str, on_startup: bool = False) -> None:
         """Decision modal when a session is already open in another live ollama-gui window."""
@@ -6107,7 +6167,7 @@ class OllamaGUI(Window):
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
-        self.status_var.set(f"Renamed '{current}' → '{new_name}'")
+        self.status_var.set(f"Renamed '{current}' → '{new_name}' — saved")
         return "break"
 
     def _delete_session(self) -> None:
@@ -6187,14 +6247,14 @@ class OllamaGUI(Window):
                 self.session_var.set("")
                 self._populate_sessions()
                 self._save_config()
-                self.status_var.set(f"\uf1f8  Deleted '{name}'")
+                self.status_var.set(f"\uf1f8  Deleted '{name}' — saved")
                 self.after_idle(lambda: self._open_locked_session_dialog(nxt, on_startup=False))
             else:
                 self._claim_session(nxt)
                 self.session_var.set(nxt)
                 self._populate_sessions()
                 self._save_config()
-                self.status_var.set(f"\uf1f8  Deleted '{name}'")
+                self.status_var.set(f"\uf1f8  Deleted '{name}' — saved")
 
         btn_row = tk.Frame(win, bg=bg)
         btn_row.pack(fill="x", padx=16, pady=(2, 14))
@@ -6274,10 +6334,11 @@ class OllamaGUI(Window):
             self._store_current_model_settings()
         self._save_config()
         if changed or not self._available_models:
+            self._pending_api_saved = True
             self._refresh_models()
             self._trigger_ps_poll()
         else:
-            label = f"API saved for '{session}': {self.api_base}" if session else f"API set to {self.api_base}"
+            label = f"API saved for '{session}': {self.api_base}" if session else f"API saved: {self.api_base}"
             self.status_var.set(label)
 
     def _apply_theme_live(self) -> None:
@@ -6446,6 +6507,7 @@ class OllamaGUI(Window):
             self._update_skills_button()
             self._save_config()
             _refresh_summary()
+            self.status_var.set(f"Skills updated ({len(selected)} active) — saved")
 
         def _refresh_summary() -> None:
             selected = self.session_skills.get(session, [])
@@ -6575,7 +6637,7 @@ class OllamaGUI(Window):
             self._update_skills_button()
             self._save_config()
             _rebuild_rows()
-            self.status_var.set(f"Attached skill: {Path(np).name}")
+            self.status_var.set(f"Attached skill '{Path(np).name}' — saved")
 
         def _new_skill() -> None:
             raw_name = simpledialog.askstring(
@@ -6610,13 +6672,14 @@ class OllamaGUI(Window):
             self._update_skills_button()
             self._save_config()
             _rebuild_rows()
-            self.status_var.set(f"Created & attached {skill_file}")
+            self.status_var.set(f"Created & attached '{skill_file.name}' — saved")
 
         def _clear_all() -> None:
             self.session_skills[session] = []
             self._update_skills_button()
             self._save_config()
             _rebuild_rows()
+            self.status_var.set("Cleared all skills — saved")
 
         _rebuild_rows()
 
@@ -6739,7 +6802,7 @@ class OllamaGUI(Window):
                 refresh_swatches()
                 self._omarchy_generation = _read_omarchy_generation()
                 preview_working(disable_auto_sync=False)
-                self.status_var.set(f"Applied Omarchy theme: {latest[0] if latest else om_name}")
+                self.status_var.set(f"Applied Omarchy theme '{latest[0] if latest else om_name}' — saved")
 
             def on_toggle_follow() -> None:
                 self._follow_omarchy_theme = follow_var.get()
@@ -6747,6 +6810,7 @@ class OllamaGUI(Window):
                     sync_current_omarchy()
                 else:
                     self._save_config()
+                    self.status_var.set("Omarchy auto-sync disabled — saved")
 
             tk.Button(
                 om_row,
@@ -6790,7 +6854,7 @@ class OllamaGUI(Window):
                     working.update(omarchy_themes[chosen])
                     refresh_swatches()
                     preview_working(disable_auto_sync=True)
-                    self.status_var.set(f"Theme: {chosen}")
+                    self.status_var.set(f"Theme '{chosen}' — saved")
 
             om_dd = ThemedDropdown(
                 pickers,
@@ -6817,7 +6881,7 @@ class OllamaGUI(Window):
                 working.update(BUILTIN_THEMES[chosen])
                 refresh_swatches()
                 preview_working(disable_auto_sync=True)
-                self.status_var.set(f"Theme: {chosen}")
+                self.status_var.set(f"Theme '{chosen}' — saved")
 
         bi_dd = ThemedDropdown(
             pickers,
@@ -6852,13 +6916,14 @@ class OllamaGUI(Window):
             swatches[key] = swatch
             hex_labels[key] = hex_lbl
 
-            def pick(k=key, sw=swatch, hl=hex_lbl, w=working):
+            def pick(k=key, lbl=label, sw=swatch, hl=hex_lbl, w=working):
                 result = colorchooser.askcolor(color=w[k], title=f"Choose {k}", parent=win)
                 if result and result[1]:
                     w[k] = result[1]
                     sw.configure(bg=result[1])
                     hl.configure(text=result[1])
                     preview_working(disable_auto_sync=True)
+                    self.status_var.set(f"Theme color ({lbl}) updated — saved")
 
             swatch.bind("<Button-1>", lambda e, fn=pick: fn())
             hex_lbl.bind("<Button-1>", lambda e, fn=pick: fn())
@@ -6870,6 +6935,7 @@ class OllamaGUI(Window):
             self._apply_theme_live()
             self._save_config()
             win.configure(bg=self._theme["bg"])
+            self.status_var.set("Theme & font settings — saved")
 
         def reset_defaults() -> None:
             latest = _load_omarchy_current_theme()
@@ -6878,6 +6944,7 @@ class OllamaGUI(Window):
             refresh_swatches()
             self._font_size = DEFAULT_FONT_SIZE
             preview_working(disable_auto_sync=False)
+            self.status_var.set("Theme & font reset to defaults — saved")
 
         btn_row = tk.Frame(win, bg=self._theme["bg"])
         btn_row.pack(padx=16, pady=(8, 14))
