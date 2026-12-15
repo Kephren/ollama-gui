@@ -1500,6 +1500,8 @@ class OllamaGUI(Window):
         self._active_tooltip: tk.Label | None = None
         self._selecting_output = False
         self._render_deferred = False
+        self._output_autoscroll = True
+        self._scroll_btn_visible = False
         self._link_counter = 0
         self._reordering = False
         self._drag_start_idx: int | None = None
@@ -2396,14 +2398,34 @@ class OllamaGUI(Window):
             highlightcolor=accent,
             padx=6,
             pady=4,
-            yscrollcommand=self.output_scroll.set,
+            yscrollcommand=self._on_output_yscroll,
             font=self._fonts["ui"],
         )
-        self.output_scroll.configure(command=self.output_text.yview)
+        self.output_scroll.configure(command=self._on_output_scrollbar_cmd)
         self.output_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=True), add="+")
         self.output_text.bind(
             "<ButtonRelease-1>", lambda _e: self._on_text_release(self.output_text, is_output=True), add="+"
         )
+        self.output_text.bind("<Button-4>", lambda _e: self._on_output_user_scroll(-1), add="+")
+        self.output_text.bind("<Button-5>", lambda _e: self._on_output_user_scroll(1), add="+")
+        self.output_text.bind(
+            "<MouseWheel>",
+            lambda e: self._on_output_user_scroll(-1 if getattr(e, "delta", 0) > 0 else 1),
+            add="+",
+        )
+        for seq in ("<Prior>", "<Up>", "<Home>"):
+            self.output_text.bind(seq, lambda _e: self._on_output_user_scroll(-1), add="+")
+        for seq in ("<Next>", "<Down>", "<End>"):
+            self.output_text.bind(seq, lambda _e: self._on_output_user_scroll(1), add="+")
+        self.scroll_bottom_btn = ttk.Button(
+            self.output_text,
+            text="\uf063",
+            command=self._scroll_output_to_bottom,
+            style="SymbolOutline.TButton",
+            width=2,
+            cursor="hand2",
+        )
+        self._attach_tooltip(self.scroll_bottom_btn, "Jump to newest message & resume auto-scroll")
         self._configure_markdown_tags()
 
         # Vertical sash between Response (top) and Prompt (bottom)
@@ -3847,6 +3869,8 @@ class OllamaGUI(Window):
 
         self._cancel_event.clear()
         self._active_resp = None
+        self._output_autoscroll = True
+        self._update_scroll_bottom_btn(1.0)
         self._set_busy_ui(True)
         self._just_compressed = False
         self._last_turn_had_metrics = False
@@ -4877,11 +4901,70 @@ class OllamaGUI(Window):
 
             i += 1
 
+    def _on_output_yscroll(self, first: str, last: str) -> None:
+        self.output_scroll.set(first, last)
+        try:
+            last_f = float(last)
+        except Exception:
+            last_f = 1.0
+        self._update_scroll_bottom_btn(last_f)
+
+    def _on_output_scrollbar_cmd(self, *args: object) -> None:
+        self.output_text.yview(*args)
+        self._sync_output_autoscroll_from_user_scroll()
+
+    def _on_output_user_scroll(self, direction: int) -> None:
+        if direction < 0:
+            try:
+                first, last = self.output_text.yview()
+                if (last - first) < 0.999 or first > 0.0:
+                    self._output_autoscroll = False
+            except Exception:
+                pass
+        self.after_idle(self._sync_output_autoscroll_from_user_scroll)
+
+    def _sync_output_autoscroll_from_user_scroll(self) -> None:
+        try:
+            first, last = self.output_text.yview()
+        except Exception:
+            return
+        if last >= 0.999:
+            self._output_autoscroll = True
+        elif first > 0.0 or last < 0.999:
+            self._output_autoscroll = False
+        self._update_scroll_bottom_btn(last)
+
+    def _update_scroll_bottom_btn(self, last: float | None = None) -> None:
+        if not hasattr(self, "scroll_bottom_btn"):
+            return
+        if last is None:
+            try:
+                last = float(self.output_text.yview()[1])
+            except Exception:
+                last = 1.0
+        show = (not self._output_autoscroll) and (last < 0.999)
+        if show and not self._scroll_btn_visible:
+            self.scroll_bottom_btn.place(relx=1.0, rely=1.0, x=-4, y=-4, anchor="se")
+            self.scroll_bottom_btn.lift()
+            self._scroll_btn_visible = True
+        elif not show and self._scroll_btn_visible:
+            self.scroll_bottom_btn.place_forget()
+            self._scroll_btn_visible = False
+
+    def _scroll_output_to_bottom(self, focus_prompt: bool = True) -> None:
+        self._output_autoscroll = True
+        self.output_text.yview_moveto(1.0)
+        self.output_text.see("end")
+        self._update_scroll_bottom_btn(1.0)
+        if focus_prompt:
+            self.prompt_text.focus_set()
+
     def _render_markdown(self, raw_text: str, scroll_to_end: bool = False) -> None:
         t = self.output_text
-        # Remember scroll position before re-rendering
-        at_bottom = scroll_to_end or (t.yview()[1] >= 0.96)
-        saved_top = t.yview()[0]
+        if scroll_to_end:
+            self._output_autoscroll = True
+        at_bottom = self._output_autoscroll
+        saved_index = t.index("@0,0")
 
         t.configure(state="normal")
         # Clean up dynamic link tags from prior render
@@ -4894,16 +4977,19 @@ class OllamaGUI(Window):
         content = raw_text.lstrip("\n")
         if not content:
             t.configure(state="disabled")
+            self._update_scroll_bottom_btn(1.0)
             return
 
         if not self.formatted_mode_var.get():
             t.insert("1.0", content, ("md_raw",))
             t.tag_raise("sel")
             if at_bottom:
+                t.yview_moveto(1.0)
                 t.see("end")
             else:
-                t.yview_moveto(saved_top)
+                t.yview(saved_index)
             t.configure(state="disabled")
+            self._update_scroll_bottom_btn()
             return
 
         segments = _split_transcript_segments(content)
@@ -4932,10 +5018,12 @@ class OllamaGUI(Window):
 
         t.tag_raise("sel")
         if at_bottom:
+            t.yview_moveto(1.0)
             t.see("end")
         else:
-            t.yview_moveto(saved_top)
+            t.yview(saved_index)
         t.configure(state="disabled")
+        self._update_scroll_bottom_btn()
 
     def _schedule_render(self, immediate: bool = False, scroll_to_end: bool = False) -> None:
         if self._selecting_output:
@@ -5712,9 +5800,9 @@ class OllamaGUI(Window):
 
     def _load_session_text(self, session_name: str) -> None:
         content = self.sessions.get(session_name, "").lstrip("\n")
+        self._output_autoscroll = True
         self._render_markdown(content, scroll_to_end=True)
-        self.output_text.see("end")
-        self.after_idle(lambda: self.output_text.yview_moveto(1.0))
+        self.after_idle(lambda: self._scroll_output_to_bottom(focus_prompt=False))
 
         target_api = self._session_api_base(session_name)
         api_changed = target_api != self.api_base
