@@ -4419,7 +4419,7 @@ class OllamaGUI(Window):
         self.status_var.set(f"\uf187  {prefix} {cnt} msgs ({tok_note})")
 
     def _execute_web_tool_call(self, fn_name: str, raw_args: object) -> tuple[str, str]:
-        """Execute web_search or web_fetch locally and return (tool_result_for_model, markdown_callout)."""
+        """Execute web search or page fetch locally (accepting common model tool/arg aliases)."""
         if isinstance(raw_args, str):
             try:
                 args = json.loads(raw_args)
@@ -4430,8 +4430,13 @@ class OllamaGUI(Window):
         else:
             args = {}
 
-        if fn_name == "web_search":
-            query = _build_search_query(str(args.get("query") or ""))
+        norm_fn = fn_name.strip().lower().replace("-", "_")
+        is_search = norm_fn in ("web_search", "search", "search_web", "internet_search", "ddg_search", "google_search")
+        is_fetch = norm_fn in ("web_fetch", "fetch", "fetch_url", "fetch_page", "open_url", "read_page", "read_url", "browse")
+
+        if is_search:
+            raw_q = args.get("query") or args.get("q") or args.get("search_query") or args.get("keywords") or ""
+            query = _build_search_query(str(raw_q))
             if not query:
                 return "Error: empty search query.", ""
             self._send_to_queue("status", f'\uf0ac  Searching "{query}"...')
@@ -4465,8 +4470,9 @@ class OllamaGUI(Window):
                 callout = f"> [!WARNING]\n> **Web search failed ({err_short})**.\n\n"
                 return f"Search failed ({err_short}). Answer from local knowledge.", callout
 
-        if fn_name == "web_fetch":
-            target_url = str(args.get("url") or "").strip()
+        if is_fetch:
+            raw_u = args.get("url") or args.get("link") or args.get("href") or args.get("uri") or ""
+            target_url = str(raw_u).strip()
             if not target_url:
                 return "Error: empty URL.", ""
             host = parse.urlparse(target_url).netloc or target_url[:40]
@@ -4616,13 +4622,13 @@ class OllamaGUI(Window):
             today = time.strftime("%Y-%m-%d")
             sys_parts.append(
                 f"[Online mode — Current date: {today}]\n"
-                "You have optional web_search(query) and web_fetch(url) tools. "
+                "You have optional live web search and webpage reading tools available. "
                 "Think first and answer directly from your own knowledge whenever possible "
                 "(do not search the web for coding, writing, math, explanations, or follow-ups on this conversation). "
-                "Only call web_search when the user asks for recent, live, or uncertain real-world facts, "
-                "and only call web_fetch when a search snippet lacks needed detail. "
-                "When using web results, synthesize clearly and cite sources with clickable Markdown [Title](url) links "
-                "using only exact URLs returned by the tools."
+                "Only search the web when the user asks for recent, live, or uncertain real-world facts, "
+                "and only open a webpage when a search snippet lacks needed detail. "
+                "Present your answer naturally without mentioning internal tool or function names, "
+                "and cite web sources with clickable Markdown [Title](url) links using only exact URLs returned."
             )
         if sys_parts:
             messages.append({"role": "system", "content": "\n\n---\n\n".join(sys_parts)})
