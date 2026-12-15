@@ -2028,6 +2028,9 @@ class OllamaGUI(Window):
             selectbackground=accent,
             selectforeground=accent_fg,
             relief="flat",
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
             yscrollcommand=self.prompt_scroll.set,
             font=self._fonts["mono"],
         )
@@ -2123,6 +2126,9 @@ class OllamaGUI(Window):
             selectbackground=accent,
             selectforeground=accent_fg,
             relief="flat",
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
             padx=6,
             pady=4,
             yscrollcommand=self.output_scroll.set,
@@ -4997,6 +5003,8 @@ class OllamaGUI(Window):
             insertbackground=accent,
             selectbackground=accent,
             selectforeground=accent_fg,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
             font=self._fonts["mono"],
         )
         self.output_text.configure(
@@ -5005,6 +5013,8 @@ class OllamaGUI(Window):
             insertbackground=accent,
             selectbackground=accent,
             selectforeground=accent_fg,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
             font=self._fonts["ui"],
         )
         self._configure_markdown_tags()
