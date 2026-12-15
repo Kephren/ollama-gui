@@ -2,6 +2,10 @@
   <img src="assets/ollama-gui.png" alt="ollama-gui" width="720" />
 </p>
 
+<div align="center">
+  <blockquote><em>"It really whips the Ollama's @$$!"</em></blockquote>
+</div>
+
 # ollama-gui
 
 **A mature, daily-driver native desktop workbench for local and remote [Ollama](https://ollama.com/) LLMs** — built in lightweight Python/Tkinter (`ttkbootstrap`) with zero Electron bloat and tuned specifically for **HiDPI Linux / Wayland / Hyprland / Omarchy** desktops.
