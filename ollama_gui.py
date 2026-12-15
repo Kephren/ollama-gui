@@ -2047,6 +2047,18 @@ class OllamaGUI(Window):
         self._attach_tooltip(self.formatted_cb, "Render formatted Markdown (turn off for raw text — Ctrl+Shift+R)")
 
         self.telemetry_frame = ttk.Frame(self.body_host)
+        self.compact_btn = ttk.Button(
+            self.telemetry_frame,
+            text="\uf187",
+            command=self._on_compact_now,
+            style="SymbolOutline.TButton",
+            width=3,
+        )
+        self.compact_btn.pack(side="left", padx=(0, 8))
+        self._attach_tooltip(
+            self.compact_btn,
+            f"Compact context now (auto-compress runs at {int(AUTO_COMPRESS_THRESHOLD * 100)}%)",
+        )
         self.ctx_label = ttk.Label(self.telemetry_frame, textvariable=self.ctx_label_var, style="Metric.TLabel")
         self.ctx_label.pack(side="left")
         self.ctx_bar = tk.Canvas(
@@ -2184,21 +2196,13 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
         self.prompt_text.focus_set()
 
-        # Stacked right-aligned action buttons below Prompt: Send (top) + Compact (bottom with status bar)
+        # Bottom row below Prompt: Universal status bar (left) + Send/Stop button (right)
         self.submit_btn = ttk.Button(
-            self.body_host, text="\uf1d8  Send", command=self._on_generate, style="Accent.TButton", width=10
+            self.body_host, text="\uf1d8  Send", command=self._on_generate, style="Accent.TButton", width=9
         )
         self._attach_tooltip(self.submit_btn, lambda: "Stop generation (Ctrl+.)" if self._busy else "Send prompt (Ctrl+Enter)")
 
-        self.compact_btn = ttk.Button(
-            self.body_host, text="\uf187  Compact", command=self._on_compact_now, style="TButton", width=10
-        )
-        self._attach_tooltip(
-            self.compact_btn,
-            f"Summarize older context now (auto-compress runs at {int(AUTO_COMPRESS_THRESHOLD * 100)}%)",
-        )
-
-        # Universal status & event message bar (shares bottom row with Compact)
+        # Universal status & event message bar (shares bottom row with Send)
         self.status_label = ttk.Label(
             self.body_host, textvariable=self.status_var, style="Status.TLabel", anchor="w", justify="left"
         )
@@ -2288,7 +2292,6 @@ class OllamaGUI(Window):
         self.telemetry_frame.lift()
         self.prompt_session_label.lift()
         self.submit_btn.lift()
-        self.compact_btn.lift()
         self.model_right.lift()
 
         self._populate_sessions()
@@ -2545,13 +2548,12 @@ class OllamaGUI(Window):
             self._place_cache.clear()
 
         sb_w = max(12, self.prompt_scroll.winfo_reqwidth())
-        o_hdr_h = max(24, self.formatted_cb.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
+        o_hdr_h = max(28, self.formatted_cb.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
         p_hdr_h = max(24, self.prompt_toggles.winfo_reqheight(), self.prompt_session_label.winfo_reqheight())
         send_h = max(28, self.submit_btn.winfo_reqheight())
-        compact_h = max(28, self.compact_btn.winfo_reqheight())
-        compact_w = max(90, self.compact_btn.winfo_reqwidth(), self.submit_btn.winfo_reqwidth())
+        send_w = max(84, self.submit_btn.winfo_reqwidth())
         status_h = max(20, self.status_label.winfo_reqheight())
-        bot_row_h = max(compact_h, status_h)
+        bot_row_h = max(send_h, status_h)
         preload_w = max(28, self.preload_btn.winfo_reqwidth())
         model_h = max(
             28,
@@ -2591,24 +2593,21 @@ class OllamaGUI(Window):
         self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
         self._place_if_changed(self.model_right, w, model_y, mr_w, model_h, anchor="ne")
 
-        # Bottom rows: Send button (right) above Universal Status (left) + Compact button (right)
+        # Bottom row: Universal Status (left) + Send/Stop button (right)
         text_left = chat_x + 17
         scroll_x = w - 15 - sb_w
         text_w = max(80, scroll_x - text_left)
 
         bot_row_y = h - bot_row_h
         status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
-        status_w = max(60, (w - 15 - compact_w - 10) - text_left)
+        status_w = max(60, (w - 15 - send_w - 10) - text_left)
         self._place_if_changed(self.status_label, text_left, status_y, status_w, status_h)
-        self._place_if_changed(self.compact_btn, w - 15, bot_row_y, compact_w, compact_h, anchor="ne")
+        self._place_if_changed(self.submit_btn, w - 15, bot_row_y, send_w, send_h, anchor="ne")
 
-        send_y = bot_row_y - 6 - send_h
-        self._place_if_changed(self.submit_btn, w - 15, send_y, compact_w, send_h, anchor="ne")
-
-        # Vertical split between Model bar and Send row: Response (top) | sash | 6-line Prompt (bottom)
+        # Vertical split between Model bar and bottom row: Response (top) | sash | 6-line Prompt (bottom)
         o_hdr_y = model_y + model_h + 8
         o_text_y = o_hdr_y + o_hdr_h + 4
-        prompt_bottom = send_y - 6
+        prompt_bottom = bot_row_y - 6
         min_resp_bottom = o_text_y + 80
         max_ph = max(72, prompt_bottom - 7 - 6 - min_resp_bottom)
         desired_ph = self._prompt_height if self._prompt_height is not None else self._default_prompt_height(p_hdr_h)

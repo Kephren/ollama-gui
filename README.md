@@ -15,7 +15,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ [«] API: [localhost:11434] [ Save API] [ Theme] [ Skills(2)]                                 │
 ├─────────────────┬───────────────────────────────────────────────────────────────────────────────┤
 │ Sessions        │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]    │
-│ ┌─────────────┐ │ [●] Formatted                       Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s  │
+│ ┌─────────────┐ │ [●] Formatted                  [] Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s  │
 │ │ Coding Chat │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ ComfyUI     │ │ │ [model: gemma4-26b-uncensored:latest]                                   │▲│ │
 │ │ Research    │ │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
@@ -36,8 +36,8 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ │             │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │             │ │ │ Ask a follow-up... (6 lines high by default)                            │█│ │
 │ └─────────────┘ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│  [ ↑ ][ ↓ ][ ✎ ]│                                                                   [  Send]   │
-│  [ + ][ ❐ ][ − ]│  Auto-compressed 6 msgs (72k → ~1.1k)                           [  Compact] │
+│  [ ↑ ][ ↓ ][ ✎ ]│  Auto-compressed 6 msgs (72k → ~1.1k)                               [  Send]  │
+│  [ + ][ ❐ ][ − ]│                                                                               │
 └─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -48,7 +48,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ [»] API: [localhost:11434] [ Save API] [ Theme] [ Skills(1)]                                 │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ [] [gemma4-26b-uncensored:latest ▾] ▤ [81,920 ▾] ° [0.8 ▾] ⇄ [1.15 ▾] [↻]                      │
-│ [●] Formatted                                         Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s  │
+│ [●] Formatted                                    [] Ctx: 9.8k/81.9k [██░] GPU 100% 39.8 tk/s  │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
 │ │                                                                                           │ │ │
@@ -59,8 +59,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
-│                                                                                     [  Stop]   │
-│ Generating with gemma4-26b-uncensored:latest...                                    [  Compact] │
+│ Generating with gemma4-26b-uncensored:latest...                                      [  Stop]  │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -102,7 +101,7 @@ Originally forked from [mehmetbayoglu/Ollama-gui](https://github.com/mehmetbayog
   - Triggers at **≥ 85% of active `num_ctx`** — both proactively before a large prompt crosses the threshold and automatically after a turn finishes.
   - Summarizes older turns (including rolling up prior summaries) via Ollama (`temperature=0.2`, `think=False`) while keeping the most recent user+assistant turn verbatim and leaving your full visible chat log untouched.
   - Reports live compression progress and summaries right in the universal green bottom status bar (e.g. ` Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
-- **On-demand ` Compact` button:** Stacked directly under ` Send` on the status bar row to compress older turns at any time.
+- **On-demand `` Compact button:** Icon button (`SymbolOutline.TButton`, matching Preload) placed right next to the `Ctx:` meter to compress older turns at any time.
 
 ### Loop Protection & Stream Control
 - **Transforming `Send` / `Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
