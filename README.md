@@ -3,7 +3,7 @@
 </p>
 
 <div align="center">
-  <blockquote><em>"It really whips the Ollama's @$$!"</em></blockquote>
+  <blockquote><em>It really whips the Ollama's @$$!</em></blockquote>
 </div>
 
 # ollama-gui
