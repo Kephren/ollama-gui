@@ -20,48 +20,27 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 
 ---
 
-## Virtual Screenshots
+## Screenshots
 
 ### Main Window
 
-```text
-┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [«] API: [http://localhost:11434] [  Save API] [  Theme] [  Skills (2)]                      │
-├─────────────────┬───────────────────────────────────────────────────────────────────────────────┤
-│ Sessions        │ [] [gemma4-26b:latest  ▾] [][81,920 ▾] [][0.8 ✦ ▾] [][1.1 ✦ ▾] [↻]        │
-│ ┌─────────────┐ │ [●] Formatted                  [] Ctx: 4.2k/81.9k [█░░] GPU 100% 42.3 tk/s   │
-│ │▸Coding Chat │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
-│ │   ComfyUI  │ │ │ [model: gemma4-26b:latest]                                              │▲│ │
-│ │ Research    │ │ │ ▌ Explain KV cache quantization and compare q8_0 vs q4_0                │ │ │
-│ │ Scratch     │ │ │                                                                         │ │ │
-│ │             │ │ │   Thinking…                                                             │ │ │
-│ │             │ │ │   Compare memory per 1K tokens (~11.4 MiB vs ~5.7 MiB) and fit on 16GB  │ │ │
-│ │             │ │ │                                                                         │ │ │
-│ │             │ │ │ KV Cache Quantization                                                   │█│ │
-│ │             │ │ │ Lowering KV precision cuts VRAM per token: q8_0 → q4_0 halves memory.   │ │ │
-│ │             │ │ │                                                                         │ │ │
-│ │             │ │ │  Type │ MiB / 1K tok │ Max 100% GPU Ctx (16GB)                          │ │ │
-│ │             │ │ │ ──────┼──────────────┼─────────────────────────                         │ │ │
-│ │             │ │ │  q8_0 │ ~11.4 MiB    │ ~88K tokens                                      │ │ │
-│ │             │ │ │  q4_0 │ ~5.7 MiB     │ ~160K–180K tokens                                │▼│ │
-│ │             │ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│ │             │ │ ───────────────────────────────────────────────────────────────────────────── │
-│ │             │ │ [●] Thinking   [○]   Search                              [Coding Chat     ▾] │
-│ │             │ │ ┌─────────────────────────────────────────────────────────────────────────┬─┐ │
-│ │             │ │ │ Ask a follow-up... (6 lines high by default)                            │█│ │
-│ └─────────────┘ │ └─────────────────────────────────────────────────────────────────────────┴─┘ │
-│  [ ↑ ][ ↓ ][ ✎ ]│ Context set to 81,920 — saved                                       [  Send] │
-│  [ + ][ ❐ ][ − ]│                                                                               │
-└─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <img src="assets/screenshot-main.png" alt="ollama-gui main window" width="820" />
+</p>
 
-### Focus Mode (Collapsed Sidebar via `Ctrl+Shift+S` & Active Generation)
+<p align="center">
+  <sub><em>Live capture on Arch / Hyprland / Omarchy (Gruvbox Material) — showing top model controls with <code>✦</code> Auto defaults, live <code>Ctx</code> / <code>GPU 100%</code> / <code>tk/s</code> telemetry, formatted italic thinking traces + Markdown output, inline Session switcher, and universal status confirmations.</em></sub>
+</p>
+
+### Focus Mode & Modal Diagrams
+
+#### Focus Mode (Collapsed Sidebar via `Ctrl+Shift+S` & Active Generation)
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ [»] API: [http://192.168.1.50:11434] [  Save API] [  Theme] [  Skills (1)]                   │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ [] [gemma4-26b-uncensored:latest          ▾] [][65,536 ✦ ▾] [][1 ✦ ▾] [][1.15 ▾] [↻]        │
+│ [] [gemma4:26b                            ▾] [][65,536 ✦ ▾] [][1 ✦ ▾] [][1.15 ▾] [↻]        │
 │ [●] Formatted                                    [] Ctx: 9.8k/65.5k [██░] GPU 100% 39.8 tk/s   │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
@@ -73,11 +52,11 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
-│ Generating with gemma4-26b-uncensored:latest...                                       [  Stop] │
+│ Generating with gemma4:26b...                                                         [  Stop] │
 └─────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Multi-Instance Lock & Confirmation Modals
+#### Multi-Instance Lock & Confirmation Modals
 
 ```text
 ┌──────────── Session Already Open ─────────────┐   ┌──────────── Duplicate Session ────────────┐
@@ -96,7 +75,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 └───────────────────────────────────────────────┘   └───────────────────────────────────────────┘
 ```
 
-### Skills Picker & Theme Editor Modals
+#### Skills Picker & Theme Editor Modals
 
 ```text
 ┌──────────── Skills — ComfyUI ───────────────┐   ┌────────── Theme & Font Editor ────────────┐
