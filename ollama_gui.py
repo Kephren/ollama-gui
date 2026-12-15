@@ -12,7 +12,10 @@ User-local patched override (~/.local/bin/ollama-gui) featuring:
 - Automatic discovery & live sync with Omarchy themes + expanded theme library
 """
 
+import atexit
+import fcntl
 import json
+import os
 import queue
 import re
 import shutil
@@ -39,6 +42,10 @@ except ImportError:
 
 DEFAULT_API_BASE = "http://localhost:11434"
 CONFIG_PATH = Path.home() / ".ollama_gui.json"
+CONFIG_LOCK_PATH = Path.home() / ".ollama_gui.json.lock"
+INSTANCE_RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"ollama-gui-{os.getuid()}" / "instances"
+_MY_PID = os.getpid()
+_MY_PRESENCE_FILE = INSTANCE_RUNTIME_DIR / f"{_MY_PID}.json"
 OMARCHY_CURRENT_DIR = Path.home() / ".local/state/omarchy/current"
 OMARCHY_THEME_DIRS = (
     Path("/usr/share/omarchy/themes"),
@@ -81,6 +88,87 @@ BUILTIN_THEMES: dict[str, dict[str, str]] = {
     "Rose/Dark (orig)": {"bg": "#1a0d15", "panel": "#24101c", "text": "#f9eef6", "accent": "#d24b86", "muted": "#d3b7c5"},
     "Green Terminal":   {"bg": "#020c02", "panel": "#061806", "text": "#aaffaa", "accent": "#39ff14", "muted": "#4b7a4b"},
 }
+
+
+# ---------------------------
+# Cross-instance presence & safe file-locked config helpers
+# ---------------------------
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _write_instance_presence(session_name: str | None) -> None:
+    try:
+        INSTANCE_RUNTIME_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        payload = {"pid": _MY_PID, "session": session_name or "", "ts": time.time()}
+        tmp = INSTANCE_RUNTIME_DIR / f"{_MY_PID}.json.tmp"
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, _MY_PRESENCE_FILE)
+    except Exception:
+        pass
+
+
+def _remove_instance_presence() -> None:
+    try:
+        _MY_PRESENCE_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+atexit.register(_remove_instance_presence)
+
+
+def _scan_remote_session_locks() -> dict[str, list[int]]:
+    """Return {session_name: [pid, ...]} for all other live ollama-gui instances."""
+    locks: dict[str, list[int]] = {}
+    if not INSTANCE_RUNTIME_DIR.is_dir():
+        return locks
+    for path in INSTANCE_RUNTIME_DIR.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(data.get("pid", 0))
+            sess = str(data.get("session", "")).strip()
+        except Exception:
+            continue
+        if pid == _MY_PID:
+            continue
+        if not _pid_is_alive(pid):
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            continue
+        if sess:
+            locks.setdefault(sess, []).append(pid)
+    return locks
+
+
+def _read_config_disk_locked() -> tuple[dict[str, object], int]:
+    """Read ~/.ollama_gui.json under a shared flock and return (data, mtime_ns)."""
+    try:
+        with open(CONFIG_LOCK_PATH, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_SH)
+            try:
+                if not CONFIG_PATH.exists():
+                    return {}, 0
+                mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+                raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                return (raw if isinstance(raw, dict) else {}), mtime_ns
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        return {}, 0
 
 
 # ---------------------------
@@ -1283,12 +1371,34 @@ class OllamaGUI(Window):
         self._reordering = False
         self._drag_start_idx: int | None = None
         self._drag_changed = False
+        self._iid_to_session: dict[str, str] = {}
+        self._claimed_session: str | None = None
+        self._remote_locks: dict[str, list[int]] = {}
+        self._startup_locked_session: str | None = None
+        self._dirty_sessions: set[str] = set()
+        self._deleted_sessions: set[str] = set()
+        self._renamed_sessions: list[tuple[str, str]] = []
+        self._order_dirty: bool = False
+        self._last_config_mtime_ns: int = 0
+        self._lock_dialog_open: bool = False
 
         self._load_config()
         if self._follow_omarchy_theme:
             current = _load_omarchy_current_theme()
             if current:
                 self._theme.update(current[1])
+
+        self._remote_locks = _scan_remote_session_locks()
+        default_session = self.session_var.get()
+        if default_session and default_session in self._remote_locks:
+            # Default session is already open in another live instance: let the user choose!
+            self._startup_locked_session = default_session
+            self._claimed_session = None
+            self.session_var.set("")
+            _write_instance_presence(None)
+        elif default_session:
+            self._claimed_session = default_session
+            _write_instance_presence(default_session)
 
         self.configure(bg=self._theme["bg"])
         self._setup_style()
@@ -1297,8 +1407,12 @@ class OllamaGUI(Window):
         self._start_queue_processor()
         self._start_omarchy_theme_watcher()
         self._start_ps_watcher()
+        self._start_presence_watcher()
         self._refresh_models()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if self._startup_locked_session:
+            locked_name = self._startup_locked_session
+            self.after(80, lambda: self._open_locked_session_dialog(locked_name, on_startup=True))
 
     def _setup_style(self) -> None:
         style = self.style
@@ -2024,6 +2138,11 @@ class OllamaGUI(Window):
             font=self._fonts["ui_bold"],
             background=accent,
             foreground=self._computed_colors["dark_fg"],
+        )
+        self.session_list.tag_configure(
+            "remote_locked",
+            font=self._fonts["ui_bold"],
+            foreground=self._computed_colors["warn"],
         )
         self.session_list.pack(side="top", fill="both", expand=True, padx=6, pady=6)
         self.session_list.bind("<<TreeviewSelect>>", self._on_session_selected)
@@ -3245,6 +3364,9 @@ class OllamaGUI(Window):
         if self._busy:
             self.status_var.set("Busy — click Stop (Ctrl+.) to cancel")
             return
+        if not self.session_var.get():
+            self.status_var.set("Select or create a session first")
+            return
         model = self.model_var.get().strip()
         prompt = self.prompt_text.get("1.0", "end").strip()
 
@@ -4464,8 +4586,9 @@ class OllamaGUI(Window):
     def _load_config(self) -> None:
         if CONFIG_PATH.exists():
             try:
-                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                self.api_base = data.get("api_base", DEFAULT_API_BASE)
+                data, mtime_ns = _read_config_disk_locked()
+                self._last_config_mtime_ns = mtime_ns
+                self.api_base = str(data.get("api_base", DEFAULT_API_BASE))
                 self.api_var.set(self.api_base)
                 self.sessions = data.get("sessions", {})
                 if not isinstance(self.sessions, dict):
@@ -4549,66 +4672,309 @@ class OllamaGUI(Window):
         # Top session in the ordered list is always the default on launch.
         self.session_var.set(next(iter(self.sessions.keys())))
 
-    def _save_config(self) -> None:
-        payload = {
-            "api_base": self.api_base,
-            "sessions": self.sessions,
-            "session_messages": self.session_messages,
-            "session_ctx_used": self.session_ctx_used,
-            "session_skills": self.session_skills,
-            "session_models": self.session_models,
-            "session_compress_info": self.session_compress_info,
-            "active_session": self.session_var.get(),
-            "theme": self._theme,
-            "follow_omarchy_theme": self._follow_omarchy_theme,
-            "font_size": self._font_size,
-            "ui_scaling": self._ui_scaling,
-            "pane_positions": self._pane_positions,
-            "sidebar_collapsed": self._sidebar_collapsed,
-            "ctx_override": self._ctx_override,
-            "temp_override": self._temp_override,
-            "repeat_penalty_override": self._repeat_penalty_override,
-            "auto_compress": self.auto_compress_var.get(),
-            "thinking_enabled": self.thinking_var.get(),
-        }
+    def _claim_session(self, session_name: str | None) -> None:
+        self._claimed_session = session_name if session_name else None
+        _write_instance_presence(self._claimed_session)
+
+    def _reload_session_from_disk(self, session_name: str) -> None:
+        """Refresh one session's transcript & metadata from disk under a shared flock."""
+        data, mtime_ns = _read_config_disk_locked()
+        if not data:
+            return
+        self._last_config_mtime_ns = mtime_ns
+        disk_sessions = data.get("sessions")
+        if not isinstance(disk_sessions, dict) or session_name not in disk_sessions:
+            return
+        raw_txt = disk_sessions.get(session_name, "")
+        self.sessions[session_name] = raw_txt.lstrip("\n") if isinstance(raw_txt, str) else ""
+
+        disk_msgs = data.get("session_messages")
+        if isinstance(disk_msgs, dict) and isinstance(disk_msgs.get(session_name), list):
+            self.session_messages[session_name] = list(disk_msgs[session_name])
+        else:
+            self.session_messages.setdefault(session_name, [])
+
+        disk_ctx = data.get("session_ctx_used")
+        if isinstance(disk_ctx, dict) and isinstance(disk_ctx.get(session_name), (int, float)):
+            self.session_ctx_used[session_name] = int(disk_ctx[session_name])
+
+        disk_skills = data.get("session_skills")
+        if isinstance(disk_skills, dict) and isinstance(disk_skills.get(session_name), list):
+            self.session_skills[session_name] = [str(p) for p in disk_skills[session_name] if isinstance(p, str)]
+
+        disk_models = data.get("session_models")
+        if isinstance(disk_models, dict) and isinstance(disk_models.get(session_name), str) and disk_models[session_name].strip():
+            self.session_models[session_name] = disk_models[session_name]
+
+        disk_comp = data.get("session_compress_info")
+        if isinstance(disk_comp, dict) and isinstance(disk_comp.get(session_name), str) and disk_comp[session_name].strip():
+            self.session_compress_info[session_name] = re.sub(r"^(?:⚡|\uf187)\s*", "\uf187  ", disk_comp[session_name])
+        else:
+            self.session_compress_info.pop(session_name, None)
+
+    def _sync_sessions_from_disk_if_changed(self) -> bool:
+        """Sync non-claimed sessions & newly created/deleted sessions if another window wrote config."""
+        if not CONFIG_PATH.exists():
+            return False
         try:
-            CONFIG_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+        except OSError:
+            return False
+        if mtime_ns == self._last_config_mtime_ns:
+            return False
+        data, mtime_ns = _read_config_disk_locked()
+        if not data:
+            return False
+        self._last_config_mtime_ns = mtime_ns
+        disk_sessions = data.get("sessions")
+        if not isinstance(disk_sessions, dict) or not disk_sessions:
+            return False
+
+        owned = self._claimed_session
+        old_keys = list(self.sessions.keys())
+        rebuilt: dict[str, str] = {}
+        for k, v in disk_sessions.items():
+            if not isinstance(k, str):
+                continue
+            if k == owned and k in self.sessions:
+                rebuilt[k] = self.sessions[k]
+            else:
+                rebuilt[k] = v.lstrip("\n") if isinstance(v, str) else ""
+        if owned and owned in self.sessions and owned not in rebuilt:
+            rebuilt[owned] = self.sessions[owned]
+        if not rebuilt:
+            return False
+        self.sessions = rebuilt
+
+        for attr, key in (
+            ("session_messages", "session_messages"),
+            ("session_ctx_used", "session_ctx_used"),
+            ("session_skills", "session_skills"),
+            ("session_models", "session_models"),
+            ("session_compress_info", "session_compress_info"),
+        ):
+            disk_map = data.get(key)
+            if not isinstance(disk_map, dict):
+                continue
+            local_map = getattr(self, attr)
+            for k in list(rebuilt.keys()):
+                if k == owned:
+                    continue
+                if k in disk_map:
+                    val = disk_map[k]
+                    if attr == "session_ctx_used" and isinstance(val, (int, float)):
+                        local_map[k] = int(val)
+                    elif attr == "session_compress_info" and isinstance(val, str):
+                        local_map[k] = re.sub(r"^(?:⚡|\uf187)\s*", "\uf187  ", val)
+                    else:
+                        local_map[k] = val
+                else:
+                    local_map.pop(k, None)
+        return list(self.sessions.keys()) != old_keys
+
+    def _start_presence_watcher(self) -> None:
+        self.after(1500, self._poll_remote_locks)
+
+    def _poll_remote_locks(self) -> None:
+        try:
+            new_locks = _scan_remote_session_locks()
+            keys_changed = self._sync_sessions_from_disk_if_changed()
+            if new_locks != self._remote_locks or keys_changed:
+                self._remote_locks = new_locks
+                if keys_changed:
+                    self._refresh_session_list_items()
+                else:
+                    self._apply_active_session_tag(self.session_var.get())
+        except Exception:
+            pass
+        self.after(1500, self._poll_remote_locks)
+
+    def _save_config(self) -> None:
+        """Atomically merge-write config under an exclusive flock so multiple windows never clobber each other."""
+        try:
+            with open(CONFIG_LOCK_PATH, "a+", encoding="utf-8") as lock_f:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                try:
+                    disk: dict[str, object] = {}
+                    if CONFIG_PATH.exists():
+                        try:
+                            parsed = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                            if isinstance(parsed, dict):
+                                disk = parsed
+                        except Exception:
+                            disk = {}
+
+                    d_sessions = dict(disk.get("sessions", {})) if isinstance(disk.get("sessions"), dict) else {}
+                    d_msgs = dict(disk.get("session_messages", {})) if isinstance(disk.get("session_messages"), dict) else {}
+                    d_ctx = dict(disk.get("session_ctx_used", {})) if isinstance(disk.get("session_ctx_used"), dict) else {}
+                    d_skills = dict(disk.get("session_skills", {})) if isinstance(disk.get("session_skills"), dict) else {}
+                    d_models = dict(disk.get("session_models", {})) if isinstance(disk.get("session_models"), dict) else {}
+                    d_comp = dict(disk.get("session_compress_info", {})) if isinstance(disk.get("session_compress_info"), dict) else {}
+
+                    # Apply explicit renames in order
+                    for old_n, new_n in self._renamed_sessions:
+                        if old_n in d_sessions and new_n not in d_sessions:
+                            d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
+                        for dm in (d_msgs, d_ctx, d_skills, d_models, d_comp):
+                            if old_n in dm:
+                                dm[new_n] = dm.pop(old_n)
+
+                    # Apply explicit deletions
+                    for del_n in self._deleted_sessions:
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_models, d_comp):
+                            dm.pop(del_n, None)
+
+                    # Write only sessions owned/mutated by this window (or all on first save)
+                    owned = set(self._dirty_sessions)
+                    if self._claimed_session and self._claimed_session in self.sessions:
+                        owned.add(self._claimed_session)
+                    if not d_sessions:
+                        owned.update(self.sessions.keys())
+
+                    for s in owned:
+                        if s not in self.sessions:
+                            continue
+                        d_sessions[s] = self.sessions[s]
+                        if s in self.session_messages:
+                            d_msgs[s] = self.session_messages[s]
+                        if s in self.session_ctx_used:
+                            d_ctx[s] = self.session_ctx_used[s]
+                        if s in self.session_skills:
+                            d_skills[s] = self.session_skills[s]
+                        if s in self.session_models:
+                            d_models[s] = self.session_models[s]
+                        if s in self.session_compress_info:
+                            d_comp[s] = self.session_compress_info[s]
+                        else:
+                            d_comp.pop(s, None)
+
+                    # Apply explicit ordering changes while preserving any sessions added by other windows
+                    if self._order_dirty:
+                        ordered: dict[str, object] = {}
+                        for k in self.sessions:
+                            if k in d_sessions:
+                                ordered[k] = d_sessions[k]
+                        for k, v in d_sessions.items():
+                            if k not in ordered:
+                                ordered[k] = v
+                        d_sessions = ordered
+
+                    payload = {
+                        "api_base": self.api_base,
+                        "sessions": d_sessions,
+                        "session_messages": d_msgs,
+                        "session_ctx_used": d_ctx,
+                        "session_skills": d_skills,
+                        "session_models": d_models,
+                        "session_compress_info": d_comp,
+                        "active_session": self.session_var.get() or disk.get("active_session", ""),
+                        "theme": self._theme,
+                        "follow_omarchy_theme": self._follow_omarchy_theme,
+                        "font_size": self._font_size,
+                        "ui_scaling": self._ui_scaling,
+                        "pane_positions": self._pane_positions,
+                        "sidebar_collapsed": self._sidebar_collapsed,
+                        "ctx_override": self._ctx_override,
+                        "temp_override": self._temp_override,
+                        "repeat_penalty_override": self._repeat_penalty_override,
+                        "auto_compress": self.auto_compress_var.get(),
+                        "thinking_enabled": self.thinking_var.get(),
+                    }
+                    tmp_path = CONFIG_PATH.with_name(f".ollama_gui.json.tmp.{_MY_PID}")
+                    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                    os.replace(tmp_path, CONFIG_PATH)
+                    self._last_config_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+                    self._dirty_sessions.clear()
+                    self._deleted_sessions.clear()
+                    self._renamed_sessions.clear()
+                    self._order_dirty = False
+                finally:
+                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         except Exception:
             # Avoid crashing on save failure; best effort.
             pass
 
     def _selected_session_name(self) -> str:
         sel = self.session_list.selection()
-        if sel:
-            return str(self.session_list.item(sel[0], "text"))
+        if sel and sel[0] in self._iid_to_session:
+            return self._iid_to_session[sel[0]]
         return self.session_var.get()
 
     def _apply_active_session_tag(self, active_name: str) -> None:
-        for iid in self.session_list.get_children():
-            name = str(self.session_list.item(iid, "text"))
-            if name == active_name:
-                self.session_list.item(iid, tags=("active_session",))
-                self.session_list.selection_set(iid)
-                self.session_list.focus(iid)
-                self.session_list.see(iid)
+        self._reordering = True
+        try:
+            selected_iid: str | None = None
+            for iid in self.session_list.get_children():
+                name = self._iid_to_session.get(iid, "")
+                is_remote = name in self._remote_locks
+                display = f"\uf023  {name}" if is_remote else name
+                if name and name == active_name:
+                    self.session_list.item(iid, text=display, tags=("active_session",))
+                    selected_iid = iid
+                elif is_remote:
+                    self.session_list.item(iid, text=display, tags=("remote_locked",))
+                else:
+                    self.session_list.item(iid, text=display, tags=())
+            if selected_iid is not None:
+                self.session_list.selection_set(selected_iid)
+                self.session_list.focus(selected_iid)
+                self.session_list.see(selected_iid)
             else:
-                self.session_list.item(iid, tags=())
+                self.session_list.selection_remove(self.session_list.selection())
+        finally:
+            self._reordering = False
+
+    def _refresh_session_list_items(self) -> None:
+        """Rebuild sidebar Treeview rows without reloading the active transcript."""
+        self._reordering = True
+        try:
+            for iid in self.session_list.get_children():
+                self.session_list.delete(iid)
+            self._iid_to_session.clear()
+            for name in self.sessions:
+                display = f"\uf023  {name}" if name in self._remote_locks else name
+                iid = self.session_list.insert("", "end", text=display)
+                self._iid_to_session[iid] = name
+        finally:
+            self._reordering = False
+        self._apply_active_session_tag(self.session_var.get())
 
     def _populate_sessions(self) -> None:
         self._reordering = True
         try:
             for iid in self.session_list.get_children():
                 self.session_list.delete(iid)
+            self._iid_to_session.clear()
             for name in self.sessions:
-                self.session_list.insert("", "end", text=name)
+                display = f"\uf023  {name}" if name in self._remote_locks else name
+                iid = self.session_list.insert("", "end", text=display)
+                self._iid_to_session[iid] = name
             target = self.session_var.get()
-            if target not in self.sessions:
+            if target and target not in self.sessions:
                 target = next(iter(self.sessions.keys()))
                 self.session_var.set(target)
-            self._apply_active_session_tag(target)
-            self._load_session_text(target)
         finally:
             self._reordering = False
+        self._apply_active_session_tag(target)
+        if target:
+            self._load_session_text(target)
+        else:
+            self._render_markdown("", scroll_to_end=False)
+            self._update_ctx_display()
+            self._update_skills_button()
+
+    def _switch_to_session(self, target: str, forced: bool = False) -> None:
+        """Reload target from disk, claim it in presence, render, and highlight."""
+        self._reload_session_from_disk(target)
+        self._claim_session(target)
+        self.session_var.set(target)
+        self._apply_active_session_tag(target)
+        self._load_session_text(target)
+        self._save_config()
+        if forced:
+            pids = ", ".join(str(p) for p in self._remote_locks.get(target, []))
+            suffix = f" (also open in PID {pids})" if pids else ""
+            self.status_var.set(f"\uf09c  Forced open '{target}'{suffix}")
 
     def _on_session_selected(self, _: object) -> None:
         if self._reordering:
@@ -4616,17 +4982,19 @@ class OllamaGUI(Window):
         sel = self.session_list.selection()
         if not sel:
             return
-        new_session = str(self.session_list.item(sel[0], "text"))
-        if new_session == self.session_var.get():
+        new_session = self._iid_to_session.get(sel[0], "")
+        if not new_session or new_session == self.session_var.get():
             return
-        self.session_var.set(new_session)
-        self._reordering = True
-        try:
-            self._apply_active_session_tag(new_session)
-        finally:
-            self._reordering = False
-        self._load_session_text(new_session)
-        self._save_config()
+
+        # Fresh-check live presence right on click so we never miss another window's lock
+        self._remote_locks = _scan_remote_session_locks()
+        if new_session in self._remote_locks:
+            # Snap visual selection back to our current session before opening the decision modal
+            self._apply_active_session_tag(self.session_var.get())
+            self._open_locked_session_dialog(new_session, on_startup=False)
+            return
+
+        self._switch_to_session(new_session, forced=False)
 
     def _move_session(self, from_idx: int, to_idx: int, save: bool = True) -> bool:
         keys = list(self.sessions.keys())
@@ -4636,17 +5004,9 @@ class OllamaGUI(Window):
         moved_name = keys.pop(from_idx)
         keys.insert(to_idx, moved_name)
         self.sessions = {k: self.sessions[k] for k in keys}
+        self._order_dirty = True
 
-        self._reordering = True
-        try:
-            for iid in self.session_list.get_children():
-                self.session_list.delete(iid)
-            for name in keys:
-                self.session_list.insert("", "end", text=name)
-            self.session_var.set(moved_name)
-            self._apply_active_session_tag(moved_name)
-        finally:
-            self._reordering = False
+        self._refresh_session_list_items()
 
         if save:
             self._save_config()
@@ -4672,6 +5032,10 @@ class OllamaGUI(Window):
             return
         row_id = self.session_list.identify_row(event.y)
         if not row_id or row_id not in children:
+            self._drag_start_idx = None
+            return
+        row_name = self._iid_to_session.get(row_id, "")
+        if row_name in self._remote_locks and row_name != self.session_var.get():
             self._drag_start_idx = None
             return
         self._drag_start_idx = children.index(row_id)
@@ -4731,9 +5095,327 @@ class OllamaGUI(Window):
         cur_model = self.model_var.get().strip()
         if cur_model:
             self.session_models[name] = cur_model
+        self._dirty_sessions.add(name)
+        self._order_dirty = True
+        self._claim_session(name)
         self.session_var.set(name)
         self._populate_sessions()
         self._save_config()
+
+    def _unique_copy_name(self, source: str) -> str:
+        default_name = f"{source} (copy)"
+        suffix = 2
+        while default_name in self.sessions:
+            default_name = f"{source} (copy {suffix})"
+            suffix += 1
+        return default_name
+
+    def _create_session_copy(self, source: str, new_name: str, keep_history: bool) -> None:
+        """Create a Fork (with auto-compress) or Fresh copy of source and switch to it."""
+        self._reload_session_from_disk(source)
+
+        rebuilt: dict[str, str] = {}
+        for k, v in self.sessions.items():
+            rebuilt[k] = v
+            if k == source:
+                rebuilt[new_name] = v if keep_history else ""
+        if new_name not in rebuilt:
+            rebuilt[new_name] = self.sessions.get(source, "") if keep_history else ""
+        self.sessions = rebuilt
+
+        if keep_history:
+            self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
+            self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
+            if source in self.session_compress_info:
+                self.session_compress_info[new_name] = self.session_compress_info[source]
+        else:
+            self.session_messages[new_name] = []
+            self.session_ctx_used[new_name] = 0
+            self.session_compress_info.pop(new_name, None)
+
+        self.session_skills[new_name] = list(self.session_skills.get(source, []))
+        src_model = self.session_models.get(source, self.model_var.get().strip())
+        if src_model:
+            self.session_models[new_name] = src_model
+
+        self._dirty_sessions.add(new_name)
+        self._order_dirty = True
+        self._claim_session(new_name)
+        self.session_var.set(new_name)
+        self._populate_sessions()
+        self._save_config()
+
+        if keep_history:
+            fork_history = list(self.session_messages.get(new_name, []))
+            fork_model = self.session_models.get(new_name, self.model_var.get().strip())
+            if len(fork_history) >= 2 and fork_model and not self._busy:
+                self._start_background_compact(new_name, fork_model, fork_history, reason="fork")
+                self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}' — compressing context...")
+            else:
+                self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}'")
+        else:
+            self.status_var.set(f"\uf06c  Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
+
+    def _open_locked_session_dialog(self, target_session: str, on_startup: bool = False) -> None:
+        """Decision modal when a session is already open in another live ollama-gui window."""
+        if self._lock_dialog_open:
+            return
+        self._lock_dialog_open = True
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
+
+        self._sync_sessions_from_disk_if_changed()
+        self._remote_locks = _scan_remote_session_locks()
+        pids = self._remote_locks.get(target_session, [])
+        if not pids:
+            self._lock_dialog_open = False
+            self._switch_to_session(target_session, forced=False)
+            return
+
+        pid_text = ", ".join(str(p) for p in pids)
+        available = [s for s in self.sessions if s not in self._remote_locks and s != self._claimed_session]
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        warn = self._computed_colors["warn"]
+        border = self._computed_colors["border_subtle"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+
+        win = tk.Toplevel(self)
+        win.title("Session Already Open")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        def _dismiss(close_app: bool = False) -> None:
+            ThemedDropdown.close_any()
+            self._lock_dialog_open = False
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            if close_app:
+                self._on_close()
+
+        # Header
+        tk.Label(
+            win,
+            text=f"\uf023  '{target_session}' is open in another window",
+            bg=bg,
+            fg=warn,
+            font=("sans-serif", ui_sz + 1, "bold"),
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+
+        tk.Label(
+            win,
+            text=f"Currently active in PID {pid_text}. Choose how you'd like to continue:",
+            bg=bg,
+            fg=muted,
+            justify="left",
+            font=("sans-serif", small_sz),
+        ).pack(anchor="w", padx=18, pady=(0, 12))
+
+        # Card 1: Switch to an existing unlocked session
+        pick_card = tk.Frame(win, bg=panel, highlightthickness=1, highlightbackground=border)
+        pick_card.pack(fill="x", padx=18, pady=(0, 10))
+        tk.Label(
+            pick_card,
+            text="Switch to an available session",
+            bg=panel,
+            fg=text,
+            font=("sans-serif", small_sz, "bold"),
+        ).pack(anchor="w", padx=12, pady=(10, 6))
+
+        switch_btn: ttk.Button | None = None
+        if available:
+            pick_row = tk.Frame(pick_card, bg=panel)
+            pick_row.pack(fill="x", padx=12, pady=(0, 10))
+            pick_var = tk.StringVar(value=available[0])
+
+            def _do_switch() -> None:
+                chosen = pick_var.get().strip()
+                if not chosen or chosen not in self.sessions:
+                    return
+                _dismiss(close_app=False)
+                self._switch_to_session(chosen, forced=False)
+
+            avail_dd = ThemedDropdown(
+                pick_row,
+                textvariable=pick_var,
+                values=available,
+                readonly=True,
+                width=24,
+                font=self._fonts["ui"],
+                theme=self._theme,
+                computed=self._computed_colors,
+                max_visible=8,
+                min_popup_width=240,
+            )
+            avail_dd.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            switch_btn = ttk.Button(
+                pick_row,
+                text="\uf061  Open",
+                command=_do_switch,
+                style="AccentOutline.TButton",
+            )
+            switch_btn.pack(side="right")
+        else:
+            tk.Label(
+                pick_card,
+                text="All existing sessions are currently open in other windows.",
+                bg=panel,
+                fg=muted,
+                font=("sans-serif", small_sz),
+            ).pack(anchor="w", padx=12, pady=(0, 10))
+
+        # Card 2: Branch from the locked session (Fork / Fresh)
+        branch_card = tk.Frame(win, bg=panel, highlightthickness=1, highlightbackground=border)
+        branch_card.pack(fill="x", padx=18, pady=(0, 12))
+        tk.Label(
+            branch_card,
+            text=f"Or branch from '{target_session}'",
+            bg=panel,
+            fg=text,
+            font=("sans-serif", small_sz, "bold"),
+        ).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(
+            branch_card,
+            text="Fork compresses & carries over history; Fresh starts empty (both keep model & skills).",
+            bg=panel,
+            fg=muted,
+            justify="left",
+            font=("sans-serif", max(MIN_FONT_SIZE, small_sz - 1)),
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        name_var = tk.StringVar(value=self._unique_copy_name(target_session))
+        name_row = tk.Frame(branch_card, bg=panel)
+        name_row.pack(fill="x", padx=12, pady=(0, 6))
+        tk.Label(
+            name_row,
+            text="Name:",
+            bg=panel,
+            fg=text,
+            font=("sans-serif", small_sz),
+        ).pack(side="left", padx=(0, 8))
+        name_entry = tk.Entry(
+            name_row,
+            textvariable=name_var,
+            bg=bg,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=self._computed_colors["accent_fg"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=self._fonts["ui"],
+            width=30,
+        )
+        name_entry.pack(side="left", fill="x", expand=True, ipady=4)
+
+        err_var = tk.StringVar(value="")
+        tk.Label(
+            branch_card,
+            textvariable=err_var,
+            bg=panel,
+            fg=self._computed_colors["danger"],
+            font=("sans-serif", max(MIN_FONT_SIZE, small_sz - 1)),
+        ).pack(anchor="w", padx=12, pady=(0, 2))
+
+        def _do_branch(keep_history: bool) -> None:
+            new_name = name_var.get().strip()
+            if not new_name:
+                err_var.set("Please enter a session name.")
+                name_entry.focus_set()
+                return
+            if new_name in self.sessions:
+                err_var.set("A session with that name already exists.")
+                name_entry.focus_set()
+                name_entry.select_range(0, "end")
+                return
+            _dismiss(close_app=False)
+            self._create_session_copy(target_session, new_name, keep_history=keep_history)
+
+        branch_btns = tk.Frame(branch_card, bg=panel)
+        branch_btns.pack(fill="x", padx=12, pady=(2, 10))
+        fork_btn = ttk.Button(
+            branch_btns,
+            text="\uf126  Fork",
+            command=lambda: _do_branch(keep_history=True),
+            style="Accent.TButton",
+        )
+        fork_btn.pack(side="right")
+        fresh_btn = ttk.Button(
+            branch_btns,
+            text="\uf06c  Fresh",
+            command=lambda: _do_branch(keep_history=False),
+            style="Success.TButton",
+        )
+        fresh_btn.pack(side="right", padx=(0, 8))
+
+        # Bottom footer: Close / Cancel (left, default focus) | Force (right, red danger)
+        def _do_force() -> None:
+            _dismiss(close_app=False)
+            self._switch_to_session(target_session, forced=True)
+
+        footer = tk.Frame(win, bg=bg)
+        footer.pack(fill="x", padx=18, pady=(2, 16))
+        cancel_label = "\uf00d  Close" if on_startup else "\uf00d  Cancel"
+        cancel_btn = ttk.Button(
+            footer,
+            text=cancel_label,
+            command=lambda: _dismiss(close_app=on_startup),
+            style="Secondary.TButton",
+        )
+        cancel_btn.pack(side="left")
+        force_btn = ttk.Button(
+            footer,
+            text="\uf09c  Force",
+            command=_do_force,
+            style="Danger.TButton",
+        )
+        force_btn.pack(side="right")
+        self._attach_tooltip(
+            force_btn,
+            "Open this session anyway alongside the other window (concurrent edits may conflict)",
+        )
+
+        def _on_escape(_e: tk.Event) -> str:
+            if ThemedDropdown.close_any():
+                return "break"
+            _dismiss(close_app=on_startup)
+            return "break"
+
+        def _on_return(_e: tk.Event) -> str:
+            focused = win.focus_get()
+            if focused is cancel_btn:
+                _dismiss(close_app=on_startup)
+            elif focused is force_btn:
+                _do_force()
+            elif focused is fork_btn:
+                _do_branch(keep_history=True)
+            elif focused is fresh_btn:
+                _do_branch(keep_history=False)
+            elif switch_btn is not None and focused is switch_btn:
+                switch_btn.invoke()
+            return "break"
+
+        win.protocol("WM_DELETE_WINDOW", lambda: _dismiss(close_app=on_startup))
+        win.bind("<Escape>", _on_escape)
+        win.bind("<Return>", _on_return)
+
+        win.update_idletasks()
+        px = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_reqwidth()) // 2)
+        py = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_reqheight()) // 2)
+        win.geometry(f"+{px}+{py}")
+        win.grab_set()
+        cancel_btn.focus_set()
+        win.after_idle(cancel_btn.focus_set)
 
     def _duplicate_session(self) -> None:
         ThemedDropdown.close_any()
@@ -4828,41 +5510,7 @@ class OllamaGUI(Window):
                 name_entry.select_range(0, "end")
                 return
             win.destroy()
-
-            # Insert new session directly below the source session
-            rebuilt: dict[str, str] = {}
-            for k, v in self.sessions.items():
-                rebuilt[k] = v
-                if k == source:
-                    rebuilt[new_name] = v if keep_history else ""
-            self.sessions = rebuilt
-            if keep_history:
-                self.session_messages[new_name] = [dict(m) for m in self.session_messages.get(source, [])]
-                self.session_ctx_used[new_name] = int(self.session_ctx_used.get(source, 0))
-                if source in self.session_compress_info:
-                    self.session_compress_info[new_name] = self.session_compress_info[source]
-            else:
-                self.session_messages[new_name] = []
-                self.session_ctx_used[new_name] = 0
-                self.session_compress_info.pop(new_name, None)
-
-            self.session_skills[new_name] = list(self.session_skills.get(source, []))
-            src_model = self.session_models.get(source, self.model_var.get().strip())
-            if src_model:
-                self.session_models[new_name] = src_model
-            self.session_var.set(new_name)
-            self._populate_sessions()
-            self._save_config()
-            if keep_history:
-                fork_history = list(self.session_messages.get(new_name, []))
-                fork_model = self.session_models.get(new_name, self.model_var.get().strip())
-                if len(fork_history) >= 2 and fork_model and not self._busy:
-                    self._start_background_compact(new_name, fork_model, fork_history, reason="fork")
-                    self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}' — compressing context...")
-                else:
-                    self.status_var.set(f"\uf126  Forked '{source}' → '{new_name}'")
-            else:
-                self.status_var.set(f"\uf06c  Fresh copy of '{source}' → '{new_name}' (model & skills kept)")
+            self._create_session_copy(source, new_name, keep_history=keep_history)
 
         btn_row = tk.Frame(win, bg=bg)
         btn_row.pack(fill="x", padx=16, pady=(4, 14))
@@ -4919,6 +5567,10 @@ class OllamaGUI(Window):
         current = self._selected_session_name()
         if not current or current not in self.sessions:
             return "break"
+        self._remote_locks = _scan_remote_session_locks()
+        if current in self._remote_locks:
+            self.status_var.set(f"\uf023  Cannot rename '{current}' — open in another window")
+            return "break"
 
         new_name = simpledialog.askstring(
             "Rename Session",
@@ -4952,6 +5604,10 @@ class OllamaGUI(Window):
         if getattr(self, "_active_gen_session", None) == current:
             self._active_gen_session = new_name
 
+        self._renamed_sessions.append((current, new_name))
+        self._dirty_sessions.add(new_name)
+        if self._claimed_session == current:
+            self._claim_session(new_name)
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
@@ -4966,6 +5622,10 @@ class OllamaGUI(Window):
             return
         name = self._selected_session_name()
         if not name or name not in self.sessions:
+            return
+        self._remote_locks = _scan_remote_session_locks()
+        if name in self._remote_locks:
+            self.status_var.set(f"\uf023  Cannot delete '{name}' — open in another window")
             return
 
         bg = self._theme["bg"]
@@ -5019,11 +5679,24 @@ class OllamaGUI(Window):
             self.session_skills.pop(name, None)
             self.session_models.pop(name, None)
             self.session_compress_info.pop(name, None)
-            # Pick top session
-            self.session_var.set(next(iter(self.sessions.keys())))
-            self._populate_sessions()
-            self._save_config()
-            self.status_var.set(f"\uf1f8  Deleted '{name}'")
+            self._deleted_sessions.add(name)
+            self._dirty_sessions.discard(name)
+            self._remote_locks = _scan_remote_session_locks()
+            unlocked = [k for k in self.sessions if k not in self._remote_locks]
+            nxt = unlocked[0] if unlocked else next(iter(self.sessions.keys()))
+            if nxt in self._remote_locks:
+                self._claim_session(None)
+                self.session_var.set("")
+                self._populate_sessions()
+                self._save_config()
+                self.status_var.set(f"\uf1f8  Deleted '{name}'")
+                self.after_idle(lambda: self._open_locked_session_dialog(nxt, on_startup=False))
+            else:
+                self._claim_session(nxt)
+                self.session_var.set(nxt)
+                self._populate_sessions()
+                self._save_config()
+                self.status_var.set(f"\uf1f8  Deleted '{name}'")
 
         btn_row = tk.Frame(win, bg=bg)
         btn_row.pack(fill="x", padx=16, pady=(2, 14))
@@ -5114,6 +5787,11 @@ class OllamaGUI(Window):
             font=self._fonts["ui_bold"],
             background=accent,
             foreground=self._computed_colors["dark_fg"],
+        )
+        self.session_list.tag_configure(
+            "remote_locked",
+            font=self._fonts["ui_bold"],
+            foreground=self._computed_colors["warn"],
         )
         self._apply_active_session_tag(self.session_var.get())
         for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo):
@@ -5710,7 +6388,9 @@ class OllamaGUI(Window):
                 pass
             self._save_config_after_id = None
         self._capture_pane_positions()
-        self._save_config()
+        if self._claimed_session or self._dirty_sessions or self._deleted_sessions or self._renamed_sessions or self._order_dirty:
+            self._save_config()
+        _remove_instance_presence()
         self.destroy()
 
     def _autoname_session_from_prompt(self, prompt: str) -> None:
@@ -5749,6 +6429,10 @@ class OllamaGUI(Window):
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_compress_info:
             self.session_compress_info[new_name] = self.session_compress_info.pop(current)
+        self._renamed_sessions.append((current, new_name))
+        self._dirty_sessions.add(new_name)
+        if self._claimed_session == current:
+            self._claim_session(new_name)
         self.session_var.set(new_name)
         self._populate_sessions()
         self._save_config()
