@@ -55,7 +55,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 └─────────────────┴───────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Focus Mode (Collapsed Sidebar via `Ctrl+B` & Active Generation)
+### Focus Mode (Collapsed Sidebar via `Ctrl+Shift+S` & Active Generation)
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -125,8 +125,8 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **Tables:** Aligned monospace columns computed from exact rendered character widths, column alignment (`:---`, `:---:`, `---:`), full inline Markdown/LaTeX inside header & body cells, plus multi-line `<br>` cell splitting.
   - **Blockquotes:** Full nested AST rendering inside `> ` blocks — nested quotes (`> >`), headings, lists, horizontal rules, GitHub callout alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), and fenced code blocks.
   - **LaTeX math to Unicode:** Integrated into the `markdown-it-py` block & inline parser — converts inline `$...$`, `\(...\)`, and display `$$...$$` / `\[...\]` into Unicode (arrows like `$\rightarrow$` → `→`, Greek alphabet, fractions, roots, operators/relations, superscripts/subscripts) while leaving currency (`$5 and $10`, `$5-$10`) and code spans strictly untouched.
-  - **Thinking toggle & formatted `[thinking]` blocks (`● Thinking`):** Capability-aware `round-toggle` switch (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter and persists per `(session → API URL → model)`; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
-  - **Formatted / Raw toggle (`● Formatted` / `Ctrl+Shift+R`):** Default-on `round-toggle` above the Response pane to switch between formatted Markdown and untouched raw monospace text while keeping your scroll position.
+  - **Thinking toggle & formatted `[thinking]` blocks (`● Thinking` / `Ctrl+Shift+T`):** Capability-aware `round-toggle` switch (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter and persists per `(session → API URL → model)`; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
+  - **Formatted / Raw toggle (`● Formatted` / `Ctrl+Shift+F`):** Default-on `round-toggle` above the Response pane to switch between formatted Markdown and untouched raw monospace text while keeping your scroll position.
 
 ### Context Management & Real Auto-Compression
 - **Multi-turn `/api/chat` history** stored per session with accurate token tracking (`prompt_eval_count + eval_count`).
@@ -134,15 +134,15 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - Triggers at **≥ 85% of active `num_ctx`** — both proactively before a large prompt crosses the threshold and automatically after a turn finishes.
   - Summarizes older turns (including rolling up prior summaries) via Ollama (`temperature=0.2`, `think=False`) while keeping the most recent user+assistant turn verbatim and leaving your full visible chat log untouched.
   - Reports live compression progress and summaries right in the universal green bottom status bar (e.g. `  Auto-compressed 6 msgs (72,400 → ~1,180 tok)`).
-- **On-demand `` Compact button:** Icon button (`SymbolOutline.TButton`, matching Preload) placed right next to the `Ctx:` meter to compress older turns at any time.
+- **On-demand `` Compact button (`Ctrl+Shift+A`):** Icon button (`SymbolOutline.TButton`, matching Preload) placed right next to the `Ctx:` meter to compress older turns at any time.
 
 ### Loop Protection & Stream Control
 - **Transforming `  Send` / `  Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
 - **Automatic repetition-loop circuit breaker:** Monitors both `[thinking]` and final output while streaming; automatically aborts if the same 16–300 char phrase repeats 4× consecutively or the same line repeats 5× consecutively.
-- **`repeat_penalty` control (``, `Ctrl+R`):** Supports per-model Auto detection (`<val> ✦`) or manual `0.5`–`2.0` override (with `repeat_last_n: 128`), persisted per `(session → API URL → model)`.
+- **`repeat_penalty` control (``, `Alt+R` / `Alt+Shift+R`):** Supports per-model Auto detection (`<val> ✦`) or manual `0.5`–`2.0` override (with `repeat_last_n: 128`), persisted per `(session → API URL → model)`.
 
 ### Per-Session Skills (`SKILL.md` / `SKILLS.md`)
-- **Top-bar `  Skills` picker (`Skills (N)` when active):** Attach one or more Markdown skill files per session, with live token estimates and hover summary tooltip.
+- **Top-bar `  Skills` picker (`Skills (N)` when active, `Alt+K`):** Attach one or more Markdown skill files per session, with live token estimates and hover summary tooltip.
 - **Pinned `role: "system"` injection:** Loaded skills are read fresh from disk on every submit (live edits apply immediately), stripped of YAML frontmatter, and pinned at message index `0` so Ollama reuses its KV cache across turns and auto-compression never summarizes your skills away.
 - **Auto-discovery folders:**
   1. `~/.config/ollama-gui/skills/` (personal `ollama-gui` skills; also where **`+ New Skill…`** scaffolds new `SKILL.md` templates)
@@ -151,7 +151,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - Picks up both `*.md` and `<subfolder>/SKILL.md` / `SKILLS.md`, plus **`+ Add File…`** for any file anywhere on disk.
 
 ### Sessions & Resizable Layout
-- **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+B`):** Collapses and expands in a single layout pass without unmapping or shifting the Prompt/Response split, remembers width and collapsed state, and pairs with an inline **Session switcher dropdown** right-aligned above the Prompt area (showing amber `` on remotely open sessions and triggering the `Session Already Open` modal if selected).
+- **Collapsible Sessions sidebar (`«` / `»` or `Ctrl+Shift+S`):** Collapses and expands in a single layout pass without unmapping or shifting the Prompt/Response split, remembers width and collapsed state, and pairs with an inline **Session switcher dropdown (`Alt+S`)** right-aligned above the Prompt area (showing amber `` on remotely open sessions and triggering the `Session Already Open` modal if selected).
 - **Full session management:**
   - Reorder via drag-and-drop, `↑` / `↓` buttons, or `Alt+Up` / `Alt+Down` (**top session is always the default on launch**).
   - Create (`+`), duplicate (`❐` — opens a themed modal to either **`  Fork`**, cloning the session and automatically compressing its context history in the background, or start **`  Fresh`** with empty context while keeping the session's API URL, per-model settings, and attached skills), rename (`✎` / double-click / `F2`), and delete (`−`, with a themed `` warning confirmation modal showing message/token impact).
@@ -167,12 +167,12 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - Compact **`GPU %`** badge polled every 3s from `/api/ps` (green `100%`, amber on CPU spill, red CPU-only, with hover tooltip showing exact `VRAM / Total GiB`, CPU spill, and loaded context length).
   - Live streaming **`tk/s`** speed, locking to Ollama's exact `eval_count / eval_duration` on completion.
 - **Compact symbol top bar** (above Response, with hover tooltips and `✦` Auto suffix):
-  - **Preload (`` microchip):** Warms the selected model into VRAM (`POST /api/generate` with `prompt: ""` and current `num_ctx`) and immediately refreshes `GPU %`.
-  - **Model (`Ctrl+M`):** Expanding dropdown that automatically widens its popup to fit full model names.
-  - **Context (`` Auto-reset button, `Ctrl+K`):** Queries `/api/show` for `serving_context_length` and `max_ctx`, displaying `<ctx> ✦` in Auto mode; clicking the icon button resets to Auto. Presets from `1,024` to `262,144` (including `80K`, `112K`, `160K`, `192K`, `224K`, `262K`) plus direct typing with `k` shorthand (e.g. `12k`, `88k`).
-  - **Temperature (`` Auto-reset button, `Ctrl+T`):** Queries `/api/show` `parameters` for the model's default temperature (falling back to Ollama's `0.8` default), showing `<val> ✦` in Auto mode or `0.0`–`2.0`; clicking the icon button resets to Auto.
-  - **Repeat penalty (`` Auto-reset button, `Ctrl+R`):** Queries `/api/show` `parameters` for the model's default repeat penalty (falling back to Ollama's `1.1` default), showing `<val> ✦` in Auto mode or `0.5`–`2.0`; clicking the icon button resets to Auto.
-  - **Refresh (`↻`):** Refreshes `/api/tags` and model metadata.
+  - **Preload (`` microchip, `Alt+P`):** Warms the selected model into VRAM (`POST /api/generate` with `prompt: ""` and current `num_ctx`) and immediately refreshes `GPU %`.
+  - **Model (`Alt+M`):** Expanding dropdown that automatically widens its popup to fit full model names.
+  - **Context (`` Auto-reset button, `Alt+C` / `Alt+Shift+C`):** Queries `/api/show` for `serving_context_length` and `max_ctx`, displaying `<ctx> ✦` in Auto mode; clicking the icon button (or `Alt+Shift+C`) resets to Auto. Presets from `1,024` to `262,144` (including `80K`, `112K`, `160K`, `192K`, `224K`, `262K`) plus direct typing with `k` shorthand (e.g. `12k`, `88k`).
+  - **Temperature (`` Auto-reset button, `Alt+T` / `Alt+Shift+T`):** Queries `/api/show` `parameters` for the model's default temperature (falling back to Ollama's `0.8` default), showing `<val> ✦` in Auto mode or `0.0`–`2.0`; clicking the icon button (or `Alt+Shift+T`) resets to Auto.
+  - **Repeat penalty (`` Auto-reset button, `Alt+R` / `Alt+Shift+R`):** Queries `/api/show` `parameters` for the model's default repeat penalty (falling back to Ollama's `1.1` default), showing `<val> ✦` in Auto mode or `0.5`–`2.0`; clicking the icon button (or `Alt+Shift+R`) resets to Auto.
+  - **Refresh (`↻`, `F5`):** Refreshes `/api/tags` and model metadata.
 - **Universal green status bar:** Shares the bottom row with `Send`/`Stop`, displays compression progress/summaries and stream metrics, and confirms every persisted UI change (`— saved`).
 
 ### HiDPI, Wayland/Hyprland & Omarchy Fixes
@@ -189,22 +189,47 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 
 ## Keyboard Shortcuts
 
+Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**, **CachyOS** (Hyprland & KDE Plasma), **`Super/Meta`**, **`Ctrl+Alt`**, and standard clipboard/text-editing shortcuts. Press **`Ctrl+/`** inside the app at any time to view the live cheat sheet.
+
+### Core Chat & Universal
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Enter` | Send prompt (clears Prompt and resets cursor to top) |
 | `Ctrl+.` | Stop active generation or preload |
-| `Ctrl+B` | Collapse / expand Sessions sidebar |
-| `Ctrl+Shift+R` | Toggle Formatted / Raw Markdown view |
-| `Ctrl+M` | Open Model dropdown |
-| `Ctrl+K` | Focus Context size (`Down` for list, or type e.g. `80k` / `auto` + `Enter`) |
-| `Ctrl+T` | Focus Temperature (`Down` for list, or type e.g. `0.8` / `auto` + `Enter`) |
-| `Ctrl+R` | Focus Repeat penalty (`Down` for list, or type e.g. `1.15` / `auto` + `Enter`) |
-| `Ctrl+L` / `Esc` | Close open dropdown and focus Prompt |
+| `Esc` | Close open dropdown / modal, or focus Prompt |
+| `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |
+| `Ctrl+,` | Open Theme & Font editor |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
-| `F2` / Double-click | Rename selected session (in Sessions list) |
-| `Alt+Up` / `Alt+Down` | Move selected session up / down (in Sessions list) |
+| `F2` | Rename active session (works anywhere in the window) |
+| `F5` | Refresh model list from Ollama (`/api/tags`) |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | Switch to previous / next unlocked session |
 | `Enter` (in `API:` box) | Save API URL for current session & refresh models if changed |
-| Double-click vertical sash | Reset Prompt height to default 6 lines |
+| Double-click horizontal sash | Reset Prompt height to default 6 lines |
+
+### Model Bar, Server & Pickers (`Alt`)
+| Shortcut | Action |
+| --- | --- |
+| `Alt+M` | Open **M**odel dropdown |
+| `Alt+P` | **P**reload model into VRAM (``) |
+| `Alt+C` / `Alt+Shift+C` | Focus **C**ontext (`num_ctx`) / Reset Context to Auto (`✦`) |
+| `Alt+T` / `Alt+Shift+T` | Focus **T**emperature / Reset Temperature to Auto (`✦`) |
+| `Alt+R` / `Alt+Shift+R` | Focus **R**epeat penalty / Reset Repeat penalty to Auto (`✦`) |
+| `Alt+A` | Focus **A**PI URL field |
+| `Alt+S` | Open **S**ession switcher dropdown |
+| `Alt+K` | Open S**k**ills picker (``) |
+| `Alt+Up` / `Alt+Down` | Move selected session up / down (when Sessions sidebar is focused) |
+
+### Sessions & Mode Toggles (`Ctrl+Shift`)
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+S` | Toggle **S**essions sidebar |
+| `Ctrl+Shift+N` | **N**ew session |
+| `Ctrl+Shift+D` | **D**uplicate session (`Fork` / `Fresh` modal) |
+| `Ctrl+Shift+BackSpace` | Delete selected session (opens confirmation modal) |
+| `Ctrl+Shift+A` | Compact / **A**rchive context now (``) |
+| `Ctrl+Shift+T` | Toggle **T**hinking mode |
+| `Ctrl+Shift+W` | Toggle Auto **W**eb Search (``) |
+| `Ctrl+Shift+F` | Toggle **F**ormatted / Raw Markdown view |
 
 ---
 

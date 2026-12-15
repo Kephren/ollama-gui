@@ -5,7 +5,7 @@ Simple native desktop UI for the local Ollama server using Tkinter (built into P
 User-local patched override (~/.local/bin/ollama-gui) featuring:
 - HiDPI scaling, system font matching, configurable font size, and Ctrl++/Ctrl+-/Ctrl+0 zoom
 - CommonMark + GFM + LaTeX Markdown AST rendering (`markdown-it-py`) in the Response area
-- Hyprland/XWayland-safe dropdowns (mouse + full keyboard nav: Ctrl+M / Ctrl+K / Ctrl+T / Ctrl+L)
+- Hyprland/XWayland-safe dropdowns (mouse + 3-plane keyboard nav: Ctrl+/ for cheat sheet)
 - Live tk/s speed and context consumption telemetry (with num_ctx & temperature controls)
 - Multi-turn /api/chat sessions with drag/arrow reordering (top session = default)
 - Resizable horizontal and vertical panels (persisted)
@@ -1467,6 +1467,7 @@ class OllamaGUI(Window):
         self._order_dirty: bool = False
         self._last_config_mtime_ns: int = 0
         self._lock_dialog_open: bool = False
+        self._shortcuts_win: tk.Toplevel | None = None
 
         self._load_config()
         if self._follow_omarchy_theme:
@@ -2121,19 +2122,20 @@ class OllamaGUI(Window):
         self.sidebar_toggle_btn.pack(side="left", padx=(0, 8))
         self._attach_tooltip(
             self.sidebar_toggle_btn,
-            lambda: "Show Sessions sidebar (Ctrl+B)" if self._sidebar_collapsed else "Hide Sessions sidebar (Ctrl+B)",
+            lambda: "Show Sessions sidebar (Ctrl+Shift+S)" if self._sidebar_collapsed else "Hide Sessions sidebar (Ctrl+Shift+S)",
         )
 
         ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
         self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
         self.api_entry.bind("<Return>", lambda _e: (self._update_api_base(), "break")[1])
-        ttk.Button(top_frame, text="\uf0c7  Save API", command=self._update_api_base, style="TButton").pack(
-            side="left", padx=(6, 0)
-        )
-        ttk.Button(top_frame, text="\ue22b  Theme", command=self._open_theme_dialog, style="TButton").pack(
-            side="left", padx=(6, 0)
-        )
+        self._attach_tooltip(self.api_entry, "Ollama API URL (Alt+A — press Enter to save)")
+        save_api_btn = ttk.Button(top_frame, text="\uf0c7  Save API", command=self._update_api_base, style="TButton")
+        save_api_btn.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(save_api_btn, "Save API URL for active session (Enter in API box)")
+        theme_btn = ttk.Button(top_frame, text="\ue22b  Theme", command=self._open_theme_dialog, style="TButton")
+        theme_btn.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(theme_btn, "Theme & Font editor (Ctrl+,)")
         self.skills_btn = ttk.Button(top_frame, text="\uf19d  Skills", command=self._open_skills_dialog, style="TButton")
         self.skills_btn.pack(side="left", padx=(6, 0))
         self._attach_tooltip(self.skills_btn, self._skills_tooltip_text)
@@ -2182,17 +2184,17 @@ class OllamaGUI(Window):
         session_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
         new_btn = ttk.Button(session_buttons, text="+", command=self._new_session, style="SuccessOutline.TButton", width=2)
         new_btn.pack(side="left", expand=True, fill="x")
-        self._attach_tooltip(new_btn, "New session")
+        self._attach_tooltip(new_btn, "New session (Ctrl+Shift+N)")
         dup_btn = ttk.Button(
             session_buttons, text="\uf24d", command=self._duplicate_session, style="SymbolOutline.TButton", width=2
         )
         dup_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
-        self._attach_tooltip(dup_btn, "Duplicate selected session (Fork with history or start Fresh)")
+        self._attach_tooltip(dup_btn, "Duplicate selected session — Fork or Fresh (Ctrl+Shift+D)")
         del_btn = ttk.Button(
             session_buttons, text="−", command=self._delete_session, style="DangerOutline.TButton", width=2
         )
         del_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
-        self._attach_tooltip(del_btn, "Delete selected session")
+        self._attach_tooltip(del_btn, "Delete selected session (Ctrl+Shift+BackSpace)")
 
         session_order_buttons = ttk.Frame(session_frame)
         session_order_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 4))
@@ -2237,7 +2239,6 @@ class OllamaGUI(Window):
         self.session_list.bind("<B1-Motion>", self._on_session_drag_motion)
         self.session_list.bind("<ButtonRelease-1>", self._on_session_drag_end)
         self.session_list.bind("<Double-Button-1>", self._on_session_double_click)
-        self.session_list.bind("<F2>", lambda _e: self._rename_session())
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
@@ -2250,7 +2251,7 @@ class OllamaGUI(Window):
             style=self._toggle_style,
             cursor="hand2",
         )
-        self._attach_tooltip(self.formatted_cb, "Render formatted Markdown (turn off for raw text — Ctrl+Shift+R)")
+        self._attach_tooltip(self.formatted_cb, "Render formatted Markdown (turn off for raw text — Ctrl+Shift+F)")
 
         self.telemetry_frame = ttk.Frame(self.body_host)
         self.compact_btn = ttk.Button(
@@ -2263,7 +2264,7 @@ class OllamaGUI(Window):
         self.compact_btn.pack(side="left", padx=(0, 8))
         self._attach_tooltip(
             self.compact_btn,
-            f"Compact context now (auto-compress runs at {int(AUTO_COMPRESS_THRESHOLD * 100)}%)",
+            f"Compact context now (Ctrl+Shift+A — auto-compress runs at {int(AUTO_COMPRESS_THRESHOLD * 100)}%)",
         )
         self.ctx_label = ttk.Label(self.telemetry_frame, textvariable=self.ctx_label_var, style="Metric.TLabel")
         self.ctx_label.pack(side="left")
@@ -2351,7 +2352,7 @@ class OllamaGUI(Window):
         self._attach_tooltip(
             self.thinking_cb,
             lambda: (
-                "Enable/disable model thinking traces (disabling speeds up responses)"
+                "Enable/disable model thinking traces (Ctrl+Shift+T — disabling speeds up responses)"
                 if self._model_supports_thinking
                 else "Current model does not support thinking mode"
             ),
@@ -2367,7 +2368,7 @@ class OllamaGUI(Window):
         self.search_cb.pack(side="left", padx=(14, 0))
         self._attach_tooltip(
             self.search_cb,
-            "Auto web search — fetches top DuckDuckGo results and attaches them to your prompt",
+            "Auto web search — fetches top DuckDuckGo results (Ctrl+Shift+W)",
         )
 
         self.session_combo = ThemedDropdown(
@@ -2384,7 +2385,7 @@ class OllamaGUI(Window):
         )
         self._attach_tooltip(
             self.session_combo,
-            "Switch active session (\uf023 = open in another window)",
+            "Switch active session (Alt+S, Ctrl+PgUp/PgDn; \uf023 = open in another window)",
         )
 
         self.prompt_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
@@ -2425,7 +2426,7 @@ class OllamaGUI(Window):
         self.preload_btn = ttk.Button(
             self.body_host, text="\uf2db", command=self._on_preload_model, style="SymbolOutline.TButton", width=2
         )
-        self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (uses current Ctx)")
+        self._attach_tooltip(self.preload_btn, "Preload selected model into VRAM (Alt+P — uses current Ctx)")
         self.model_combo = ThemedDropdown(
             self.body_host,
             textvariable=self.model_var,
@@ -2438,6 +2439,7 @@ class OllamaGUI(Window):
             max_visible=10,
             min_popup_width=280,
         )
+        self._attach_tooltip(self.model_combo, "Select Ollama model (Alt+M)")
 
         self.model_right = ttk.Frame(self.body_host)
         self.ctx_auto_btn = ttk.Button(
@@ -2450,7 +2452,7 @@ class OllamaGUI(Window):
         self.ctx_auto_btn.pack(side="left", padx=(0, 2))
         self._attach_tooltip(
             self.ctx_auto_btn,
-            lambda: f"Context size / num_ctx (Ctrl+K) — click to reset to Auto ({self._auto_ctx_label()})",
+            lambda: f"Context size / num_ctx (Alt+C) — click or Alt+Shift+C to reset to Auto ({self._auto_ctx_label()})",
         )
         self.ctx_combo = ThemedDropdown(
             self.model_right,
@@ -2477,7 +2479,7 @@ class OllamaGUI(Window):
         self.temp_auto_btn.pack(side="left", padx=(0, 2))
         self._attach_tooltip(
             self.temp_auto_btn,
-            lambda: f"Temperature (Ctrl+T) — click to reset to Auto ({self._auto_temp_label()})",
+            lambda: f"Temperature (Alt+T) — click or Alt+Shift+T to reset to Auto ({self._auto_temp_label()})",
         )
         self.temp_combo = ThemedDropdown(
             self.model_right,
@@ -2505,7 +2507,7 @@ class OllamaGUI(Window):
         self.rep_auto_btn.pack(side="left", padx=(0, 2))
         self._attach_tooltip(
             self.rep_auto_btn,
-            lambda: f"Repeat penalty (Ctrl+R) — 1.12–1.18 curbs loops; click to reset to Auto ({self._auto_rep_label()})",
+            lambda: f"Repeat penalty (Alt+R) — click or Alt+Shift+R to reset to Auto ({self._auto_rep_label()})",
         )
         self.rep_combo = ThemedDropdown(
             self.model_right,
@@ -2527,7 +2529,7 @@ class OllamaGUI(Window):
             self.model_right, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=2
         )
         refresh_btn.pack(side="left")
-        self._attach_tooltip(refresh_btn, "Refresh models")
+        self._attach_tooltip(refresh_btn, "Refresh models (F5)")
 
         # Keep right-anchored controls stacked above left strips if the window gets very narrow
         self.telemetry_frame.lift()
@@ -2686,33 +2688,68 @@ class OllamaGUI(Window):
         widget.bind("<Leave>", cancel_or_hide, add="+")
         widget.bind("<ButtonPress>", cancel_or_hide, add="+")
 
-    def _bind_shortcuts(self) -> None:
-        for seq in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
-            self.bind_all(seq, lambda _e: self._change_font_size(1))
-        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
-            self.bind_all(seq, lambda _e: self._change_font_size(-1))
-        for seq in ("<Control-0>", "<Control-KP_0>"):
-            self.bind_all(seq, lambda _e: self._set_font_size(DEFAULT_FONT_SIZE))
+    def _bind_main(self, sequences: tuple[str, ...] | list[str] | str, action: object) -> None:
+        """Bind global shortcut(s) that only fire inside the main window (never behind open modals)."""
+        seqs = (sequences,) if isinstance(sequences, str) else sequences
 
-        # Keyboard-first navigation for dropdowns & prompt
-        self.bind_all("<Control-m>", lambda _e: self._focus_dropdown(self.model_combo, open_list=True))
-        self.bind_all("<Control-M>", lambda _e: self._focus_dropdown(self.model_combo, open_list=True))
-        self.bind_all("<Control-k>", lambda _e: self._focus_dropdown(self.ctx_combo, open_list=False))
-        self.bind_all("<Control-K>", lambda _e: self._focus_dropdown(self.ctx_combo, open_list=False))
-        self.bind_all("<Control-t>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
-        self.bind_all("<Control-T>", lambda _e: self._focus_dropdown(self.temp_combo, open_list=False))
-        self.bind_all("<Control-r>", lambda _e: self._focus_dropdown(self.rep_combo, open_list=False))
-        self.bind_all("<Control-R>", lambda _e: self._toggle_raw_mode())
-        self.bind_all("<Control-Shift-R>", lambda _e: self._toggle_raw_mode())
-        self.bind_all("<Control-b>", lambda _e: self._toggle_sidebar())
-        self.bind_all("<Control-B>", lambda _e: self._toggle_sidebar())
-        self.bind_all("<Control-period>", lambda _e: self._on_stop_generation())
-        self.bind_all("<Control-l>", lambda _e: self._focus_prompt())
-        self.bind_all("<Control-L>", lambda _e: self._focus_prompt())
-        self.bind_all("<Escape>", self._on_global_escape)
+        def _handler(event: tk.Event) -> str | None:
+            try:
+                if event.widget.winfo_toplevel() is not self:
+                    return None
+            except Exception:
+                pass
+            action()  # type: ignore[operator]
+            return "break"
+
+        for seq in seqs:
+            self.bind_all(seq, _handler)
+
+    def _bind_shortcuts(self) -> None:
+        # Plane 1: Universal & Core Chat (zero Super/Meta, zero Ctrl+Alt, zero Ctrl+<letter> editing clashes)
+        self._bind_main(("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"), lambda: self._change_font_size(1))
+        self._bind_main(("<Control-minus>", "<Control-KP_Subtract>"), lambda: self._change_font_size(-1))
+        self._bind_main(("<Control-0>", "<Control-KP_0>"), lambda: self._set_font_size(DEFAULT_FONT_SIZE))
+        self._bind_main("<Control-period>", self._on_stop_generation)
+        self._bind_main(("<Control-slash>", "<Control-KP_Divide>"), self._open_shortcuts_dialog)
+        self._bind_main("<Control-comma>", self._open_theme_dialog)
+        self._bind_main("<F2>", self._rename_session)
+        self._bind_main("<F5>", self._refresh_models)
+        self._bind_main("<Control-Prior>", lambda: self._cycle_session(-1))
+        self._bind_main("<Control-Next>", lambda: self._cycle_session(1))
+        self._bind_main("<Escape>", self._on_global_escape)
+
+        # Plane 2: Alt + <First Letter> = Model Bar, Server & Pickers (Alt+Shift resets to Auto ✦)
+        self._bind_main("<Alt-m>", lambda: self._focus_dropdown(self.model_combo, open_list=True))
+        self._bind_main("<Alt-p>", self._on_preload_model)
+        self._bind_main("<Alt-c>", lambda: self._focus_dropdown(self.ctx_combo, open_list=False))
+        self._bind_main(("<Alt-Shift-C>", "<Alt-Shift-c>"), self._reset_ctx_to_auto)
+        self._bind_main("<Alt-t>", lambda: self._focus_dropdown(self.temp_combo, open_list=False))
+        self._bind_main(("<Alt-Shift-T>", "<Alt-Shift-t>"), self._reset_temp_to_auto)
+        self._bind_main("<Alt-r>", lambda: self._focus_dropdown(self.rep_combo, open_list=False))
+        self._bind_main(("<Alt-Shift-R>", "<Alt-Shift-r>"), self._reset_rep_to_auto)
+        self._bind_main("<Alt-a>", self._focus_api_entry)
+        self._bind_main("<Alt-s>", lambda: self._focus_dropdown(self.session_combo, open_list=True))
+        self._bind_main("<Alt-k>", self._open_skills_dialog)
+
+        # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
+        self._bind_main(("<Control-Shift-S>", "<Control-Shift-s>"), self._toggle_sidebar)
+        self._bind_main(("<Control-Shift-N>", "<Control-Shift-n>"), self._new_session)
+        self._bind_main(("<Control-Shift-D>", "<Control-Shift-d>"), self._duplicate_session)
+        self._bind_main("<Control-Shift-BackSpace>", self._delete_session)
+        self._bind_main(("<Control-Shift-A>", "<Control-Shift-a>"), self._on_compact_now)
+        self._bind_main(("<Control-Shift-T>", "<Control-Shift-t>"), self._toggle_thinking_shortcut)
+        self._bind_main(("<Control-Shift-W>", "<Control-Shift-w>"), self._toggle_search_shortcut)
+        self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._toggle_raw_mode)
 
     def _focus_dropdown(self, dd: ThemedDropdown, open_list: bool = False) -> str:
         dd.focus_input(open_list=open_list)
+        return "break"
+
+    def _focus_api_entry(self) -> str:
+        ThemedDropdown.close_any()
+        self.api_entry.focus_set()
+        self.api_entry.selection_range(0, "end")
+        self.api_entry.icursor("end")
         return "break"
 
     def _focus_prompt(self) -> str:
@@ -2720,10 +2757,40 @@ class OllamaGUI(Window):
         self.prompt_text.focus_set()
         return "break"
 
-    def _on_global_escape(self, _event: tk.Event) -> str:
+    def _on_global_escape(self, _event: object = None) -> str:
         if ThemedDropdown.close_any():
             return "break"
         self.prompt_text.focus_set()
+        return "break"
+
+    def _toggle_thinking_shortcut(self) -> str:
+        if not self._model_supports_thinking:
+            self.status_var.set("Current model does not support thinking mode")
+            return "break"
+        self.thinking_var.set(not self.thinking_var.get())
+        self._on_thinking_toggled()
+        return "break"
+
+    def _toggle_search_shortcut(self) -> str:
+        self.auto_search_var.set(not self.auto_search_var.get())
+        self._on_search_toggled()
+        return "break"
+
+    def _cycle_session(self, delta: int) -> str:
+        ThemedDropdown.close_any()
+        keys = list(self.sessions.keys())
+        if len(keys) <= 1:
+            return "break"
+        self._remote_locks = _scan_remote_session_locks()
+        current = self.session_var.get()
+        start_idx = keys.index(current) if current in keys else 0
+        for step in range(1, len(keys)):
+            cand = keys[(start_idx + delta * step) % len(keys)]
+            if cand != current and cand not in self._remote_locks:
+                self._switch_to_session(cand, forced=False)
+                self.prompt_text.focus_set()
+                return "break"
+        self.status_var.set("No other unlocked sessions available")
         return "break"
 
     def _change_font_size(self, delta: int) -> str:
@@ -6417,7 +6484,7 @@ class OllamaGUI(Window):
     def _skills_tooltip_text(self) -> str:
         active = self._active_skill_paths()
         if not active:
-            return f"Attach SKILL.md / SKILLS.md files to this session\nDefault folder: {DEFAULT_SKILLS_DIR}"
+            return f"Attach SKILL.md / SKILLS.md files to this session (Alt+K)\nDefault folder: {DEFAULT_SKILLS_DIR}"
         lines: list[str] = []
         total_tok = 0
         for raw_p in active:
@@ -6706,6 +6773,182 @@ class OllamaGUI(Window):
         close_btn.pack(side="right")
 
         win.bind("<Escape>", lambda _e: win.destroy())
+        close_btn.focus_set()
+        win.after_idle(close_btn.focus_set)
+
+    def _open_shortcuts_dialog(self) -> None:
+        """Open a themed 3-plane Keyboard Shortcuts cheat sheet (Ctrl+/)."""
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
+        if self._shortcuts_win is not None:
+            try:
+                if self._shortcuts_win.winfo_exists():
+                    self._shortcuts_win.destroy()
+                    self._shortcuts_win = None
+                    return
+            except Exception:
+                self._shortcuts_win = None
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        border = self._computed_colors["border_subtle"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+        key_font = ("monospace", max(MIN_FONT_SIZE, ui_sz - 1), "bold")
+
+        win = tk.Toplevel(self)
+        self._shortcuts_win = win
+        win.title("Keyboard Shortcuts")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        def _close() -> None:
+            self._shortcuts_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+
+        hdr = tk.Frame(win, bg=bg)
+        hdr.pack(fill="x", padx=18, pady=(14, 8))
+        tk.Label(
+            hdr,
+            text="\uf11c  Keyboard Shortcuts",
+            bg=bg,
+            fg=accent,
+            font=("sans-serif", ui_sz + 2, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            hdr,
+            text="Conflict-free 3-plane layout (no Super/Meta, Ctrl+Alt, or standard editing clashes)",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", small_sz),
+        ).pack(anchor="w", pady=(2, 0))
+
+        sections_left = [
+            (
+                "Core Chat & Universal",
+                [
+                    ("Ctrl + Enter", "Send prompt"),
+                    ("Ctrl + .", "Stop generation or preload"),
+                    ("Esc", "Close popup / focus Prompt"),
+                    ("Ctrl + /", "Toggle this shortcuts sheet"),
+                    ("Ctrl + ,", "Open Theme & Font editor"),
+                    ("Ctrl + = / - / 0", "Zoom font in / out / reset"),
+                    ("F2", "Rename active session"),
+                    ("F5", "Refresh model list"),
+                    ("Ctrl + PgUp / PgDn", "Previous / next unlocked session"),
+                    ("Enter (in API box)", "Save API URL for session"),
+                ],
+            ),
+            (
+                "Sessions & Mode Toggles  (Ctrl + Shift)",
+                [
+                    ("Ctrl + Shift + S", "Toggle Sessions sidebar"),
+                    ("Ctrl + Shift + N", "New session"),
+                    ("Ctrl + Shift + D", "Duplicate session (Fork / Fresh)"),
+                    ("Ctrl + Shift + BkSp", "Delete session (with confirmation)"),
+                    ("Ctrl + Shift + A", "Compact / archive context now"),
+                    ("Ctrl + Shift + T", "Toggle Thinking mode"),
+                    ("Ctrl + Shift + W", "Toggle Auto Web Search"),
+                    ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
+                ],
+            ),
+        ]
+        sections_right = [
+            (
+                "Model Bar, Server & Pickers  (Alt)",
+                [
+                    ("Alt + M", "Open Model dropdown"),
+                    ("Alt + P", "Preload model into VRAM"),
+                    ("Alt + C", "Focus Context size (num_ctx)"),
+                    ("Alt + Shift + C", "Reset Context to Auto (✦)"),
+                    ("Alt + T", "Focus Temperature"),
+                    ("Alt + Shift + T", "Reset Temperature to Auto (✦)"),
+                    ("Alt + R", "Focus Repeat penalty"),
+                    ("Alt + Shift + R", "Reset Repeat penalty to Auto (✦)"),
+                    ("Alt + A", "Focus API URL field"),
+                    ("Alt + S", "Open Session switcher dropdown"),
+                    ("Alt + K", "Open Skills picker"),
+                    ("Alt + Up / Down", "Reorder session (sidebar focused)"),
+                ],
+            ),
+        ]
+
+        cols = tk.Frame(win, bg=bg)
+        cols.pack(fill="both", expand=True, padx=18, pady=(2, 10))
+
+        def _build_column(parent: tk.Widget, secs: list[tuple[str, list[tuple[str, str]]]], side_pad: tuple[int, int]) -> None:
+            col = tk.Frame(parent, bg=bg)
+            col.pack(side="left", fill="both", expand=True, padx=side_pad)
+            for idx, (title, rows) in enumerate(secs):
+                card = tk.Frame(col, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
+                card.pack(fill="x", pady=(0 if idx == 0 else 10, 0))
+                tk.Label(
+                    card,
+                    text=title,
+                    bg=panel,
+                    fg=accent,
+                    font=("sans-serif", small_sz, "bold"),
+                    anchor="w",
+                ).pack(fill="x", padx=12, pady=(8, 4))
+                grid = tk.Frame(card, bg=panel)
+                grid.pack(fill="x", padx=12, pady=(0, 8))
+                for r_i, (combo, desc) in enumerate(rows):
+                    tk.Label(
+                        grid,
+                        text=combo,
+                        bg=bg,
+                        fg=text,
+                        font=key_font,
+                        padx=6,
+                        pady=2,
+                        anchor="w",
+                    ).grid(row=r_i, column=0, sticky="w", pady=2, padx=(0, 10))
+                    tk.Label(
+                        grid,
+                        text=desc,
+                        bg=panel,
+                        fg=text,
+                        font=("sans-serif", small_sz),
+                        anchor="w",
+                    ).grid(row=r_i, column=1, sticky="w", pady=2)
+
+        _build_column(cols, sections_left, (0, 8))
+        _build_column(cols, sections_right, (8, 0))
+
+        footer = tk.Frame(win, bg=bg)
+        footer.pack(fill="x", padx=18, pady=(2, 14))
+        close_btn = ttk.Button(
+            footer,
+            text="\uf00d  Close",
+            command=_close,
+            style="Secondary.TButton",
+        )
+        close_btn.pack(side="left")
+        tk.Label(
+            footer,
+            text="Double-click the horizontal sash to reset Prompt height to 6 lines",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", max(MIN_FONT_SIZE, small_sz - 1)),
+        ).pack(side="right")
+
+        win.bind("<Escape>", lambda _e: (_close(), "break")[1])
+        win.bind("<Control-slash>", lambda _e: (_close(), "break")[1])
+        win.bind("<Control-KP_Divide>", lambda _e: (_close(), "break")[1])
+
+        win.update_idletasks()
+        px = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_reqwidth()) // 2)
+        py = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_reqheight()) // 2)
+        win.geometry(f"+{px}+{py}")
         close_btn.focus_set()
         win.after_idle(close_btn.focus_set)
 
