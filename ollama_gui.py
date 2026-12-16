@@ -3650,6 +3650,9 @@ class OllamaGUI(Window):
         self._ac_items: list[tuple[str, str]] = []
         self._ac_span: tuple[str, str] | None = None
         self._ac_after_id: str | None = None
+        self._ghost_suffix: str = ""
+        self._ghost_word_start: str = ""
+        self._ghost_full_word: str = ""
         self._vim_msg: str = ""
         self._vim_cmd_active: bool = False
         self._thinking_block_overrides: dict[str, set[int]] = {}
@@ -4946,11 +4949,12 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-x>", self._on_prompt_cut)
         self.prompt_text.bind("<Control-a>", self._on_prompt_select_all)
         self.prompt_text.bind("<Button-3>", self._on_prompt_context_menu)
-        self.prompt_text.bind("<ButtonPress-1>", lambda _e: self._close_ac_popup(), add="+")
+        self.prompt_text.bind("<ButtonPress-1>", lambda _e: (self._close_ac_popup(), self._clear_ghost_text()), add="+")
         self.prompt_text.bind("<ButtonRelease-1>", lambda _e: self._update_vim_bar(), add="+")
         self.prompt_text.bind("<Control-space>", self._on_prompt_ac_trigger)
         self.prompt_text.bind("<Control-n>", lambda _e: self._move_ac_selection(1) if self._ac_popup is not None else None)
         self.prompt_text.bind("<Control-p>", lambda _e: self._move_ac_selection(-1) if self._ac_popup is not None else None)
+        self.prompt_text.bind("<Right>", self._on_prompt_right_key)
         self.prompt_text.bind("<KeyPress>", self._on_prompt_key_press)
         self.prompt_text.bind("<KeyRelease>", self._on_prompt_key_release, add="+")
         self.prompt_text.bind("<Up>", self._on_prompt_up_key)
@@ -5364,6 +5368,7 @@ class OllamaGUI(Window):
             return "break"
         if self._close_ac_popup():
             return "break"
+        self._clear_ghost_text()
         if ThemedDropdown.close_any():
             return "break"
         if self.vim_mode_var.get() and self.focus_get() is self.prompt_text:
@@ -5451,9 +5456,11 @@ class OllamaGUI(Window):
                 self._close_slash_popup()
             if focused not in (self.prompt_text, self._ac_listbox, self._ac_popup):
                 self._close_ac_popup()
+                self._clear_ghost_text()
         except Exception:
             self._close_slash_popup()
             self._close_ac_popup()
+            self._clear_ghost_text()
 
     def _slash_matches_for_input(self, raw: str) -> list[tuple[str, str, bool]]:
         """Return matching (insert_text, description, needs_arg) rows for the live `/` popup."""
@@ -5503,22 +5510,25 @@ class OllamaGUI(Window):
             return
         if self.vim_mode_var.get() and self._vim_mode != "insert":
             self._close_ac_popup()
+            self._clear_ghost_text()
             return
         try:
-            raw = self.prompt_text.get("1.0", "end-1c")
+            raw = self._get_prompt_text_clean()
         except Exception:
             return
         matches = self._slash_matches_for_input(raw)
         if matches:
             self._close_ac_popup()
+            self._clear_ghost_text()
             self._show_slash_popup(matches)
             return
         self._close_slash_popup()
         if ks in ("Left", "Right", "Home", "End", "Prior", "Next", "space", "comma", "period", "semicolon", "colon"):
             self._close_ac_popup()
+            self._clear_ghost_text()
             return
         if self.spellcheck_var.get():
-            self._schedule_autocomplete()
+            self._schedule_ghost_autocomplete()
 
     def _show_slash_popup(self, items: list[tuple[str, str, bool]]) -> None:
         self._slash_items = list(items)
@@ -5616,6 +5626,17 @@ class OllamaGUI(Window):
         if self._ac_popup is not None:
             self._accept_ac_selection()
             return "break"
+        if self._ghost_suffix and (not self.vim_mode_var.get() or self._vim_mode == "insert"):
+            self._accept_ghost_text()
+            return "break"
+        return None
+
+    def _on_prompt_right_key(self, _e: tk.Event) -> str | None:
+        if self.vim_mode_var.get() and self._vim_mode != "insert":
+            return self._vim_move_cursor("l")
+        if self._ghost_suffix:
+            self._accept_ghost_text()
+            return "break"
         return None
 
     def _on_prompt_slash_return(self, _e: tk.Event) -> str | None:
@@ -5624,6 +5645,7 @@ class OllamaGUI(Window):
             return "break"
         if self._ac_popup is not None:
             self._close_ac_popup()
+        self._clear_ghost_text()
         return None
 
     def _accept_slash_selection(self, execute_if_complete: bool = False) -> None:
@@ -5663,6 +5685,12 @@ class OllamaGUI(Window):
             )
         except tk.TclError:
             self.prompt_text.tag_configure("spell_error", underline=True)
+        mono_sz = self._font_size
+        self.prompt_text.tag_configure(
+            "ac_ghost",
+            foreground=self._theme["muted"],
+            font=("monospace", mono_sz, "italic"),
+        )
 
     def _vim_rail_tooltip(self) -> str:
         if not self.vim_mode_var.get():
@@ -5674,7 +5702,7 @@ class OllamaGUI(Window):
         if not self._spell_checker.available:
             return "Spellcheck & Autocomplete unavailable (install hunspell + hunspell-en_us)"
         state = f"ON ({self._spell_checker.dictionary_label})" if self.spellcheck_var.get() else "OFF"
-        return f"Spellcheck & Autocomplete: {state} — Tab accepts suggestions, Ctrl+Space triggers (click or /spell)"
+        return f"Spellcheck & Inline Autocomplete: {state} — Tab/→ accepts ghost text, Ctrl+Space for menu (click or /spell)"
 
     def _rail_btn_base_colors(self, btn: tk.Label) -> tuple[str, str]:
         panel = self._theme["panel"]
@@ -5784,6 +5812,7 @@ class OllamaGUI(Window):
             self.status_var.set(f"\ueb7e  Spellcheck & Autocomplete ON ({self._spell_checker.dictionary_label}) — saved")
         else:
             self._close_ac_popup()
+            self._clear_ghost_text()
             self.prompt_text.tag_remove("spell_error", "1.0", "end")
             self.status_var.set("\ueb7e  Spellcheck & Autocomplete OFF — saved")
         self._schedule_save_config()
@@ -5807,7 +5836,7 @@ class OllamaGUI(Window):
         if not (self.spellcheck_var.get() and self._spell_checker.available):
             return
         try:
-            raw = self.prompt_text.get("1.0", "end-1c")
+            raw = self._get_prompt_text_clean()
         except Exception:
             return
         if not raw.strip():
@@ -5861,6 +5890,7 @@ class OllamaGUI(Window):
     def _stash_session_draft(self, session_name: str) -> None:
         if not session_name or not hasattr(self, "prompt_text"):
             return
+        self._clear_ghost_text()
         try:
             txt = self.prompt_text.get("1.0", "end-1c")
         except Exception:
@@ -5890,6 +5920,7 @@ class OllamaGUI(Window):
             pass
 
     def _clear_prompt_after_send(self, session_name: str | None = None) -> None:
+        self._clear_ghost_text()
         sess = session_name if session_name is not None else self.session_var.get()
         if sess:
             self._session_drafts.pop(sess, None)
@@ -5931,6 +5962,7 @@ class OllamaGUI(Window):
             hist.append(clean)
 
     def _set_prompt_content(self, text: str) -> None:
+        self._clear_ghost_text()
         self.prompt_text.edit_separator()
         self.prompt_text.delete("1.0", "end")
         if text:
@@ -6070,16 +6102,163 @@ class OllamaGUI(Window):
         start_col = m.start(1)
         return prefix, f"{line_no}.{start_col}", ins
 
-    def _schedule_autocomplete(self, delay_ms: int = 120) -> None:
+    # --- Fish-Style Inline Ghost Autocomplete (Tab / Right to accept) + On-Demand Ctrl+Space Menu ---
+
+    def _get_prompt_text_clean(self) -> str:
+        """Return Prompt text with any temporary inline `ac_ghost` suffix stripped."""
+        t = self.prompt_text
+        raw = t.get("1.0", "end-1c")
+        try:
+            ranges = t.tag_ranges("ac_ghost")
+        except Exception:
+            ranges = ()
+        if not ranges:
+            return raw
+        parts: list[str] = []
+        pos = "1.0"
+        for i in range(0, len(ranges), 2):
+            st, en = str(ranges[i]), str(ranges[i + 1])
+            parts.append(t.get(pos, st))
+            pos = en
+        parts.append(t.get(pos, "end-1c"))
+        return "".join(parts)
+
+    def _clear_ghost_text(self) -> bool:
+        """Remove inline ghost suggestion without touching the Undo stack or cursor position."""
         if self._ac_after_id is not None:
             try:
                 self.after_cancel(self._ac_after_id)
             except Exception:
                 pass
             self._ac_after_id = None
-        self._ac_after_id = self.after(delay_ms, lambda: self._update_autocomplete(min_len=3))
+        had_ghost = bool(self._ghost_suffix)
+        self._ghost_suffix = ""
+        self._ghost_word_start = ""
+        self._ghost_full_word = ""
+        if not hasattr(self, "prompt_text"):
+            return had_ghost
+        t = self.prompt_text
+        try:
+            ranges = t.tag_ranges("ac_ghost")
+            if not ranges:
+                return had_ghost
+            had_ghost = True
+            prev_undo = bool(int(t.cget("undo")))
+            if prev_undo:
+                t.configure(undo=False)
+            try:
+                for i in range(len(ranges) - 2, -1, -2):
+                    t.delete(ranges[i], ranges[i + 1])
+            finally:
+                if prev_undo:
+                    t.configure(undo=True)
+        except Exception:
+            pass
+        return had_ghost
+
+    def _accept_ghost_text(self) -> None:
+        if not self._ghost_suffix:
+            return
+        full_word = self._ghost_full_word
+        word_start = self._ghost_word_start
+        suffix = self._ghost_suffix
+        self._clear_ghost_text()
+        t = self.prompt_text
+        try:
+            ins = t.index("insert")
+            t.edit_separator()
+            if word_start and full_word:
+                t.delete(word_start, ins)
+                t.insert(word_start, full_word)
+                t.mark_set("insert", f"{word_start}+{len(full_word)}c")
+            else:
+                t.insert(ins, suffix)
+                t.mark_set("insert", f"{ins}+{len(suffix)}c")
+            t.edit_separator()
+            t.see("insert")
+            self._schedule_spellcheck(delay_ms=60)
+            self._update_vim_bar()
+        except Exception:
+            pass
+
+    def _schedule_ghost_autocomplete(self, delay_ms: int = 85) -> None:
+        if self._ac_after_id is not None:
+            try:
+                self.after_cancel(self._ac_after_id)
+            except Exception:
+                pass
+            self._ac_after_id = None
+        self._ac_after_id = self.after(delay_ms, self._update_ghost_autocomplete)
+
+    def _update_ghost_autocomplete(self) -> None:
+        self._ac_after_id = None
+        self._clear_ghost_text()
+        if not self.spellcheck_var.get():
+            return
+        if self._slash_popup is not None or self._hist_popup is not None or self._prompt_context_menu is not None or self._ac_popup is not None:
+            return
+        if self.vim_mode_var.get() and self._vim_mode != "insert":
+            return
+        if self.focus_get() is not self.prompt_text:
+            return
+        t = self.prompt_text
+        try:
+            if t.tag_ranges("sel"):
+                return
+            ins = t.index("insert")
+            char_after = t.get(ins, f"{ins}+1c")
+        except Exception:
+            return
+        # Only render inline ghost text at end-of-line so existing text never shifts rightward!
+        if char_after not in ("", "\n"):
+            return
+        found = self._ac_prefix_at_cursor()
+        if found is None:
+            return
+        prefix, start_idx, end_idx = found
+        if len(prefix) < 3:
+            return
+        items = self._spell_checker.complete_prefix(
+            prefix,
+            session_words=self._active_session_vocab(),
+            limit=4,
+        )
+        if not items:
+            return
+        # Pick best prefix match: allow 3+ chars for active-session vocab (✦), require 4+ chars for general dictionary
+        chosen: str | None = None
+        low_p = prefix.lower()
+        for word, kind in items:
+            if kind == "fix":
+                continue
+            if not word.lower().startswith(low_p) or len(word) <= len(prefix):
+                continue
+            if kind == "session" or len(prefix) >= 4:
+                chosen = word
+                break
+        if not chosen:
+            return
+        suffix = chosen[len(prefix) :]
+        if not suffix:
+            return
+        try:
+            prev_undo = bool(int(t.cget("undo")))
+            if prev_undo:
+                t.configure(undo=False)
+            try:
+                t.insert(end_idx, suffix, ("ac_ghost",))
+                t.mark_set("insert", end_idx)
+            finally:
+                if prev_undo:
+                    t.configure(undo=True)
+            self._ghost_suffix = suffix
+            self._ghost_word_start = start_idx
+            self._ghost_full_word = chosen
+        except Exception:
+            self._clear_ghost_text()
 
     def _on_prompt_ac_trigger(self, _e: tk.Event | None = None) -> str:
+        self._clear_ghost_text()
         self._update_autocomplete(min_len=1, manual=True)
         return "break"
 
@@ -6420,6 +6599,7 @@ class OllamaGUI(Window):
     # --- Standard Prompt Editing (Word Delete, Undo/Redo, Safe Copy/Paste, Right-Click Menu) ---
 
     def _on_prompt_ctrl_backspace(self, _e: tk.Event) -> str:
+        self._clear_ghost_text()
         try:
             if self.prompt_text.tag_ranges("sel"):
                 self.prompt_text.edit_separator()
@@ -6441,6 +6621,7 @@ class OllamaGUI(Window):
         return "break"
 
     def _on_prompt_ctrl_delete(self, _e: tk.Event) -> str:
+        self._clear_ghost_text()
         try:
             if self.prompt_text.tag_ranges("sel"):
                 self.prompt_text.edit_separator()
@@ -6462,6 +6643,7 @@ class OllamaGUI(Window):
         return "break"
 
     def _on_prompt_undo(self, _e: tk.Event | None = None) -> str:
+        self._clear_ghost_text()
         try:
             self.prompt_text.edit_undo()
             self._schedule_spellcheck()
@@ -6470,6 +6652,7 @@ class OllamaGUI(Window):
         return "break"
 
     def _on_prompt_redo(self, _e: tk.Event | None = None) -> str:
+        self._clear_ghost_text()
         try:
             self.prompt_text.edit_redo()
             self._schedule_spellcheck()
@@ -6509,6 +6692,7 @@ class OllamaGUI(Window):
             return ""
 
     def _on_prompt_paste(self, _e: tk.Event | None = None) -> str:
+        self._clear_ghost_text()
         clip = self._read_clipboard_text()
         if not clip:
             return "break"
@@ -6525,6 +6709,7 @@ class OllamaGUI(Window):
         return "break"
 
     def _on_prompt_select_all(self, _e: tk.Event | None = None) -> str:
+        self._clear_ghost_text()
         try:
             self.prompt_text.tag_add("sel", "1.0", "end-1c")
             self.prompt_text.mark_set("insert", "end-1c")
@@ -6561,6 +6746,7 @@ class OllamaGUI(Window):
         return was_open
 
     def _on_prompt_context_menu(self, event: tk.Event) -> str:
+        self._clear_ghost_text()
         self._close_slash_popup()
         self._close_ac_popup()
         self._close_history_popup()
@@ -6723,6 +6909,7 @@ class OllamaGUI(Window):
         self._vim_pending = ""
         if mode != "insert":
             self._close_ac_popup()
+            self._clear_ghost_text()
         if mode in ("insert", "normal"):
             try:
                 self.prompt_text.tag_remove("sel", "1.0", "end")
@@ -7122,6 +7309,21 @@ class OllamaGUI(Window):
         self._schedule_spellcheck()
 
     def _on_prompt_key_press(self, event: tk.Event) -> str | None:
+        ks = getattr(event, "keysym", "")
+        if self._ghost_suffix and ks not in (
+            "Shift_L",
+            "Shift_R",
+            "Control_L",
+            "Control_R",
+            "Alt_L",
+            "Alt_R",
+            "Super_L",
+            "Super_R",
+            "Caps_Lock",
+            "Tab",
+            "Right",
+        ):
+            self._clear_ghost_text()
         if not self.vim_mode_var.get() or self._vim_mode == "insert":
             return None
         # Never intercept Ctrl / Alt / Super chords (Ctrl+C/V/X/A/Z/R/Enter, Alt+Enter, etc.)
@@ -8650,6 +8852,7 @@ class OllamaGUI(Window):
         if override_prompt is not None:
             prompt = override_prompt.strip()
         else:
+            self._clear_ghost_text()
             prompt = self.prompt_text.get("1.0", "end").strip()
             if not prompt:
                 messagebox.showwarning("Prompt required", "Please enter an image prompt to send to ComfyUI.")
@@ -8728,6 +8931,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_ac_popup()
+        self._clear_ghost_text()
         self._close_history_popup()
         self._on_ctx_changed(announce=False)
         self._on_temp_changed(announce=False)
@@ -14008,7 +14212,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Z / Ctrl+Shift+Z", "Undo / Redo in Prompt (Vim: u / U)"),
                     ("Ctrl + BkSp / Del", "Delete word left / right"),
                     ("Ctrl+C/V/X & Ctrl+Shift+V", "Copy / Paste / Cut (works in all Vim modes)"),
-                    ("Tab / Ctrl + Space", "Accept word autocomplete / trigger manually (Ctrl+N/P cycle)"),
+                    ("Tab / → (or Ctrl+Space)", "Accept inline ghost autocomplete / open full menu"),
                     ("Right-click (in Prompt)", "Spell suggestions, dictionary & edit menu"),
                     ("Prompt rail ( /  / )", "Toggle Vim mode (/vim), Spellcheck (/spell), History"),
                     ("Vim Normal / Visual", "hjkl w/b/e 0/^/$ gg/G f/t i/a/o dd/yy/p diw/ciw v/V"),
