@@ -5816,6 +5816,36 @@ class OllamaGUI(Window):
             "<ButtonRelease-1>", lambda _e: self._on_text_release(self.ws_doc_text, is_output=False), add="+"
         )
 
+        # Bottom Document Info Bar (flush with bottom of app under Column 2)
+        doc_info_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 2))
+        self.ws_doc_info_bar = tk.Frame(
+            self.body_host,
+            bg=self._computed_colors["code_bg"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+        )
+        self.ws_doc_info_left = tk.Label(
+            self.ws_doc_info_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=self._theme["muted"],
+            font=doc_info_font,
+            anchor="w",
+            padx=8,
+        )
+        self.ws_doc_info_left.pack(side="left", fill="x", expand=True, pady=2)
+        self.ws_doc_info_right = tk.Label(
+            self.ws_doc_info_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=accent,
+            font=doc_info_font,
+            anchor="e",
+            padx=8,
+        )
+        self.ws_doc_info_right.pack(side="right", pady=2)
+
         self._configure_markdown_tags()
 
         # Vertical sash between Response (top) and Prompt (bottom)
@@ -6014,30 +6044,23 @@ class OllamaGUI(Window):
         self.ws_edit_label.pack(side="left", fill="x", expand=True, pady=2)
         self.ws_edit_label.bind("<ButtonRelease-1>", lambda _e: self._open_editing_workspace_file_external())
         self._attach_tooltip(self.ws_edit_label, self._ws_edit_label_tooltip)
-        self.ws_edit_close_btn = ttk.Button(
-            self.ws_edit_bar,
-            text="\uf00d Close",
-            command=self._close_workspace_file_editor,
-            style="TButton",
-        )
-        self.ws_edit_close_btn.pack(side="right", padx=(4, 4), pady=2)
-        self._attach_tooltip(self.ws_edit_close_btn, "Close file editor & restore chat draft (Esc / :q)")
         self.ws_edit_discuss_btn = ttk.Button(
             self.ws_edit_bar,
-            text="\uf075 Save & Discuss",
+            text="\uf075 Commit & Discuss",
             command=self._save_and_discuss_workspace_file,
             style="TButton",
         )
-        self.ws_edit_discuss_btn.pack(side="right", padx=(4, 0), pady=2)
-        self._attach_tooltip(self.ws_edit_discuss_btn, "Save changes to disk and return to chat referencing this file")
+        self.ws_edit_discuss_btn.pack(side="right", padx=(4, 4), pady=2)
+        self._attach_tooltip(self.ws_edit_discuss_btn, "Commit changes to disk and return to chat referencing this file")
         self.ws_edit_save_btn = ttk.Button(
             self.ws_edit_bar,
-            text="\uf0c7 Save",
+            text="\uf0c7",
             command=lambda: self._save_workspace_file_from_prompt(close_after=False),
-            style="AccentOutline.TButton",
+            style="SymbolOutline.TButton",
+            width=2,
         )
         self.ws_edit_save_btn.pack(side="right", padx=(4, 0), pady=2)
-        self._attach_tooltip(self.ws_edit_save_btn, "Save file to disk (Ctrl+Enter or Vim :w)")
+        self._attach_tooltip(self.ws_edit_save_btn, "Save checkpoint without exiting editor (Vim :w)")
         self.ws_edit_dirty_lbl = tk.Label(
             self.ws_edit_bar,
             text="",
@@ -6206,6 +6229,17 @@ class OllamaGUI(Window):
             self.direct_search_btn,
             "Direct web search + AI summary (Ctrl+Shift+Enter)",
         )
+        self.ws_cancel_btn = ttk.Button(
+            self.body_host,
+            text="\uf00d  Cancel",
+            command=self._close_workspace_file_editor,
+            style="Secondary.TButton",
+            width=8,
+        )
+        self._attach_tooltip(
+            self.ws_cancel_btn,
+            "Cancel editing & return to LLM chat (Esc / Vim :q; :q! forces discard)",
+        )
         self.submit_btn = ttk.Button(
             self.body_host, text="\uf1d8  Send", command=self._on_generate, style="Accent.TButton", width=9
         )
@@ -6215,9 +6249,13 @@ class OllamaGUI(Window):
                 "Stop generation (Ctrl+.)"
                 if self._busy
                 else (
-                    "Send in Online mode — AI decides if web search is needed (Ctrl+Enter)"
-                    if self.auto_search_var.get()
-                    else "Send prompt (local/private — Ctrl+Enter)"
+                    "Commit changes to disk & return to LLM chat (Ctrl+Enter / Vim :wq)"
+                    if self._editing_workspace_file is not None
+                    else (
+                        "Send in Online mode — AI decides if web search is needed (Ctrl+Enter)"
+                        if self.auto_search_var.get()
+                        else "Send prompt (local/private — Ctrl+Enter)"
+                    )
                 )
             ),
         )
@@ -10541,11 +10579,97 @@ class OllamaGUI(Window):
         code_bg = self._computed_colors["code_bg"]
         border = self._computed_colors["border_subtle"]
         accent = self._theme["accent"]
+        muted = self._theme["muted"]
         ap_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        info_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 2))
         self.ws_doc_header.configure(bg=code_bg, highlightbackground=border)
         if hasattr(self, "ws_doc_approval_bar"):
             self.ws_doc_approval_bar.configure(bg=code_bg, highlightbackground=accent)
             self.ws_doc_approval_lbl.configure(bg=code_bg, fg=accent, font=ap_font)
+        if hasattr(self, "ws_doc_info_bar"):
+            self.ws_doc_info_bar.configure(bg=code_bg, highlightbackground=border)
+            self.ws_doc_info_left.configure(bg=code_bg, fg=muted, font=info_font)
+            self.ws_doc_info_right.configure(bg=code_bg, font=info_font)
+
+    def _update_ws_doc_info_bar(
+        self,
+        rel: str = "",
+        content: str = "",
+        *,
+        is_diff_view: bool = False,
+        added: int = 0,
+        removed: int = 0,
+    ) -> None:
+        if not hasattr(self, "ws_doc_info_left"):
+            return
+        sess = self.session_var.get()
+        cfg = self._session_workspace_config(sess)
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        warn = self._computed_colors["warn"]
+        success = self._computed_colors["success"]
+
+        if not rel or rel == "(no documents)":
+            self.ws_doc_info_left.configure(text="No document selected")
+            self.ws_doc_info_right.configure(text="", fg=muted)
+            return
+
+        ext = Path(rel).suffix.lower()
+        fmt_map = {
+            ".md": "Markdown",
+            ".markdown": "Markdown",
+            ".txt": "Text",
+            ".rst": "reST",
+            ".org": "Org",
+            ".log": "Log",
+            ".json": "JSON",
+            ".yaml": "YAML",
+            ".yml": "YAML",
+            ".toml": "TOML",
+            ".csv": "CSV",
+            ".tsv": "TSV",
+            ".ini": "INI",
+            ".conf": "Conf",
+            ".xml": "XML",
+        }
+        base_fmt = fmt_map.get(ext, ext.lstrip(".").upper() or "Text")
+        if is_diff_view:
+            view_fmt = f"Diff ({base_fmt})"
+        elif self.formatted_mode_var.get():
+            view_fmt = base_fmt
+        else:
+            view_fmt = f"Raw ({base_fmt})"
+
+        n_lines = len(content.splitlines()) if content else 0
+        n_words = len(content.split()) if content else 0
+        n_bytes = len(content.encode("utf-8")) if content else 0
+        est_tok = max(1, n_bytes // 4) if n_bytes else 0
+        sz_str = f"{n_bytes} B" if n_bytes < 1024 else f"{n_bytes / 1024:.1f} KB"
+        if is_diff_view and (added or removed):
+            left_txt = f"{view_fmt} • +{added}/-{removed}L"
+        else:
+            left_txt = f"{view_fmt} • {n_lines}L • {n_words}W • ~{est_tok:,} tok • {sz_str}"
+        self.ws_doc_info_left.configure(text=left_txt)
+
+        ed = self._editing_workspace_file
+        editing_this = ed is not None and str(ed.get("rel") or "") == rel and ed.get("session") == sess
+        if self._pending_ws_approval is not None:
+            self.ws_doc_info_right.configure(text="Approval pending", fg=accent)
+        elif editing_this:
+            is_dirty = self.prompt_text.get("1.0", "end-1c") != str(ed.get("orig_content", ""))
+            if is_dirty:
+                self.ws_doc_info_right.configure(text="● unsaved • Ctrl+Enter commit", fg=warn)
+            else:
+                self.ws_doc_info_right.configure(text="Editing in Prompt", fg=accent)
+        else:
+            mode_lbl = "YOLO" if cfg.get("mode") == "yolo" else "Approval/Diff"
+            last_info = self._ws_doc_last_diffs.get(f"{sess}::{rel}")
+            if last_info:
+                a_l = int(last_info.get("added") or 0)
+                r_l = int(last_info.get("removed") or 0)
+                self.ws_doc_info_right.configure(text=f"+{a_l}/-{r_l}L • {mode_lbl}", fg=success)
+            else:
+                self.ws_doc_info_right.configure(text=mode_lbl, fg=muted)
 
     def _refresh_ws_doc_controls(self) -> None:
         sess = self.session_var.get()
@@ -10589,8 +10713,19 @@ class OllamaGUI(Window):
                 self.session_workspaces[sess]["active_doc"] = active_doc
         self.ws_doc_var.set(active_doc if active_doc else "(no documents)")
 
-        # Show "Diff" toggle pill if this document has a recent recorded edit diff
-        has_last_diff = bool(active_doc and f"{sess}::{active_doc}" in self._ws_doc_last_diffs and self._pending_ws_approval is None)
+        # Show "Diff" toggle pill if this doc has a recent recorded diff OR unsaved Prompt edits vs disk
+        ed = self._editing_workspace_file
+        has_unsaved_prompt_diff = (
+            ed is not None
+            and str(ed.get("rel") or "") == active_doc
+            and ed.get("session") == sess
+            and self.prompt_text.get("1.0", "end-1c") != str(ed.get("orig_content", ""))
+        )
+        has_last_diff = bool(
+            active_doc
+            and self._pending_ws_approval is None
+            and (f"{sess}::{active_doc}" in self._ws_doc_last_diffs or has_unsaved_prompt_diff)
+        )
         if hasattr(self, "ws_doc_diff_btn"):
             if has_last_diff:
                 if not self.ws_doc_diff_btn.winfo_manager():
@@ -10702,8 +10837,58 @@ class OllamaGUI(Window):
             return
         self._ws_doc_preview_after_id = self.after(180, self._flush_ws_doc_live_preview)
 
+    def _ws_doc_anchor_fraction_for_widget_y(self, target_screen_y: float, fallback: float = 0.5) -> float:
+        """Convert an absolute screen Y coordinate into a [0.08..0.90] vertical anchor fraction inside ws_doc_text."""
+        dt = self.ws_doc_text
+        try:
+            dt_y = float(dt.winfo_rooty())
+            dt_h = float(dt.winfo_height())
+            if dt_h > 40:
+                return max(0.08, min(0.90, (target_screen_y - dt_y) / dt_h))
+        except Exception:
+            pass
+        return fallback
+
+    def _scroll_ws_doc_to_line(self, target_dt_line: int | None, fallback_frac: float, anchor_vp: float) -> None:
+        """Scroll ws_doc_text so `target_dt_line` sits at `anchor_vp` (0=top..1=bottom) inside its viewport."""
+        dt = self.ws_doc_text
+        try:
+            dt_total = max(1, int(dt.index("end-1c").split(".")[0]))
+            first_v, last_v = dt.yview()
+            vis_span = max(0.05, float(last_v) - float(first_v))
+            if vis_span >= 0.99:
+                return
+            center_frac = ((target_dt_line - 1) / max(1, dt_total - 1)) if target_dt_line is not None else fallback_frac
+            desired_top = max(0.0, min(1.0 - vis_span, center_frac - vis_span * anchor_vp))
+            dt.yview_moveto(desired_top)
+        except Exception:
+            pass
+
+    def _find_rendered_anchor_line(self, anchor_text: str, approx_frac: float) -> int | None:
+        dt = self.ws_doc_text
+        if not anchor_text:
+            return None
+        try:
+            rendered_lines = dt.get("1.0", "end-1c").splitlines()
+        except Exception:
+            return None
+        dt_total = len(rendered_lines)
+        if dt_total <= 1:
+            return None
+        approx_line = max(1, min(dt_total, int(round(approx_frac * (dt_total - 1))) + 1))
+        best_dist = 10**9
+        best_idx: int | None = None
+        for idx, r_ln in enumerate(rendered_lines, start=1):
+            r_low = r_ln.lower()
+            if anchor_text in r_low or (len(anchor_text) >= 12 and anchor_text[:20] in r_low):
+                dist = abs(idx - approx_line)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+        return best_idx
+
     def _sync_ws_doc_scroll_to_prompt(self) -> None:
-        """Scroll Column 2 (`ws_doc_text`) to match the active cursor position in `prompt_text`."""
+        """Scroll Column 2 (`ws_doc_text`) so the line being edited aligns horizontally with the Prompt cursor."""
         ed = self._editing_workspace_file
         if ed is None or not self._is_ws_doc_pane_visible() or self._pending_ws_approval is not None:
             return
@@ -10729,6 +10914,19 @@ class OllamaGUI(Window):
             dt.yview_moveto(1.0)
             return
 
+        # Compute exact horizontal alignment anchor from Prompt cursor's screen Y inside full-height Column 2!
+        anchor_vp = 0.78
+        try:
+            pt_root_y = float(pt.winfo_rooty())
+            dl = pt.dlineinfo("insert")
+            if dl is not None:
+                cursor_screen_y = pt_root_y + float(dl[1]) + float(dl[3]) * 0.5
+            else:
+                cursor_screen_y = pt_root_y + float(pt.winfo_height()) * 0.5
+            anchor_vp = self._ws_doc_anchor_fraction_for_widget_y(cursor_screen_y, fallback=0.78)
+        except Exception:
+            pass
+
         frac = (cur_line - 1) / max(1, pt_total - 1)
         target_dt_line: int | None = None
         if not self.formatted_mode_var.get():
@@ -10744,28 +10942,55 @@ class OllamaGUI(Window):
                 if len(cleaned) >= 4:
                     anchor = cleaned[:48].lower()
                     break
-            if anchor:
-                approx_line = max(1, min(dt_total, int(round(frac * (dt_total - 1))) + 1))
-                rendered_lines = dt.get("1.0", "end-1c").splitlines()
-                best_dist = 10**9
-                for idx, r_ln in enumerate(rendered_lines, start=1):
-                    r_low = r_ln.lower()
-                    if anchor in r_low or (len(anchor) >= 12 and anchor[:20] in r_low):
-                        dist = abs(idx - approx_line)
-                        if dist < best_dist:
-                            best_dist = dist
-                            target_dt_line = idx
+            target_dt_line = self._find_rendered_anchor_line(anchor, frac)
+        self._scroll_ws_doc_to_line(target_dt_line, frac, anchor_vp)
 
+    def _sync_ws_doc_scroll_to_results_diff(self, diff_txt: str, full_content: str) -> None:
+        """Scroll Column 2 so the LLM's first changed hunk aligns horizontally with the Results viewport."""
+        if not self._is_ws_doc_pane_visible() or self._pending_ws_approval is not None or self._ws_doc_show_diff:
+            return
+        dt = self.ws_doc_text
         try:
-            first_v, last_v = dt.yview()
-            vis_span = max(0.05, float(last_v) - float(first_v))
-            if vis_span >= 0.99:
-                return
-            center_frac = ((target_dt_line - 1) / max(1, dt_total - 1)) if target_dt_line is not None else frac
-            desired_top = max(0.0, min(1.0 - vis_span, center_frac - vis_span * 0.38))
-            dt.yview_moveto(desired_top)
+            dt_total = max(1, int(dt.index("end-1c").split(".")[0]))
+        except Exception:
+            return
+        if dt_total <= 1:
+            return
+
+        # Horizontal alignment anchor matching Results viewport (~40% down Results height)
+        anchor_vp = 0.30
+        try:
+            ot = self.output_text
+            ot_h = float(ot.winfo_height())
+            if ot_h > 40:
+                res_screen_y = float(ot.winfo_rooty()) + ot_h * 0.40
+                anchor_vp = self._ws_doc_anchor_fraction_for_widget_y(res_screen_y, fallback=0.30)
         except Exception:
             pass
+
+        # Parse first changed hunk line number & first added text snippet from unified diff
+        new_start_line: int | None = None
+        first_added_anchor = ""
+        for ln in diff_txt.splitlines():
+            if new_start_line is None and ln.startswith("@@"):
+                m_h = re.search(r"\+(\d+)", ln)
+                if m_h:
+                    new_start_line = max(1, int(m_h.group(1)))
+            elif ln.startswith("+") and not ln.startswith("+++") and not first_added_anchor:
+                raw_add = ln[1:].strip()
+                cleaned = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s*)+", "", raw_add)
+                cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "").strip()
+                if len(cleaned) >= 4:
+                    first_added_anchor = cleaned[:48].lower()
+
+        src_total = max(1, len(full_content.splitlines()))
+        frac = ((new_start_line - 1) / max(1, src_total - 1)) if new_start_line is not None else 0.0
+        target_dt_line: int | None = None
+        if not self.formatted_mode_var.get():
+            target_dt_line = max(1, min(dt_total, new_start_line)) if new_start_line is not None else 1
+        elif first_added_anchor:
+            target_dt_line = self._find_rendered_anchor_line(first_added_anchor, frac)
+        self._scroll_ws_doc_to_line(target_dt_line, frac, anchor_vp)
 
     def _flush_ws_doc_live_preview(self) -> None:
         self._ws_doc_preview_after_id = None
@@ -10823,13 +11048,18 @@ class OllamaGUI(Window):
 
         pend = self._pending_ws_approval
         if pend is not None:
-            self._insert_diff_into_text(
-                t,
-                str(pend.get("diff") or ""),
-                str(pend.get("new_content") or ""),
-            )
+            p_diff = str(pend.get("diff") or "")
+            p_new = str(pend.get("new_content") or "")
+            self._insert_diff_into_text(t, p_diff, p_new)
             t.configure(state="disabled")
             t.yview_moveto(0.0)
+            self._update_ws_doc_info_bar(
+                str(pend.get("rel") or ""),
+                p_new,
+                is_diff_view=True,
+                added=int(pend.get("added") or 0),
+                removed=int(pend.get("removed") or 0),
+            )
             return
 
         sess = self.session_var.get()
@@ -10838,41 +11068,64 @@ class OllamaGUI(Window):
         if root is None or not rel or rel == "(no documents)":
             t.insert("end", "No Workspace document selected.\n\nUse Alt+W to attach a folder or create a document, or ask Ollama to create one.", ("md_raw",))
             t.configure(state="disabled")
+            self._update_ws_doc_info_bar("", "")
             return
 
         diff_key = f"{sess}::{rel}"
-        if self._ws_doc_show_diff and diff_key in self._ws_doc_last_diffs:
-            info = self._ws_doc_last_diffs[diff_key]
-            self._insert_diff_into_text(
-                t,
-                str(info.get("diff") or ""),
-                str(info.get("new_content") or ""),
-            )
-            t.configure(state="disabled")
-            t.yview_moveto(0.0)
-            return
+        ed = self._editing_workspace_file
+        editing_this = ed is not None and str(ed.get("rel") or "") == rel and ed.get("session") == sess
+        if self._ws_doc_show_diff:
+            if editing_this:
+                cur_p = self.prompt_text.get("1.0", "end-1c")
+                orig_p = str(ed.get("orig_content", ""))
+                if cur_p != orig_p:
+                    u_diff, u_add, u_rem = _build_workspace_diff(orig_p, cur_p, rel)
+                    self._insert_diff_into_text(t, u_diff, cur_p)
+                    t.configure(state="disabled")
+                    t.yview_moveto(0.0)
+                    self._update_ws_doc_info_bar(rel, cur_p, is_diff_view=True, added=u_add, removed=u_rem)
+                    return
+            if diff_key in self._ws_doc_last_diffs:
+                info = self._ws_doc_last_diffs[diff_key]
+                self._insert_diff_into_text(
+                    t,
+                    str(info.get("diff") or ""),
+                    str(info.get("new_content") or ""),
+                )
+                t.configure(state="disabled")
+                t.yview_moveto(0.0)
+                self._update_ws_doc_info_bar(
+                    rel,
+                    str(info.get("new_content") or ""),
+                    is_diff_view=True,
+                    added=int(info.get("added") or 0),
+                    removed=int(info.get("removed") or 0),
+                )
+                return
 
         content: str | None = override_content
         if content is None:
-            ed = self._editing_workspace_file
-            if ed is not None and str(ed.get("rel") or "") == rel and ed.get("session") == sess:
+            if editing_this:
                 content = self.prompt_text.get("1.0", "end-1c")
             else:
                 target, _r, err = _resolve_workspace_path(root, rel, must_exist=True)
                 if target is None:
                     t.insert("end", f"Document unavailable: {err}", ("md_error",))
                     t.configure(state="disabled")
+                    self._update_ws_doc_info_bar(rel, "")
                     return
                 try:
                     content = target.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
                     t.insert("end", f"Could not read {rel}: {exc}", ("md_error",))
                     t.configure(state="disabled")
+                    self._update_ws_doc_info_bar(rel, "")
                     return
 
         if not content:
             t.insert("end", f"(Empty document: {rel})", ("md_raw",))
             t.configure(state="disabled")
+            self._update_ws_doc_info_bar(rel, "")
             return
 
         if not self.formatted_mode_var.get():
@@ -10892,6 +11145,7 @@ class OllamaGUI(Window):
                 self._md_target = None
 
         t.configure(state="disabled")
+        self._update_ws_doc_info_bar(rel, content, is_diff_view=False)
         if sync_to_prompt:
             self._sync_ws_doc_scroll_to_prompt()
         else:
@@ -10925,6 +11179,9 @@ class OllamaGUI(Window):
                 if cur_p == str(ed.get("orig_content", "")):
                     ed["orig_content"] = new_content
                     self._set_prompt_content(new_content)
+            self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=False)
+            self._sync_ws_doc_scroll_to_results_diff(diff_txt, new_content)
+            return
         self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=(kind == "read"))
 
     def _resolve_inline_ws_approval(self, approved: bool) -> None:
@@ -10985,6 +11242,10 @@ class OllamaGUI(Window):
         cur = self.prompt_text.get("1.0", "end-1c")
         is_dirty = cur != str(ed.get("orig_content", ""))
         self.ws_edit_dirty_lbl.configure(text="● modified" if is_dirty else "")
+        self._refresh_ws_doc_controls()
+        rel = str(ed.get("rel") or "")
+        if rel and self.ws_doc_var.get().strip() == rel and not self._ws_doc_show_diff:
+            self._update_ws_doc_info_bar(rel, cur, is_diff_view=False)
 
     def _open_editing_workspace_file_external(self) -> None:
         ed = self._editing_workspace_file
@@ -11058,7 +11319,7 @@ class OllamaGUI(Window):
         self._set_busy_ui(False)
         self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=True)
         self.prompt_text.focus_set()
-        self.status_var.set(f"\uf040  Editing {rel} in Prompt — Ctrl+Enter or :w to save (Esc / :q to close)")
+        self.status_var.set(f"\uf040  Editing {rel} — Ctrl+Enter/:wq commits & returns to chat • :w saves • Esc/:q cancels")
         return True
 
     def _save_workspace_file_from_prompt(self, *, close_after: bool = False) -> bool:
@@ -11068,7 +11329,9 @@ class OllamaGUI(Window):
         root = ed["root"]
         target = ed["path"]
         rel = str(ed["rel"])
+        sess = str(ed.get("session") or self.session_var.get())
         assert isinstance(root, Path) and isinstance(target, Path)
+        old_content = str(ed.get("orig_content", ""))
         content = self.prompt_text.get("1.0", "end-1c")
         if len(content.encode("utf-8")) > WORKSPACE_MAX_WRITE_BYTES:
             self.status_var.set(f"File exceeds {WORKSPACE_MAX_WRITE_BYTES // 1024} KB safety cap")
@@ -11081,19 +11344,29 @@ class OllamaGUI(Window):
         except Exception as exc:
             self.status_var.set(f"Failed to save {rel}: {exc}")
             return False
+        if content != old_content:
+            diff_txt, added, removed = _build_workspace_diff(old_content, content, rel)
+            self._ws_doc_last_diffs[f"{sess}::{rel}"] = {
+                "diff": diff_txt,
+                "new_content": content,
+                "added": added,
+                "removed": removed,
+            }
         ed["orig_content"] = content
         ed["is_new"] = False
         self.ws_edit_label.configure(text=f"\uf15c  {rel}")
         self._refresh_ws_edit_dirty_indicator()
         self._update_workspace_button()
         if self._is_ws_doc_pane_visible():
-            self._render_ws_doc_pane()
-        self.status_var.set(f"\uf0c7  Saved {rel} ({len(content.splitlines())} lines) — {target}")
+            self._render_ws_doc_pane(sync_to_prompt=not close_after)
         if self.vim_mode_var.get():
             self._vim_msg = f'"{rel}" {len(content.splitlines())}L written'
             self._update_vim_bar()
         if close_after:
             self._close_workspace_file_editor(force=True, announce=False)
+            self.status_var.set(f"\uf0c7  Committed {rel} ({len(content.splitlines())} lines) — back to LLM chat")
+        else:
+            self.status_var.set(f"\uf0c7  Saved {rel} ({len(content.splitlines())} lines) — still editing")
         return True
 
     def _save_and_discuss_workspace_file(self) -> None:
@@ -11137,9 +11410,12 @@ class OllamaGUI(Window):
         self._editing_workspace_file = None
         self._set_prompt_content(saved_draft)
         self._set_busy_ui(False)
+        self._refresh_ws_doc_controls()
+        if self._is_ws_doc_pane_visible():
+            self._render_ws_doc_pane()
         self._layout_body(force=True)
         if announce:
-            self.status_var.set(f"Closed {rel} — restored chat prompt")
+            self.status_var.set(f"Cancelled {rel} edit — restored LLM chat prompt")
         self.prompt_text.focus_set()
         return True
 
@@ -12329,13 +12605,11 @@ class OllamaGUI(Window):
             self._place_if_changed(self.h_sash, sw, 0, 7, h)
             self._sidebar_placed = True
 
-        # Unified left/right rails so Top bar, Model bar, headers, text areas, scrollbars, and bottom row align flush
+        # Unified left/right rails so Top bar, Model bar, and shared Response/Telemetry header align flush
         text_left = 0 if self._sidebar_collapsed else chat_x + 6
         right_edge = w
-        scroll_x = right_edge - sb_w
-        text_w = max(80, scroll_x - text_left)
 
-        # Top model & settings bar above Response
+        # Top model & settings bar (full width)
         model_y = 2
         avail_model_w = max(120, right_edge - text_left)
         mr_w = min(model_right_w, max(0, avail_model_w - preload_w - 84))
@@ -12345,35 +12619,110 @@ class OllamaGUI(Window):
         self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
         self._place_if_changed(self.model_right, right_edge, model_y, mr_w, model_h, anchor="ne")
 
-        # Bottom row: Universal Status (left) + optional [] ComfyUI + [] Direct Search + Send/Stop (right)
-        bot_row_y = h - bot_row_h
-        status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
-        next_right_x = right_edge - send_w
-        if self.auto_search_var.get():
-            ds_w = max(send_h, self.direct_search_btn.winfo_reqwidth() + 4)
-            next_right_x -= 6
-            self._place_if_changed(self.direct_search_btn, next_right_x, bot_row_y, ds_w, send_h, anchor="ne")
-            self.direct_search_btn.lift()
-            next_right_x -= ds_w
-        else:
-            self.direct_search_btn.place_forget()
-            self._place_cache.pop(self.direct_search_btn, None)
-        if self.comfy_var.get():
-            dc_w = max(send_h, self.direct_comfy_btn.winfo_reqwidth() + 4)
-            next_right_x -= 6
-            self._place_if_changed(self.direct_comfy_btn, next_right_x, bot_row_y, dc_w, send_h, anchor="ne")
-            self.direct_comfy_btn.lift()
-            next_right_x -= dc_w
-        else:
-            self.direct_comfy_btn.place_forget()
-            self._place_cache.pop(self.direct_comfy_btn, None)
-        status_w = max(60, (next_right_x - 10) - text_left)
-        self._place_if_changed(self.status_label, text_left, status_y, status_w, status_h)
-        self._place_if_changed(self.submit_btn, right_edge, bot_row_y, send_w, send_h, anchor="ne")
-
-        # Vertical split between Model bar and bottom row: Response (top) | sash | 6-line Prompt (bottom)
+        # Shared View & Telemetry bar (full width above both Chat Column and Document Column)
         o_hdr_y = model_y + model_h + 8
         o_text_y = o_hdr_y + o_hdr_h + 6
+        self._place_if_changed(self.response_toggles, text_left, o_hdr_y, height=o_hdr_h)
+        self._place_if_changed(self.telemetry_frame, right_edge, o_hdr_y, height=o_hdr_h, anchor="ne")
+
+        # Full-height 2-column split below o_text_y: Chat Column (left) | doc_sash | Document Column (right, top-to-bottom)
+        total_area_w = max(80, right_edge - text_left)
+        show_doc_col = self._is_ws_doc_pane_visible() and total_area_w >= 500
+        bot_row_y = h - bot_row_h
+        status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
+
+        if show_doc_col:
+            sash_w = 7
+            min_left_col = 260
+            min_doc_col = 220
+            doc_col_w = int(round((total_area_w - sash_w) * self._doc_pane_ratio))
+            doc_col_w = max(min_doc_col, min(total_area_w - sash_w - min_left_col, doc_col_w))
+            left_col_w = max(min_left_col, total_area_w - sash_w - doc_col_w)
+            chat_right = text_left + left_col_w
+            doc_sash_x = chat_right
+            doc_x = doc_sash_x + sash_w
+            doc_full_w = max(80, right_edge - doc_x)
+            doc_scroll_x = right_edge - sb_w
+            doc_text_w = max(80, doc_scroll_x - doc_x)
+
+            # Draggable vertical sash spanning from top of Results all the way to bottom of app
+            self._place_if_changed(self.doc_sash, doc_sash_x, o_text_y, sash_w, max(40, h - o_text_y))
+
+            # Column 2: Header (flush w/ top of Results) -> optional Approval bar -> Doc Text -> Bottom Info bar
+            dh_h = max(30, self.ws_doc_header.winfo_reqheight(), int(round(28 * self._ui_scaling)))
+            self._place_if_changed(self.ws_doc_header, doc_x, o_text_y, doc_full_w, dh_h)
+            dt_y = o_text_y + dh_h + 3
+            if self._pending_ws_approval is not None and hasattr(self, "ws_doc_approval_bar"):
+                ap_h = max(32, self.ws_doc_approval_bar.winfo_reqheight(), int(round(30 * self._ui_scaling)))
+                self._place_if_changed(self.ws_doc_approval_bar, doc_x, dt_y, doc_full_w, ap_h)
+                dt_y += ap_h + 3
+            else:
+                if hasattr(self, "ws_doc_approval_bar"):
+                    self.ws_doc_approval_bar.place_forget()
+                    self._place_cache.pop(self.ws_doc_approval_bar, None)
+            dt_bottom = bot_row_y - 6
+            dt_h = max(40, dt_bottom - dt_y)
+            self._place_if_changed(self.ws_doc_text, doc_x, dt_y, doc_text_w, dt_h)
+            self._place_if_changed(self.ws_doc_scroll, doc_scroll_x, dt_y, sb_w, dt_h)
+            if hasattr(self, "ws_doc_info_bar"):
+                self._place_if_changed(self.ws_doc_info_bar, doc_x, bot_row_y, doc_full_w, bot_row_h)
+        else:
+            chat_right = right_edge
+            for w_hide in (
+                getattr(self, "doc_sash", None),
+                getattr(self, "ws_doc_header", None),
+                getattr(self, "ws_doc_approval_bar", None),
+                getattr(self, "ws_doc_text", None),
+                getattr(self, "ws_doc_scroll", None),
+                getattr(self, "ws_doc_info_bar", None),
+            ):
+                if w_hide is not None:
+                    w_hide.place_forget()
+                    self._place_cache.pop(w_hide, None)
+
+        chat_col_w = max(80, chat_right - text_left)
+        chat_scroll_x = chat_right - sb_w
+        chat_text_w = max(80, chat_scroll_x - text_left)
+
+        # Bottom row of Chat Column: Status (left) + [Cancel][Commit] (when editing file) OR [Comfy][Search][Send/Stop]
+        next_right_x = chat_right - send_w
+        if self._editing_workspace_file is not None and not self._busy:
+            for wb in (self.direct_search_btn, self.direct_comfy_btn):
+                wb.place_forget()
+                self._place_cache.pop(wb, None)
+            if hasattr(self, "ws_cancel_btn"):
+                cn_w = max(72, self.ws_cancel_btn.winfo_reqwidth())
+                next_right_x -= 6
+                self._place_if_changed(self.ws_cancel_btn, next_right_x, bot_row_y, cn_w, send_h, anchor="ne")
+                self.ws_cancel_btn.lift()
+                next_right_x -= cn_w
+        else:
+            if hasattr(self, "ws_cancel_btn"):
+                self.ws_cancel_btn.place_forget()
+                self._place_cache.pop(self.ws_cancel_btn, None)
+            if self.auto_search_var.get():
+                ds_w = max(send_h, self.direct_search_btn.winfo_reqwidth() + 4)
+                next_right_x -= 6
+                self._place_if_changed(self.direct_search_btn, next_right_x, bot_row_y, ds_w, send_h, anchor="ne")
+                self.direct_search_btn.lift()
+                next_right_x -= ds_w
+            else:
+                self.direct_search_btn.place_forget()
+                self._place_cache.pop(self.direct_search_btn, None)
+            if self.comfy_var.get():
+                dc_w = max(send_h, self.direct_comfy_btn.winfo_reqwidth() + 4)
+                next_right_x -= 6
+                self._place_if_changed(self.direct_comfy_btn, next_right_x, bot_row_y, dc_w, send_h, anchor="ne")
+                self.direct_comfy_btn.lift()
+                next_right_x -= dc_w
+            else:
+                self.direct_comfy_btn.place_forget()
+                self._place_cache.pop(self.direct_comfy_btn, None)
+        status_w = max(60, (next_right_x - 10) - text_left)
+        self._place_if_changed(self.status_label, text_left, status_y, status_w, status_h)
+        self._place_if_changed(self.submit_btn, chat_right, bot_row_y, send_w, send_h, anchor="ne")
+
+        # Vertical split inside Chat Column: Results (top) | v_sash | Prompt (bottom)
         prompt_bottom = bot_row_y - 8
         min_resp_bottom = o_text_y + 80
         max_ph = max(72, prompt_bottom - 7 - 6 - min_resp_bottom)
@@ -12387,20 +12736,20 @@ class OllamaGUI(Window):
         p_text_h = max(28, prompt_bottom - p_text_y)
 
         toggles_w = self.prompt_toggles.winfo_reqwidth()
-        max_sess_w = max(90, right_edge - (text_left + toggles_w + 12))
+        max_sess_w = max(70, chat_right - (text_left + toggles_w + 10))
         sess_dd_w = min(self.session_combo.winfo_reqwidth(), max_sess_w)
         sess_h = max(28, min(p_hdr_h, self.session_combo.winfo_reqheight()))
         sess_y = p_hdr_y + max(0, (p_hdr_h - sess_h) // 2)
         self._place_if_changed(self.prompt_toggles, text_left, p_hdr_y, height=p_hdr_h)
-        self._place_if_changed(self.session_combo, right_edge, sess_y, sess_dd_w, sess_h, anchor="ne")
+        self._place_if_changed(self.session_combo, chat_right, sess_y, sess_dd_w, sess_h, anchor="ne")
         rail_w = max(26, int(round(24 * self._ui_scaling)))
-        rail_x = scroll_x - rail_w
+        rail_x = chat_scroll_x - rail_w
         p_text_w = max(80, rail_x - text_left - 2)
         pt_top = p_text_y
         pt_avail_h = p_text_h
         if self._editing_workspace_file is not None and hasattr(self, "ws_edit_bar"):
             ws_h = max(28, self.ws_edit_bar.winfo_reqheight(), int(round(26 * self._ui_scaling)))
-            self._place_if_changed(self.ws_edit_bar, text_left, p_text_y, max(80, right_edge - text_left), ws_h)
+            self._place_if_changed(self.ws_edit_bar, text_left, p_text_y, chat_col_w, ws_h)
             pt_top = p_text_y + ws_h + 3
             pt_avail_h = max(24, p_text_h - ws_h - 3)
         else:
@@ -12418,92 +12767,27 @@ class OllamaGUI(Window):
                 self._place_cache.pop(self.vim_bar, None)
             self._place_if_changed(self.prompt_text, text_left, pt_top, p_text_w, pt_avail_h)
         self._place_if_changed(self.prompt_rail, rail_x, pt_top, rail_w, pt_avail_h)
-        self._place_if_changed(self.prompt_scroll, scroll_x, pt_top, sb_w, pt_avail_h)
+        self._place_if_changed(self.prompt_scroll, chat_scroll_x, pt_top, sb_w, pt_avail_h)
 
-        # Vertical sash between Response (top) and Prompt (bottom)
+        # Horizontal sash between Results (top) and Prompt (bottom) inside Chat Column
         sash_y = prompt_top - 7
-        self._place_if_changed(self.v_sash, text_left, sash_y, max(80, right_edge - text_left), 7)
+        self._place_if_changed(self.v_sash, text_left, sash_y, chat_col_w, 7)
 
-        # Response header (Markdown + Brief + Images left, search & telemetry right)
+        # Results + optional Find bar inside Chat Column
         o_text_h = max(40, (sash_y - 6) - o_text_y)
-        self._place_if_changed(self.response_toggles, text_left, o_hdr_y, height=o_hdr_h)
-        self._place_if_changed(self.telemetry_frame, right_edge, o_hdr_y, height=o_hdr_h, anchor="ne")
-
-        # Multi-column Results area: optional 2nd column (Workspace Document + live Diff/Approval) on the right
-        total_area_w = max(80, right_edge - text_left)
-        show_doc_col = self._is_ws_doc_pane_visible() and total_area_w >= 460
-        if show_doc_col:
-            sash_w = 7
-            min_col = 200
-            doc_col_w = int(round((total_area_w - sash_w) * self._doc_pane_ratio))
-            doc_col_w = max(min_col, min(total_area_w - sash_w - min_col, doc_col_w))
-            left_col_w = max(min_col, total_area_w - sash_w - doc_col_w)
-            left_scroll_x = text_left + left_col_w - sb_w
-            left_text_w = max(80, left_scroll_x - text_left)
-            doc_sash_x = text_left + left_col_w
-            doc_x = doc_sash_x + sash_w
-            doc_scroll_x = right_edge - sb_w
-            doc_text_w = max(80, doc_scroll_x - doc_x)
-            doc_full_w = max(80, right_edge - doc_x)
-
-            # Column 1: Results + optional Find bar
-            if self._find_bar_open and hasattr(self, "find_bar"):
-                fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
-                ot_y = o_text_y + fb_h + 4
-                ot_h = max(40, (sash_y - 6) - ot_y)
-                self._place_if_changed(self.find_bar, text_left, o_text_y, left_col_w, fb_h)
-                self._place_if_changed(self.output_text, text_left, ot_y, left_text_w, ot_h)
-                self._place_if_changed(self.output_scroll, left_scroll_x, ot_y, sb_w, ot_h)
-            else:
-                if hasattr(self, "find_bar"):
-                    self.find_bar.place_forget()
-                    self._place_cache.pop(self.find_bar, None)
-                self._place_if_changed(self.output_text, text_left, o_text_y, left_text_w, o_text_h)
-                self._place_if_changed(self.output_scroll, left_scroll_x, o_text_y, sb_w, o_text_h)
-
-            # Draggable vertical divider between Column 1 & Column 2
-            self._place_if_changed(self.doc_sash, doc_sash_x, o_text_y, sash_w, o_text_h)
-
-            # Column 2: Document header + optional inline Approval bar + Document text + scrollbar
-            dh_h = max(30, self.ws_doc_header.winfo_reqheight(), int(round(28 * self._ui_scaling)))
-            self._place_if_changed(self.ws_doc_header, doc_x, o_text_y, doc_full_w, dh_h)
-            dt_y = o_text_y + dh_h + 3
-            if self._pending_ws_approval is not None and hasattr(self, "ws_doc_approval_bar"):
-                ap_h = max(32, self.ws_doc_approval_bar.winfo_reqheight(), int(round(30 * self._ui_scaling)))
-                self._place_if_changed(self.ws_doc_approval_bar, doc_x, dt_y, doc_full_w, ap_h)
-                dt_y += ap_h + 3
-            else:
-                if hasattr(self, "ws_doc_approval_bar"):
-                    self.ws_doc_approval_bar.place_forget()
-                    self._place_cache.pop(self.ws_doc_approval_bar, None)
-            dt_h = max(40, (sash_y - 6) - dt_y)
-            self._place_if_changed(self.ws_doc_text, doc_x, dt_y, doc_text_w, dt_h)
-            self._place_if_changed(self.ws_doc_scroll, doc_scroll_x, dt_y, sb_w, dt_h)
+        if self._find_bar_open and hasattr(self, "find_bar"):
+            fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
+            ot_y = o_text_y + fb_h + 4
+            ot_h = max(40, (sash_y - 6) - ot_y)
+            self._place_if_changed(self.find_bar, text_left, o_text_y, chat_col_w, fb_h)
+            self._place_if_changed(self.output_text, text_left, ot_y, chat_text_w, ot_h)
+            self._place_if_changed(self.output_scroll, chat_scroll_x, ot_y, sb_w, ot_h)
         else:
-            for w_hide in (
-                getattr(self, "doc_sash", None),
-                getattr(self, "ws_doc_header", None),
-                getattr(self, "ws_doc_approval_bar", None),
-                getattr(self, "ws_doc_text", None),
-                getattr(self, "ws_doc_scroll", None),
-            ):
-                if w_hide is not None:
-                    w_hide.place_forget()
-                    self._place_cache.pop(w_hide, None)
-            if self._find_bar_open and hasattr(self, "find_bar"):
-                fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
-                fb_y = o_text_y
-                ot_y = o_text_y + fb_h + 4
-                ot_h = max(40, (sash_y - 6) - ot_y)
-                self._place_if_changed(self.find_bar, text_left, fb_y, total_area_w, fb_h)
-                self._place_if_changed(self.output_text, text_left, ot_y, text_w, ot_h)
-                self._place_if_changed(self.output_scroll, scroll_x, ot_y, sb_w, ot_h)
-            else:
-                if hasattr(self, "find_bar"):
-                    self.find_bar.place_forget()
-                    self._place_cache.pop(self.find_bar, None)
-                self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
-                self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
+            if hasattr(self, "find_bar"):
+                self.find_bar.place_forget()
+                self._place_cache.pop(self.find_bar, None)
+            self._place_if_changed(self.output_text, text_left, o_text_y, chat_text_w, o_text_h)
+            self._place_if_changed(self.output_scroll, chat_scroll_x, o_text_y, sb_w, o_text_h)
 
     def _bind_sash_events(self, sash: tk.Frame, line: tk.Frame, axis: str) -> None:
         def _on_enter(_e: tk.Event) -> None:
@@ -13264,9 +13548,9 @@ class OllamaGUI(Window):
                 self.submit_btn.configure(text="\uf04d  Stop", style="Danger.TButton", command=self._on_stop_generation)
             elif self._editing_workspace_file is not None:
                 self.submit_btn.configure(
-                    text="\uf0c7  Save File",
+                    text="\uf0c7  Commit",
                     style="Accent.TButton",
-                    command=lambda: self._save_workspace_file_from_prompt(close_after=False),
+                    command=lambda: self._save_workspace_file_from_prompt(close_after=True),
                 )
             elif self._pending_edit_turn is not None:
                 self.submit_btn.configure(text="\uf040  Update", style="Accent.TButton", command=self._on_generate)
@@ -13525,9 +13809,9 @@ class OllamaGUI(Window):
         if not self.session_var.get():
             self.status_var.set("Select or create a session first")
             return
-        # If editing a Workspace file in Prompt, Ctrl+Enter saves the file instead of sending it to Ollama!
+        # If editing a Workspace file in Prompt, Ctrl+Enter commits (saves & returns cleanly to LLM chat)!
         if self._editing_workspace_file is not None and not direct_web_search:
-            self._save_workspace_file_from_prompt(close_after=False)
+            self._save_workspace_file_from_prompt(close_after=True)
             return
 
         raw_prompt = self.prompt_text.get("1.0", "end").strip()
@@ -19259,7 +19543,7 @@ class OllamaGUI(Window):
             (
                 "Core Chat & Universal",
                 [
-                    ("Ctrl + Enter", "Send prompt (or Save File when editing a Workspace doc)"),
+                    ("Ctrl + Enter", "Send prompt (or Commit & return to chat when editing a doc)"),
                     ("Ctrl + Shift + Enter", "Direct web search + AI summary (Online)"),
                     ("Alt + Enter", "Direct ComfyUI render — exact prompt (Diffusion)"),
                     ("Alt + Shift + Enter", "Render latest ```prompt card in ComfyUI (/render)"),
@@ -19557,8 +19841,8 @@ class OllamaGUI(Window):
             (
                 "Ex Commands  (:)",
                 [
-                    (":w / :wq / :send", "Send prompt (or Save / Save & Close Workspace file)"),
-                    (":q / :q! / :clear", "Clear prompt (or Close / Force-close Workspace file)"),
+                    (":w / :wq / :x / :send", "Send prompt (or :w save / :wq,:x commit Workspace file)"),
+                    (":q / :q! / :clear", "Clear prompt (or Cancel / Force-discard Workspace file)"),
                     (":s/a/b/[gi]  :%s/a/b/[gi]", "Regex substitute on current line / whole prompt"),
                     (":<N>  /  :noh", "Jump to line N / clear selection highlight"),
                     (":set spell|nospell|novim", "Toggle spellcheck or disable Vim mode"),
