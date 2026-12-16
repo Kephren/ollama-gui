@@ -12,6 +12,7 @@ description: Guide local/LAN ComfyUI text-to-image generation, prompt crafting, 
    - When the user asks to make an image bigger/higher resolution, pass `megapixels` (e.g. `1.5` or `2.0`).
    - When the user asks for widescreen, portrait, square, etc., pass `aspect_ratio` (e.g. `16:9`, `9:16`, `3:4`, `4:3`, `3:2`, `2:3`, `1:1`).
    - When the user asks to keep the same composition while making it bigger or tweaking a small detail, reuse the exact `seed` returned from the previous generation.
+   - When the user asks for multiple variations (e.g. "give me 3 versions" or "generate 4 variations"), pass `batch_count` (`1` to `4`). Otherwise omit it to use the user's configured default.
    - When the user asks to switch between fast/turbo and higher-quality workflows (e.g. `moss-quality`, `moss-turbo`, `qwen-quality`, `qwen-turbo`), pass `workflow` with the matching workflow name.
 4. **Do not re-embed the image:** The generated image is displayed inline automatically as soon as ComfyUI finishes. Simply confirm concisely (mentioning any notable prompt or resolution adjustments if helpful) and never mention internal tool or function names in your reply.
 5. **Handle errors plainly:** If ComfyUI is unreachable, busy, or returns an error, tell the user clearly without pretending an image was generated.

@@ -78,6 +78,10 @@ COMFY_WORKFLOWS_DIR = Path.home() / ".config/ollama-gui/comfy-workflows"
 COMFY_OUTPUT_DIR = Path.home() / "Pictures/ollama-gui"
 DEFAULT_COMFY_URL = "http://localhost:8188"
 DEFAULT_COMFY_MAX_MP = 3.0
+DEFAULT_COMFY_THUMB_PX = 320
+MIN_COMFY_THUMB_PX = 120
+MAX_COMFY_THUMB_PX = 1200
+COMFY_THUMB_PRESETS: tuple[str, ...] = ("224", "320", "400", "512", "640", "768")
 COMFY_DEFAULT_ASPECT_RATIOS: tuple[str, ...] = (
     "1:1 (Square)",
     "16:9 (Widescreen)",
@@ -1003,7 +1007,7 @@ def _open_url_in_default_browser(url: str) -> None:
         target = u
     elif u.startswith("file://"):
         local_p = Path(parse.unquote(parse.urlparse(u).path))
-        if local_p.is_file():
+        if local_p.is_file() or local_p.is_dir():
             target = str(local_p)
     if not target:
         return
@@ -1040,6 +1044,7 @@ def _fresh_comfy_settings() -> dict[str, object]:
         "megapixels": None,
         "aspect_ratio": None,
         "max_mp": DEFAULT_COMFY_MAX_MP,
+        "batch_count": 1,
         "steps": None,
         "cfg": None,
         "sampler_name": None,
@@ -1066,6 +1071,9 @@ def _sanitize_comfy_settings(raw: object) -> dict[str, object]:
     max_mp = raw.get("max_mp")
     if isinstance(max_mp, (int, float)) and not isinstance(max_mp, bool) and max_mp >= 0.5:
         out["max_mp"] = round(max(0.5, min(16.0, float(max_mp))), 2)
+    batch = raw.get("batch_count")
+    if isinstance(batch, int) and not isinstance(batch, bool):
+        out["batch_count"] = max(1, min(4, batch))
     steps = raw.get("steps")
     if isinstance(steps, int) and not isinstance(steps, bool) and 1 <= steps <= 200:
         out["steps"] = steps
@@ -1167,6 +1175,10 @@ def _build_comfy_tool_schema(available_workflows: list[str], default_workflow: s
                         "type": "integer",
                         "description": "Optional exact seed to reuse previous composition when resizing or tweaking. Omit for random seed.",
                     },
+                    "batch_count": {
+                        "type": "integer",
+                        "description": "Optional number of sequential variations to generate (1 to 4). Omit to use configured default.",
+                    },
                 },
                 "required": ["prompt"],
             },
@@ -1192,6 +1204,7 @@ def _inspect_comfy_workflow(workflow: dict[str, object]) -> dict[str, object]:
         "seed_field": "seed",
         "resolution_id": None,
         "latent_id": None,
+        "cache_cleaner_ids": [],
         "defaults": {},
     }
     defaults: dict[str, object] = {}
@@ -1302,6 +1315,16 @@ def _inspect_comfy_workflow(workflow: dict[str, object]) -> dict[str, object]:
                 info["positive_field"] = "text"
                 break
 
+    cache_cleaners: list[str] = []
+    for nid, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "")
+        inp = node.get("inputs") or {}
+        if isinstance(inp, dict) and (ct == "CacheCleaner" or isinstance(inp.get("clean_cache"), bool)):
+            cache_cleaners.append(str(nid))
+    info["cache_cleaner_ids"] = cache_cleaners
+
     info["defaults"] = defaults
     return info
 
@@ -1368,6 +1391,7 @@ def _prepare_comfy_workflow(
     cfg: float | None = None,
     sampler_name: str | None = None,
     scheduler: str | None = None,
+    clean_cache: bool | None = None,
     valid_aspect_ratios: list[str] | tuple[str, ...] = COMFY_DEFAULT_ASPECT_RATIOS,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Deep-copy an API workflow and inject prompt, seed, resolution, and optional sampler settings."""
@@ -1439,6 +1463,13 @@ def _prepare_comfy_workflow(
             sinp["scheduler"] = str(scheduler)
             used_sched = str(scheduler)
 
+    if clean_cache is not None:
+        for cc_id in info.get("cache_cleaner_ids") or []:
+            if cc_id in patched and isinstance(patched[cc_id], dict):
+                cc_inp = patched[cc_id].get("inputs")
+                if isinstance(cc_inp, dict) and "clean_cache" in cc_inp:
+                    cc_inp["clean_cache"] = bool(clean_cache)
+
     meta = {
         "seed": used_seed,
         "megapixels": used_mp,
@@ -1447,6 +1478,7 @@ def _prepare_comfy_workflow(
         "cfg": used_cfg,
         "sampler_name": used_sampler,
         "scheduler": used_sched,
+        "clean_cache": clean_cache,
     }
     return patched, meta
 
@@ -2681,6 +2713,7 @@ class OllamaGUI(Window):
         self.session_comfy_settings: dict[str, dict[str, object]] = {}
         self._comfy_default_url: str = DEFAULT_COMFY_URL
         self._comfy_output_dir: str = str(COMFY_OUTPUT_DIR)
+        self._comfy_thumb_px: int = DEFAULT_COMFY_THUMB_PX
         self._comfy_live_aspect_ratios: list[str] = list(COMFY_DEFAULT_ASPECT_RATIOS)
         self._comfy_live_samplers: list[str] = list(COMFY_DEFAULT_SAMPLERS)
         self._comfy_live_schedulers: list[str] = list(COMFY_DEFAULT_SCHEDULERS)
@@ -4276,12 +4309,15 @@ class OllamaGUI(Window):
             ov.append(f"{cfg['megapixels']} MP")
         if cfg.get("aspect_ratio"):
             ov.append(str(cfg["aspect_ratio"]))
+        if int(cfg.get("batch_count") or 1) > 1:
+            ov.append(f"batch ×{int(cfg['batch_count'])}")
         if cfg.get("steps") is not None:
             ov.append(f"{cfg['steps']} steps")
         if cfg.get("cfg") is not None:
             ov.append(f"cfg {cfg['cfg']}")
+        ov.append(f"thumb {self._comfy_thumb_px}px")
         if ov:
-            parts.append("Overrides: " + " • ".join(ov))
+            parts.append("Settings: " + " • ".join(ov))
         return "\n".join(parts)
 
     def _on_comfy_toggled(self) -> None:
@@ -5724,81 +5760,154 @@ class OllamaGUI(Window):
                     seed_val = int(args["seed"])
                 except Exception:
                     seed_val = None
+            raw_batch = args.get("batch_count") or args.get("count") or args.get("batch")
+            if raw_batch is not None:
+                try:
+                    batch_count = max(1, min(4, int(raw_batch)))
+                except Exception:
+                    batch_count = max(1, min(4, int(cfg.get("batch_count") or 1)))
+            else:
+                batch_count = max(1, min(4, int(cfg.get("batch_count") or 1)))
             max_mp = float(cfg.get("max_mp") or DEFAULT_COMFY_MAX_MP)
 
-            try:
-                patched_wf, meta = _prepare_comfy_workflow(
-                    wf_raw,
-                    prompt=prompt_txt,
-                    negative_prompt=neg_prompt,
-                    seed=seed_val,
-                    megapixels=float(mp_val) if mp_val is not None else None,
-                    aspect_ratio=str(ar_val) if ar_val is not None else None,
-                    max_mp=max_mp,
-                    steps=int(cfg["steps"]) if cfg.get("steps") is not None else None,
-                    cfg=float(cfg["cfg"]) if cfg.get("cfg") is not None else None,
-                    sampler_name=str(cfg["sampler_name"]) if cfg.get("sampler_name") else None,
-                    scheduler=str(cfg["scheduler"]) if cfg.get("scheduler") else None,
-                    valid_aspect_ratios=self._comfy_live_aspect_ratios or COMFY_DEFAULT_ASPECT_RATIOS,
-                )
-            except Exception as exc:
-                err_s = str(exc)[:100]
-                return f"ComfyUI workflow configuration error: {err_s}", f"> [!WARNING]\n> **\uf1fc ComfyUI:** {err_s}\n\n"
-
-            self._send_to_queue("status", f"\uf1fc  ComfyUI ({wf_label}): submitting to {base_url}...")
-            try:
-                png_bytes, _remote_fn, img_w, img_h, elapsed = _comfy_run_workflow(
-                    base_url,
-                    patched_wf,
-                    wf_label,
-                    self._cancel_event,
-                    lambda msg: self._send_to_queue("status", msg),
-                )
-            except _ComfyCancelledError:
-                return "ComfyUI generation cancelled by user.", ""
-            except Exception as exc:
-                err_short = str(exc).strip()[:140]
-                self._send_to_queue("status", f"\uf1fc  ComfyUI error: {err_short[:70]}")
-                callout = f"> [!WARNING]\n> **\uf1fc ComfyUI ({wf_label}) failed:** {err_short}\n\n"
-                return f"ComfyUI failed: {err_short}. Inform the user plainly.", callout
-
-            # Save full-res PNG locally under ~/Pictures/ollama-gui/<session>/
             safe_sess = re.sub(r"[^a-zA-Z0-9._-]+", "_", session_name or "default").strip("._-") or "default"
             out_root = Path(self._comfy_output_dir or str(COMFY_OUTPUT_DIR)).expanduser()
             out_dir = out_root / safe_sess
             out_dir.mkdir(parents=True, exist_ok=True)
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            out_file = out_dir / f"{ts}_{wf_label}_{meta['seed']}.png"
-            out_file.write_bytes(png_bytes)
-            file_uri = out_file.resolve().as_uri()
 
-            # Pre-generate thumbnail immediately so it appears with zero loading flash!
-            try:
-                max_w, max_h = self._image_thumb_bounds()
-                thumb_bytes = _resize_local_image_bytes(png_bytes, max_w, max_h)
-                self._send_to_queue("image_loaded", {"url": file_uri, "png_bytes": thumb_bytes})
-            except Exception:
-                pass
+            rendered_items: list[dict[str, object]] = []
+            batch_err: str | None = None
+            cancelled_mid = False
+            total_elapsed = 0.0
 
+            for b_idx in range(batch_count):
+                if self._cancel_event.is_set():
+                    cancelled_mid = True
+                    break
+                is_last = b_idx == (batch_count - 1)
+                clean_cache_flag: bool | None = None if batch_count == 1 else is_last
+                run_seed = (seed_val + b_idx) if seed_val is not None else None
+                run_label = f"{wf_label} {b_idx + 1}/{batch_count}" if batch_count > 1 else wf_label
+
+                try:
+                    patched_wf, meta = _prepare_comfy_workflow(
+                        wf_raw,
+                        prompt=prompt_txt,
+                        negative_prompt=neg_prompt,
+                        seed=run_seed,
+                        megapixels=float(mp_val) if mp_val is not None else None,
+                        aspect_ratio=str(ar_val) if ar_val is not None else None,
+                        max_mp=max_mp,
+                        steps=int(cfg["steps"]) if cfg.get("steps") is not None else None,
+                        cfg=float(cfg["cfg"]) if cfg.get("cfg") is not None else None,
+                        sampler_name=str(cfg["sampler_name"]) if cfg.get("sampler_name") else None,
+                        scheduler=str(cfg["scheduler"]) if cfg.get("scheduler") else None,
+                        clean_cache=clean_cache_flag,
+                        valid_aspect_ratios=self._comfy_live_aspect_ratios or COMFY_DEFAULT_ASPECT_RATIOS,
+                    )
+                except Exception as exc:
+                    batch_err = str(exc)[:140]
+                    break
+
+                self._send_to_queue("status", f"\uf1fc  ComfyUI ({run_label}): submitting to {base_url}...")
+                try:
+                    png_bytes, _remote_fn, img_w, img_h, elapsed = _comfy_run_workflow(
+                        base_url,
+                        patched_wf,
+                        run_label,
+                        self._cancel_event,
+                        lambda msg: self._send_to_queue("status", msg),
+                    )
+                except _ComfyCancelledError:
+                    cancelled_mid = True
+                    break
+                except Exception as exc:
+                    batch_err = str(exc).strip()[:140]
+                    break
+
+                total_elapsed += elapsed
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                batch_tag = f"_b{b_idx + 1}" if batch_count > 1 else ""
+                out_file = out_dir / f"{ts}_{wf_label}{batch_tag}_{meta['seed']}.png"
+                out_file.write_bytes(png_bytes)
+                file_uri = out_file.resolve().as_uri()
+
+                # Pre-generate thumbnail immediately at configured ComfyUI preview size!
+                try:
+                    max_w, max_h = self._comfy_thumb_bounds()
+                    thumb_bytes = _resize_local_image_bytes(png_bytes, max_w, max_h)
+                    self._send_to_queue("image_loaded", {"url": file_uri, "png_bytes": thumb_bytes})
+                except Exception:
+                    pass
+
+                rendered_items.append(
+                    {
+                        "file": out_file,
+                        "uri": file_uri,
+                        "w": img_w,
+                        "h": img_h,
+                        "seed": meta["seed"],
+                        "elapsed": elapsed,
+                        "aspect_ratio": meta.get("aspect_ratio"),
+                        "megapixels": meta.get("megapixels"),
+                    }
+                )
+
+            if not rendered_items:
+                if cancelled_mid:
+                    return "ComfyUI generation cancelled by user.", ""
+                err_short = batch_err or "Unknown ComfyUI error"
+                self._send_to_queue("status", f"\uf1fc  ComfyUI error: {err_short[:70]}")
+                callout = f"> [!WARNING]\n> **\uf1fc ComfyUI ({wf_label}) failed:** {err_short}\n\n"
+                return f"ComfyUI failed: {err_short}. Inform the user plainly.", callout
+
+            first = rendered_items[0]
+            img_w, img_h = int(first["w"]), int(first["h"])
             dim_str = f"{img_w}×{img_h}" if (img_w and img_h) else "rendered"
-            actual_mp = round((img_w * img_h) / 1_000_000.0, 2) if (img_w and img_h) else meta.get("megapixels")
+            actual_mp = round((img_w * img_h) / 1_000_000.0, 2) if (img_w and img_h) else first.get("megapixels")
             mp_str = f" ({actual_mp} MP)" if actual_mp else ""
-            self._send_to_queue("status", f"\uf1fc  ComfyUI ({wf_label}): done in {elapsed:.1f}s ({dim_str})")
-            caption_alt = f"{wf_label} ({dim_str})"
+            count_note = f" ×{len(rendered_items)}" if len(rendered_items) > 1 else ""
+            self._send_to_queue(
+                "status", f"\uf1fc  ComfyUI ({wf_label}{count_note}): done in {total_elapsed:.1f}s ({dim_str})"
+            )
+
+            embed_parts: list[str] = []
+            seed_parts: list[str] = []
+            file_lines: list[str] = []
+            for idx, item in enumerate(rendered_items, start=1):
+                u = str(item["uri"])
+                alt_txt = f"{wf_label} #{idx} ({dim_str})" if len(rendered_items) > 1 else f"{wf_label} ({dim_str})"
+                embed_parts.append(f"[![{alt_txt}]({u})]({u})")
+                if len(rendered_items) > 1:
+                    seed_parts.append(f"#{idx}: `{item['seed']}`")
+                else:
+                    seed_parts.append(f"seed `{item['seed']}`")
+                file_lines.append(f"  #{idx}: {item['file']} (seed={item['seed']})")
+
+            open_link = (
+                f" • [Open file]({first['uri']})"
+                if len(rendered_items) == 1
+                else f" • [Open folder]({out_dir.resolve().as_uri()})"
+            )
+            warn_tail = f"\n> [!WARNING]\n> **\uf1fc ComfyUI stopped after {len(rendered_items)}/{batch_count}:** {batch_err}\n" if batch_err else ""
             callout = (
-                f"[![{caption_alt}]({file_uri})]({file_uri})\n"
-                f"*\uf1fc **{wf_label}** • {dim_str}{mp_str} • seed `{meta['seed']}` • {elapsed:.1f}s • [Open file]({file_uri})*\n\n"
+                " ".join(embed_parts)
+                + "\n"
+                + f"*\uf1fc **{wf_label}{count_note}** • {dim_str}{mp_str} • "
+                + ", ".join(seed_parts)
+                + f" • {total_elapsed:.1f}s{open_link}*\n\n"
+                + warn_tail
             )
             tool_res = (
-                f"[ComfyUI image generated and ALREADY DISPLAYED inline to the user]\n"
+                f"[ComfyUI generated {len(rendered_items)} image(s) — ALREADY DISPLAYED inline to the user]\n"
                 f"Workflow: {wf_label}\n"
                 f"Dimensions: {dim_str}{mp_str}\n"
-                f"Aspect ratio: {meta.get('aspect_ratio') or 'default'}\n"
-                f"Seed: {meta['seed']}\n"
-                f"Elapsed: {elapsed:.1f}s\n"
-                f"Saved file: {out_file}\n"
-                f"Prompt used: {prompt_txt}\n"
-                "Do NOT re-embed the image URL in your reply — it is already shown above. Simply confirm briefly."
+                f"Aspect ratio: {first.get('aspect_ratio') or 'default'}\n"
+                f"Total elapsed: {total_elapsed:.1f}s\n"
+                + "Files & seeds:\n"
+                + "\n".join(file_lines)
+                + f"\nPrompt used: {prompt_txt}\n"
+                "Do NOT re-embed the image URLs in your reply — they are already shown above. Simply confirm briefly."
             )
             return tool_res, callout
 
@@ -6396,8 +6505,14 @@ class OllamaGUI(Window):
         max_w = int(round(max_h * 1.85))
         return max_w, max_h
 
-    def _image_disk_cache_path(self, url: str) -> Path:
-        max_w, max_h = self._image_thumb_bounds()
+    def _comfy_thumb_bounds(self) -> tuple[int, int]:
+        px = int(getattr(self, "_comfy_thumb_px", DEFAULT_COMFY_THUMB_PX) or DEFAULT_COMFY_THUMB_PX)
+        max_h = max(MIN_COMFY_THUMB_PX, min(MAX_COMFY_THUMB_PX, px))
+        max_w = int(round(max_h * 1.85))
+        return max_w, max_h
+
+    def _image_disk_cache_path(self, url: str, is_local_comfy: bool = False) -> Path:
+        max_w, max_h = self._comfy_thumb_bounds() if is_local_comfy else self._image_thumb_bounds()
         key = hashlib.sha256(f"{url}|{max_w}x{max_h}".encode("utf-8")).hexdigest()[:32]
         return IMAGE_CACHE_DIR / f"{key}.png"
 
@@ -6434,10 +6549,11 @@ class OllamaGUI(Window):
         if not url or url in self._image_photo_cache or url in self._image_loading or url in self._image_failed:
             return
         local_path = self._is_safe_local_image_uri(url)
-        if local_path is None and not self._images_display_enabled():
+        is_comfy = local_path is not None
+        if not is_comfy and not self._images_display_enabled():
             return
         # Fast-path: already resized on disk cache (instant, zero network)
-        cache_path = self._image_disk_cache_path(url)
+        cache_path = self._image_disk_cache_path(url, is_local_comfy=is_comfy)
         if cache_path.is_file():
             try:
                 png_bytes = cache_path.read_bytes()
@@ -6459,7 +6575,7 @@ class OllamaGUI(Window):
                     pass
 
         self._image_loading.add(url)
-        max_w, max_h = self._image_thumb_bounds()
+        max_w, max_h = self._comfy_thumb_bounds() if is_comfy else self._image_thumb_bounds()
 
         def _worker() -> None:
             acquired = self._image_dl_sem.acquire(timeout=30)
@@ -7491,6 +7607,9 @@ class OllamaGUI(Window):
                 raw_comfy_out = data.get("comfy_output_dir")
                 if isinstance(raw_comfy_out, str) and raw_comfy_out.strip():
                     self._comfy_output_dir = raw_comfy_out.strip()
+                raw_thumb_px = data.get("comfy_thumb_px")
+                if isinstance(raw_thumb_px, (int, float)) and not isinstance(raw_thumb_px, bool):
+                    self._comfy_thumb_px = max(MIN_COMFY_THUMB_PX, min(MAX_COMFY_THUMB_PX, int(raw_thumb_px)))
                 saved_models = data.get("session_models", {})
                 if isinstance(saved_models, dict):
                     self.session_models = {
@@ -7847,6 +7966,7 @@ class OllamaGUI(Window):
                         "session_comfy_settings": d_comfy_cfg,
                         "comfy_url": self._comfy_default_url,
                         "comfy_output_dir": self._comfy_output_dir,
+                        "comfy_thumb_px": self._comfy_thumb_px,
                         "session_models": d_models,
                         "session_apis": d_apis,
                         "session_model_settings": d_mcfg,
@@ -9481,6 +9601,8 @@ class OllamaGUI(Window):
         mp_var = tk.StringVar(value=f"{cfg['megapixels']:g}" if cfg.get("megapixels") is not None else AUTO_SYMBOL)
         max_mp_var = tk.StringVar(value=f"{float(cfg.get('max_mp') or DEFAULT_COMFY_MAX_MP):g}")
         ar_var = tk.StringVar(value=str(cfg["aspect_ratio"]) if cfg.get("aspect_ratio") else AUTO_SYMBOL)
+        batch_var = tk.StringVar(value=str(max(1, min(4, int(cfg.get("batch_count") or 1)))))
+        thumb_px_var = tk.StringVar(value=str(self._comfy_thumb_px))
         steps_var = tk.StringVar(value=str(cfg["steps"]) if cfg.get("steps") is not None else AUTO_SYMBOL)
         cfg_var = tk.StringVar(value=f"{cfg['cfg']:g}" if cfg.get("cfg") is not None else AUTO_SYMBOL)
         sampler_var = tk.StringVar(value=str(cfg["sampler_name"]) if cfg.get("sampler_name") else AUTO_SYMBOL)
@@ -9602,12 +9724,46 @@ class OllamaGUI(Window):
         )
         ar_dd.grid(row=4, column=1, sticky="ew", pady=5)
 
-        # Row 5: Steps & CFG
-        tk.Label(form, text="Steps / CFG:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+        # Row 5: Batch count (1-4) & Thumbnail preview height (px)
+        tk.Label(form, text="Batch / Thumb:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
             row=5, column=0, sticky="w", pady=5, padx=(0, 10)
         )
+        bt_row = tk.Frame(form, bg=bg)
+        bt_row.grid(row=5, column=1, sticky="ew", pady=5)
+        batch_dd = ThemedDropdown(
+            bt_row,
+            textvariable=batch_var,
+            values=("1", "2", "3", "4"),
+            readonly=True,
+            width=5,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=4,
+            min_popup_width=70,
+        )
+        batch_dd.pack(side="left")
+        tk.Label(bt_row, text="Thumb px:", bg=bg, fg=muted, font=pick_font).pack(side="left", padx=(14, 6))
+        thumb_dd = ThemedDropdown(
+            bt_row,
+            textvariable=thumb_px_var,
+            values=COMFY_THUMB_PRESETS,
+            readonly=False,
+            width=7,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=8,
+            min_popup_width=90,
+        )
+        thumb_dd.pack(side="left")
+
+        # Row 6: Steps & CFG
+        tk.Label(form, text="Steps / CFG:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=6, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
         sc_row = tk.Frame(form, bg=bg)
-        sc_row.grid(row=5, column=1, sticky="ew", pady=5)
+        sc_row.grid(row=6, column=1, sticky="ew", pady=5)
         steps_dd = ThemedDropdown(
             sc_row,
             textvariable=steps_var,
@@ -9636,12 +9792,12 @@ class OllamaGUI(Window):
         )
         cfg_dd.pack(side="left")
 
-        # Row 6: Sampler & Scheduler
+        # Row 7: Sampler & Scheduler
         tk.Label(form, text="Sampler:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
-            row=6, column=0, sticky="w", pady=5, padx=(0, 10)
+            row=7, column=0, sticky="w", pady=5, padx=(0, 10)
         )
         samp_row = tk.Frame(form, bg=bg)
-        samp_row.grid(row=6, column=1, sticky="ew", pady=5)
+        samp_row.grid(row=7, column=1, sticky="ew", pady=5)
         sampler_dd = ThemedDropdown(
             samp_row,
             textvariable=sampler_var,
@@ -9670,12 +9826,12 @@ class OllamaGUI(Window):
         )
         sched_dd.pack(side="left")
 
-        # Row 7: Local output folder
+        # Row 8: Local output folder
         tk.Label(form, text="Save Folder:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
-            row=7, column=0, sticky="w", pady=5, padx=(0, 10)
+            row=8, column=0, sticky="w", pady=5, padx=(0, 10)
         )
         out_row = tk.Frame(form, bg=bg)
-        out_row.grid(row=7, column=1, sticky="ew", pady=5)
+        out_row.grid(row=8, column=1, sticky="ew", pady=5)
         ttk.Entry(out_row, textvariable=out_dir_var, width=26, font=pick_font).pack(side="left", fill="x", expand=True)
 
         def _browse_out() -> None:
@@ -9745,6 +9901,8 @@ class OllamaGUI(Window):
         def _reset_to_defaults() -> None:
             mp_var.set(AUTO_SYMBOL)
             ar_var.set(AUTO_SYMBOL)
+            batch_var.set("1")
+            thumb_px_var.set(str(DEFAULT_COMFY_THUMB_PX))
             steps_var.set(AUTO_SYMBOL)
             cfg_var.set(AUTO_SYMBOL)
             sampler_var.set(AUTO_SYMBOL)
@@ -9761,6 +9919,18 @@ class OllamaGUI(Window):
             new_out = out_dir_var.get().strip() or str(COMFY_OUTPUT_DIR)
             self._comfy_output_dir = new_out
 
+            old_thumb_px = self._comfy_thumb_px
+            try:
+                new_thumb_px = max(MIN_COMFY_THUMB_PX, min(MAX_COMFY_THUMB_PX, int(float(thumb_px_var.get().strip()))))
+            except ValueError:
+                new_thumb_px = DEFAULT_COMFY_THUMB_PX
+            self._comfy_thumb_px = new_thumb_px
+
+            try:
+                batch_val = max(1, min(4, int(float(batch_var.get().strip()))))
+            except ValueError:
+                batch_val = 1
+
             chosen_stem = wf_var.get().strip()
             chosen_file = wf_map[chosen_stem].name if chosen_stem in wf_map else (f"{chosen_stem}.json" if chosen_stem else "")
             try:
@@ -9775,6 +9945,7 @@ class OllamaGUI(Window):
                     "megapixels": _parse_auto_num(mp_var.get(), as_int=False),
                     "aspect_ratio": _parse_auto_str(ar_var.get()),
                     "max_mp": max_mp_val,
+                    "batch_count": batch_val,
                     "steps": _parse_auto_num(steps_var.get(), as_int=True),
                     "cfg": _parse_auto_num(cfg_var.get(), as_int=False),
                     "sampler_name": _parse_auto_str(sampler_var.get()),
@@ -9785,9 +9956,17 @@ class OllamaGUI(Window):
             self._dirty_sessions.add(session)
             self._save_config()
             self._update_comfy_controls()
+            if new_thumb_px != old_thumb_px:
+                for k in [u for u in list(self._image_photo_cache.keys()) if u.startswith("file://")]:
+                    self._image_photo_cache.pop(k, None)
+                self._image_failed = {u for u in self._image_failed if not u.startswith("file://")}
+                if "file://" in self.sessions.get(session, ""):
+                    self._schedule_render(immediate=True)
             win.destroy()
             wf_disp = Path(chosen_file).stem if chosen_file else "none"
-            self.status_var.set(f"\uf1fc  ComfyUI settings ({wf_disp} @ {new_url}) — saved")
+            self.status_var.set(
+                f"\uf1fc  ComfyUI ({wf_disp} • batch ×{batch_val} • thumb {new_thumb_px}px) — saved"
+            )
 
         _refresh_auto_labels()
 
