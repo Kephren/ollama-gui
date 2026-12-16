@@ -3628,6 +3628,7 @@ class OllamaGUI(Window):
         self._spell_checker = _HunspellChecker()
         self.spellcheck_var = tk.BooleanVar(value=self._spell_checker.available)
         self.vim_mode_var = tk.BooleanVar(value=False)
+        self.cursor_blink_var = tk.BooleanVar(value=False)
         self._spell_after_id: str | None = None
         self._vim_mode: str = "insert"  # "insert" | "normal" | "visual" | "visual_line"
         self._vim_pending: str = ""
@@ -4412,8 +4413,8 @@ class OllamaGUI(Window):
             spacing3=6,
         )
         t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
-        # Keep the selection highlight ABOVE every Markdown tag so it never vanishes over code/tables/thinking/bold.
-        t.tag_configure("sel", background=accent, foreground=self._computed_colors["accent_fg"])
+        # Keep the selection highlight ABOVE every Markdown tag with crisp dark text on accent highlight.
+        t.tag_configure("sel", background=accent, foreground=self._computed_colors["dark_fg"])
         t.tag_raise("sel")
 
     def _build_layout(self) -> None:
@@ -4667,7 +4668,7 @@ class OllamaGUI(Window):
             fg=text,
             insertbackground=accent,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=self._computed_colors["dark_fg"],
             relief="flat",
             highlightthickness=1,
             highlightbackground=self._computed_colors["border_subtle"],
@@ -4793,11 +4794,12 @@ class OllamaGUI(Window):
             undo=True,
             autoseparators=True,
             maxundo=-1,
+            insertofftime=300 if self.cursor_blink_var.get() else 0,
             bg=panel,
             fg=text,
             insertbackground=accent,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=self._computed_colors["dark_fg"],
             relief="flat",
             highlightthickness=1,
             highlightbackground=self._computed_colors["border_subtle"],
@@ -4826,7 +4828,7 @@ class OllamaGUI(Window):
             fg=self._theme["muted"],
             font=rail_font,
             cursor="hand2",
-            pady=3,
+            pady=2,
         )
         self.rail_vim_btn.pack(side="top", fill="x", padx=1, pady=(2, 1))
         self.rail_vim_btn.bind("<ButtonRelease-1>", lambda _e: self._toggle_vim_mode())
@@ -4839,7 +4841,7 @@ class OllamaGUI(Window):
             fg=self._theme["muted"],
             font=rail_font,
             cursor="hand2",
-            pady=3,
+            pady=2,
         )
         self.rail_spell_btn.pack(side="top", fill="x", padx=1, pady=1)
         self.rail_spell_btn.bind("<ButtonRelease-1>", lambda _e: self._toggle_spellcheck())
@@ -4852,13 +4854,26 @@ class OllamaGUI(Window):
             fg=self._theme["muted"],
             font=rail_font,
             cursor="hand2",
-            pady=3,
+            pady=2,
         )
         self.rail_hist_btn.pack(side="top", fill="x", padx=1, pady=1)
         self.rail_hist_btn.bind("<ButtonRelease-1>", lambda _e: self._open_history_popup())
         self._attach_tooltip(self.rail_hist_btn, "Reverse prompt history search — active session (Ctrl+R)")
 
-        for rbtn in (self.rail_vim_btn, self.rail_spell_btn, self.rail_hist_btn):
+        self.rail_blink_btn = tk.Label(
+            self.prompt_rail,
+            text="\uf246",
+            bg=panel,
+            fg=self._theme["muted"],
+            font=rail_font,
+            cursor="hand2",
+            pady=2,
+        )
+        self.rail_blink_btn.pack(side="top", fill="x", padx=1, pady=1)
+        self.rail_blink_btn.bind("<ButtonRelease-1>", lambda _e: self._toggle_cursor_blink())
+        self._attach_tooltip(self.rail_blink_btn, self._blink_rail_tooltip)
+
+        for rbtn in (self.rail_vim_btn, self.rail_spell_btn, self.rail_hist_btn, self.rail_blink_btn):
             rbtn.bind("<Enter>", lambda _e, b=rbtn: self._on_rail_btn_hover(b, True))
             rbtn.bind("<Leave>", lambda _e, b=rbtn: self._on_rail_btn_hover(b, False))
 
@@ -4905,8 +4920,9 @@ class OllamaGUI(Window):
             bg=self._computed_colors["code_bg"],
             fg=text,
             insertbackground=accent,
+            insertofftime=300 if self.cursor_blink_var.get() else 0,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=self._computed_colors["dark_fg"],
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -4928,6 +4944,18 @@ class OllamaGUI(Window):
         self.vim_pos_label.pack(side="right", pady=1)
         self._update_prompt_rail_styles()
 
+        # Insert AppGlobal bindtag before Tk's built-in "Text" class so global UI shortcuts
+        # (Ctrl+Shift+..., Ctrl+/, Ctrl+PgUp/PgDn, Ctrl+R, Ctrl+L) beat Text's Emacs/SelectAll defaults.
+        for txt_w in (self.prompt_text, self.output_text):
+            tags = list(txt_w.bindtags())
+            if "AppGlobal" not in tags:
+                try:
+                    t_idx = tags.index("Text")
+                    tags.insert(t_idx, "AppGlobal")
+                except ValueError:
+                    tags.insert(1, "AppGlobal")
+                txt_w.bindtags(tuple(tags))
+
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-Shift-Return>", self._on_direct_search_shortcut)
@@ -4936,10 +4964,8 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Alt-KP_Enter>", self._on_direct_comfy_shortcut)
         self.prompt_text.bind("<Alt-Shift-Return>", self._on_render_latest_prompt_shortcut)
         self.prompt_text.bind("<Alt-Shift-KP_Enter>", self._on_render_latest_prompt_shortcut)
-        self.prompt_text.bind("<Control-r>", self._on_history_search_shortcut)
-        self.prompt_text.bind("<Control-R>", self._on_history_search_shortcut)
-        self.prompt_text.bind("<Control-Up>", lambda _e: self._history_step(-1, force=True))
-        self.prompt_text.bind("<Control-Down>", lambda _e: self._history_step(1, force=True))
+        self.prompt_text.bind("<Control-Up>", lambda e: None if (e.state & 0x1) else self._history_step(-1, force=True))
+        self.prompt_text.bind("<Control-Down>", lambda e: None if (e.state & 0x1) else self._history_step(1, force=True))
         self.prompt_text.bind("<Control-BackSpace>", self._on_prompt_ctrl_backspace)
         self.prompt_text.bind("<Control-Delete>", self._on_prompt_ctrl_delete)
         self.prompt_text.bind("<Control-z>", self._on_prompt_undo)
@@ -4953,14 +4979,12 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-c>", self._on_prompt_copy)
         self.prompt_text.bind("<Control-x>", self._on_prompt_cut)
         self.prompt_text.bind("<Control-a>", self._on_prompt_select_all)
-        self.prompt_text.bind("<Control-l>", self._on_clear_prompt_shortcut)
-        self.prompt_text.bind("<Control-L>", self._on_clear_prompt_shortcut)
         self.prompt_text.bind("<Button-3>", self._on_prompt_context_menu)
         self.prompt_text.bind("<ButtonPress-1>", lambda _e: (self._close_ac_popup(), self._clear_ghost_text()), add="+")
         self.prompt_text.bind("<ButtonRelease-1>", lambda _e: self._update_vim_bar(), add="+")
-        self.prompt_text.bind("<Control-space>", self._on_prompt_ac_trigger)
-        self.prompt_text.bind("<Control-n>", lambda _e: self._move_ac_selection(1) if self._ac_popup is not None else None)
-        self.prompt_text.bind("<Control-p>", lambda _e: self._move_ac_selection(-1) if self._ac_popup is not None else None)
+        self.prompt_text.bind("<Control-space>", lambda e: None if (e.state & 0x1) else self._on_prompt_ac_trigger(e))
+        self.prompt_text.bind("<Control-n>", lambda e: self._move_ac_selection(1) if (not (e.state & 0x1) and self._ac_popup is not None) else None)
+        self.prompt_text.bind("<Control-p>", lambda e: self._move_ac_selection(-1) if (not (e.state & 0x1) and self._ac_popup is not None) else None)
         self.prompt_text.bind("<Right>", self._on_prompt_right_key)
         self.prompt_text.bind("<KeyPress>", self._on_prompt_key_press)
         self.prompt_text.bind("<KeyRelease>", self._on_prompt_key_release, add="+")
@@ -4970,6 +4994,7 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Return>", self._on_prompt_slash_return)
         self.prompt_text.bind("<KP_Enter>", self._on_prompt_slash_return)
         self.prompt_text.bind("<FocusOut>", lambda _e: self.after(120, self._maybe_close_slash_popup), add="+")
+        self._apply_cursor_blink()
         self.prompt_text.focus_set()
 
         # Bottom row below Prompt: Universal status bar (left) + optional [] ComfyUI + [] Search + Send/Stop (right)
@@ -5286,11 +5311,19 @@ class OllamaGUI(Window):
         widget.bind("<Leave>", cancel_or_hide, add="+")
         widget.bind("<ButtonPress>", cancel_or_hide, add="+")
 
-    def _bind_main(self, sequences: tuple[str, ...] | list[str] | str, action: object) -> None:
-        """Bind global shortcut(s) that only fire inside the main window (never behind open modals)."""
+    def _bind_main(
+        self,
+        sequences: tuple[str, ...] | list[str] | str,
+        action: object,
+        *,
+        no_shift: bool = False,
+    ) -> None:
+        """Bind global shortcut(s) on AppGlobal (pre-Text) + all (main window only, never behind modals)."""
         seqs = (sequences,) if isinstance(sequences, str) else sequences
 
         def _handler(event: tk.Event) -> str | None:
+            if no_shift and (int(getattr(event, "state", 0) or 0) & 0x1):
+                return None
             try:
                 if event.widget.winfo_toplevel() is not self:
                     return None
@@ -5300,6 +5333,7 @@ class OllamaGUI(Window):
             return "break"
 
         for seq in seqs:
+            self.bind_class("AppGlobal", seq, _handler)
             self.bind_all(seq, _handler)
 
     def _bind_shortcuts(self) -> None:
@@ -5307,15 +5341,15 @@ class OllamaGUI(Window):
         self._bind_main(("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"), lambda: self._change_font_size(1))
         self._bind_main(("<Control-minus>", "<Control-KP_Subtract>"), lambda: self._change_font_size(-1))
         self._bind_main(("<Control-0>", "<Control-KP_0>"), lambda: self._set_font_size(DEFAULT_FONT_SIZE))
-        self._bind_main("<Control-period>", self._on_stop_generation)
-        self._bind_main(("<Control-slash>", "<Control-KP_Divide>"), self._open_shortcuts_dialog)
-        self._bind_main("<Control-comma>", self._open_theme_dialog)
+        self._bind_main("<Control-period>", self._on_stop_generation, no_shift=True)
+        self._bind_main(("<Control-slash>", "<Control-KP_Divide>"), self._open_shortcuts_dialog, no_shift=True)
+        self._bind_main("<Control-comma>", self._open_theme_dialog, no_shift=True)
         self._bind_main("<F2>", self._rename_session)
         self._bind_main("<F5>", self._refresh_models)
-        self._bind_main("<Control-Prior>", lambda: self._cycle_session(-1))
-        self._bind_main("<Control-Next>", lambda: self._cycle_session(1))
-        self._bind_main(("<Control-r>", "<Control-R>"), self._open_history_popup)
-        self._bind_main(("<Control-l>", "<Control-L>"), self._on_clear_prompt_shortcut)
+        self._bind_main("<Control-Prior>", lambda: self._cycle_session(-1), no_shift=True)
+        self._bind_main("<Control-Next>", lambda: self._cycle_session(1), no_shift=True)
+        self._bind_main("<Control-r>", self._open_history_popup, no_shift=True)
+        self._bind_main("<Control-l>", self._on_clear_prompt_shortcut, no_shift=True)
         self._bind_main("<Escape>", self._on_global_escape)
 
         # Plane 2: Alt + <First Letter> = Model Bar, Server & Pickers (Alt+Shift resets to Auto ✦)
@@ -5726,6 +5760,13 @@ class OllamaGUI(Window):
             foreground=self._theme["muted"],
             font=("monospace", mono_sz, "italic"),
         )
+        # Ensure high-contrast dark text on accent highlight inside Prompt (matches Sessions & dropdowns)
+        self.prompt_text.tag_configure(
+            "sel",
+            background=self._theme["accent"],
+            foreground=self._computed_colors["dark_fg"],
+        )
+        self.prompt_text.tag_raise("sel")
 
     def _vim_rail_tooltip(self) -> str:
         if not self.vim_mode_var.get():
@@ -5738,6 +5779,31 @@ class OllamaGUI(Window):
             return "Spellcheck & Autocomplete unavailable (install hunspell + hunspell-en_us)"
         state = f"ON ({self._spell_checker.dictionary_label})" if self.spellcheck_var.get() else "OFF"
         return f"Spellcheck & Inline Autocomplete: {state} — Tab/→ accepts ghost text, Ctrl+Space for menu (click or /spell)"
+
+    def _blink_rail_tooltip(self) -> str:
+        state = "ON (flashing)" if self.cursor_blink_var.get() else "OFF (steady)"
+        return f"Cursor blink: {state} — click to toggle"
+
+    def _apply_cursor_blink(self) -> None:
+        off_ms = 300 if self.cursor_blink_var.get() else 0
+        for w in (
+            getattr(self, "prompt_text", None),
+            getattr(self, "vim_cmd_entry", None),
+        ):
+            if w is not None:
+                try:
+                    w.configure(insertofftime=off_ms)
+                except tk.TclError:
+                    pass
+
+    def _toggle_cursor_blink(self) -> None:
+        new_val = not self.cursor_blink_var.get()
+        self.cursor_blink_var.set(new_val)
+        self._apply_cursor_blink()
+        self._update_prompt_rail_styles()
+        self.status_var.set(f"\uf246  Cursor blink {'ON' if new_val else 'OFF (steady)'} — saved")
+        self._schedule_save_config()
+        self.prompt_text.focus_set()
 
     def _rail_btn_base_colors(self, btn: tk.Label) -> tuple[str, str]:
         panel = self._theme["panel"]
@@ -5755,6 +5821,10 @@ class OllamaGUI(Window):
             return panel, accent
         if btn is getattr(self, "rail_spell_btn", None):
             if self.spellcheck_var.get() and self._spell_checker.available:
+                return panel, accent
+            return panel, muted
+        if btn is getattr(self, "rail_blink_btn", None):
+            if self.cursor_blink_var.get():
                 return panel, accent
             return panel, muted
         return panel, muted
@@ -5777,7 +5847,7 @@ class OllamaGUI(Window):
         border = self._computed_colors["border_subtle"]
         rail_font = ("monospace", max(MIN_FONT_SIZE, self._font_size))
         self.prompt_rail.configure(bg=panel, highlightbackground=border)
-        for btn in (self.rail_vim_btn, self.rail_spell_btn, self.rail_hist_btn):
+        for btn in (self.rail_vim_btn, self.rail_spell_btn, self.rail_hist_btn, self.rail_blink_btn):
             bg, fg = self._rail_btn_base_colors(btn)
             btn.configure(bg=bg, fg=fg, font=rail_font)
         # Sync block cursor cleanly with Vim mode & dedicated Vim bar
@@ -5809,7 +5879,7 @@ class OllamaGUI(Window):
                 fg=text,
                 insertbackground=accent,
                 selectbackground=accent,
-                selectforeground=self._computed_colors["accent_fg"],
+                selectforeground=self._computed_colors["dark_fg"],
                 font=vim_font,
             )
             self.vim_pos_label.configure(bg=code_bg, fg=muted, font=vim_font)
@@ -6660,7 +6730,9 @@ class OllamaGUI(Window):
 
     # --- Standard Prompt Editing (Word Delete, Undo/Redo, Safe Copy/Paste, Right-Click Menu) ---
 
-    def _on_prompt_ctrl_backspace(self, _e: tk.Event) -> str:
+    def _on_prompt_ctrl_backspace(self, _e: tk.Event) -> str | None:
+        if int(getattr(_e, "state", 0) or 0) & 0x1:
+            return None
         self._clear_ghost_text()
         try:
             if self.prompt_text.tag_ranges("sel"):
@@ -6682,7 +6754,9 @@ class OllamaGUI(Window):
             pass
         return "break"
 
-    def _on_prompt_ctrl_delete(self, _e: tk.Event) -> str:
+    def _on_prompt_ctrl_delete(self, _e: tk.Event) -> str | None:
+        if int(getattr(_e, "state", 0) or 0) & 0x1:
+            return None
         self._clear_ghost_text()
         try:
             if self.prompt_text.tag_ranges("sel"):
@@ -6704,7 +6778,9 @@ class OllamaGUI(Window):
             pass
         return "break"
 
-    def _on_prompt_undo(self, _e: tk.Event | None = None) -> str:
+    def _on_prompt_undo(self, _e: tk.Event | None = None) -> str | None:
+        if _e is not None and (int(getattr(_e, "state", 0) or 0) & 0x1):
+            return None
         self._clear_ghost_text()
         try:
             self.prompt_text.edit_undo()
@@ -6722,7 +6798,9 @@ class OllamaGUI(Window):
             pass
         return "break"
 
-    def _on_prompt_copy(self, _e: tk.Event | None = None) -> str:
+    def _on_prompt_copy(self, _e: tk.Event | None = None) -> str | None:
+        if _e is not None and (int(getattr(_e, "state", 0) or 0) & 0x1):
+            return None
         try:
             if self.prompt_text.tag_ranges("sel"):
                 txt = self.prompt_text.get("sel.first", "sel.last")
@@ -6733,7 +6811,9 @@ class OllamaGUI(Window):
             pass
         return "break"
 
-    def _on_prompt_cut(self, _e: tk.Event | None = None) -> str:
+    def _on_prompt_cut(self, _e: tk.Event | None = None) -> str | None:
+        if _e is not None and (int(getattr(_e, "state", 0) or 0) & 0x1):
+            return None
         try:
             if self.prompt_text.tag_ranges("sel"):
                 txt = self.prompt_text.get("sel.first", "sel.last")
@@ -6770,7 +6850,9 @@ class OllamaGUI(Window):
             pass
         return "break"
 
-    def _on_prompt_select_all(self, _e: tk.Event | None = None) -> str:
+    def _on_prompt_select_all(self, _e: tk.Event | None = None) -> str | None:
+        if _e is not None and (int(getattr(_e, "state", 0) or 0) & 0x1):
+            return None
         self._clear_ghost_text()
         try:
             self.prompt_text.tag_add("sel", "1.0", "end-1c")
@@ -11787,6 +11869,8 @@ class OllamaGUI(Window):
                     self.vim_mode_var.set(bool(data["vim_mode_enabled"]))
                 if isinstance(data.get("spellcheck_enabled"), bool):
                     self.spellcheck_var.set(bool(data["spellcheck_enabled"]) and self._spell_checker.available)
+                if isinstance(data.get("cursor_blink"), bool):
+                    self.cursor_blink_var.set(bool(data["cursor_blink"]))
             except Exception:
                 self._default_api_base = DEFAULT_API_BASE
                 self.api_base = DEFAULT_API_BASE
@@ -12119,6 +12203,7 @@ class OllamaGUI(Window):
                         "thinking_enabled": self.thinking_var.get(),
                         "vim_mode_enabled": self.vim_mode_var.get(),
                         "spellcheck_enabled": self.spellcheck_var.get(),
+                        "cursor_blink": self.cursor_blink_var.get(),
                     }
                     tmp_path = CONFIG_PATH.with_name(f".ollama_gui.json.tmp.{_MY_PID}")
                     tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -13197,7 +13282,7 @@ class OllamaGUI(Window):
             fg=text,
             insertbackground=accent,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=self._computed_colors["dark_fg"],
             highlightbackground=self._computed_colors["border_subtle"],
             highlightcolor=accent,
             font=self._fonts["mono"],
@@ -13209,7 +13294,7 @@ class OllamaGUI(Window):
             fg=text,
             insertbackground=accent,
             selectbackground=accent,
-            selectforeground=accent_fg,
+            selectforeground=self._computed_colors["dark_fg"],
             highlightbackground=self._computed_colors["border_subtle"],
             highlightcolor=accent,
             font=self._fonts["ui"],
@@ -14298,7 +14383,7 @@ class OllamaGUI(Window):
                     ("Ctrl+C/V/X & Ctrl+Shift+V", "Copy / Paste / Cut (works in all Vim modes)"),
                     ("Tab / → (or Ctrl+Space)", "Accept inline ghost autocomplete / open full menu"),
                     ("Right-click (in Prompt)", "Spell suggestions, dictionary & edit menu"),
-                    ("Prompt rail ( /  / )", "Toggle Vim mode (/vim), Spellcheck (/spell), History"),
+                    ("Prompt rail ( /  /  / )", "Toggle Vim (/vim), Spell (/spell), History, Cursor blink"),
                     ("Vim Normal / Visual", "hjkl w/b/e 0/^/$ gg/G f/t i/a/o dd/yy/p diw/ciw v/V"),
                     ("Vim : commands", ":w/:wq :q/:clear :s/a/b/g :%s/a/b/g :<ln> :render"),
                 ],
