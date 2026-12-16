@@ -1029,7 +1029,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("/spell", "Toggle live Hunspell spellcheck in Prompt", False),
 )
 
-_WORKSPACE_WRITE_TRIGGER_RE = re.compile(
+_WORKSPACE_EXPLICIT_FILE_WRITE_RE = re.compile(
     r"(?:^|\b)("
     r"save\s+(?:this|it|that|the\s+\w+|to|as|into|in)|"
     r"write\s+(?:this|it|that|a\s+|an\s+|the\s+|to|into|out)|"
@@ -1037,11 +1037,23 @@ _WORKSPACE_WRITE_TRIGGER_RE = re.compile(
     r"make\s+(?:a\s+|an\s+)?(?:new\s+|empty\s+|blank\s+)+(?:file|doc|document|note|notes|plan|roadmap|spec|outline|markdown|md|json|yaml|csv|txt)|"
     r"touch\s+[\w./-]+|"
     r"create\s+(?:a\s+|an\s+|the\s+)?(?:new\s+|empty\s+|blank\s+)*[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml)|"
-    r"(?:update|edit|change|rename|replace|rewrite|reword|revise|modify|fix|remove|delete|insert)\s+(?:the\s+|this\s+|that\s+|all\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|title|heading|header|section|summary|intro|introduction|paragraph|line|lines|bullet|bullets|table|item|text|wording|typo|typos|\d+\.|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"(?:update|edit|change|rename|replace|rewrite|reword|revise|modify|fix|remove|delete|insert)\s+(?:the\s+|this\s+|that\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"append\s+(?:this|it|that|a\s+|the\s+|to|onto)\s+.*(?:file|doc|document|\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"add\s+(?:this|it|that|a|an|the|those\s+\w+)\s+(?:[\w-]+\s+){0,3}(?:to|into)\s+(?:the\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"overwrite\s+|put\s+(?:this|it|that)\s+in(?:to)?\s+[\w./-]+\.(?:md|markdown|txt|json|ya?ml|toml|csv)|"
+    r"export\s+(?:this|it|that)?\s*(?:to|as)\s+"
+    r")",
+    re.IGNORECASE,
+)
+
+# Implicit section/content-level edit phrases: ONLY arm when the Document Column (Column 2) is open
+# AND not overridden by image-prompt drafting (keeps ComfyUI prompt crafting conflict-free!).
+_WORKSPACE_IMPLICIT_EDIT_RE = re.compile(
+    r"(?:^|\b)("
+    r"(?:update|edit|change|rename|replace|rewrite|reword|revise|modify|fix|remove|delete|insert)\s+(?:the\s+|this\s+|that\s+|all\s+)?(?:note|notes|plan|roadmap|spec|outline|title|heading|header|section|summary|intro|introduction|paragraph|line|lines|bullet|bullets|table|item|text|wording|typo|typos|\d+\.)|"
     r"append\s+(?:this|it|that|a\s+|the\s+|to|onto)|"
     r"add\s+(?:this|it|that|a|an|the|those\s+\w+)\s+(?:[\w-]+\s+){0,3}(?:section|heading|title|bullet|bullets|item|line|lines|paragraph|note|table|row|entry|to|into|in|under|at)\b|"
-    r"overwrite\s+|replace\s+[\"'\`].+?[\"'\`]\s+with\s+|put\s+(?:this|it|that)\s+in(?:to)?\s+[\w./-]+\.(?:md|markdown|txt|json|ya?ml|toml|csv)|"
-    r"export\s+(?:this|it|that)?\s*(?:to|as)\s+"
+    r"replace\s+[\"'\`].+?[\"'\`]\s+with\s+"
     r")",
     re.IGNORECASE,
 )
@@ -1534,10 +1546,20 @@ def _route_turn_tools(
     images_enabled: bool,
     comfy_enabled: bool,
     workspace_enabled: bool = False,
+    workspace_pane_open: bool = False,
 ) -> dict[str, object]:
     """Stateless per-message tool router so Ollama never confuses chat/drafting, web lookup, ComfyUI, and Workspace."""
     is_discussion_q = bool(_WORKSPACE_DISCUSSION_QUESTION_RE.search(prompt))
-    ws_write = bool(workspace_enabled and _WORKSPACE_WRITE_TRIGGER_RE.search(prompt) and not is_discussion_q)
+    is_drafting_img = bool(comfy_enabled and _PROMPT_DRAFTING_RE.search(prompt) and not _EXPLICIT_RENDER_ACTION_RE.search(prompt))
+    explicit_ws_write = bool(workspace_enabled and _WORKSPACE_EXPLICIT_FILE_WRITE_RE.search(prompt) and not is_discussion_q)
+    implicit_ws_write = bool(
+        workspace_enabled
+        and workspace_pane_open
+        and not is_drafting_img
+        and _WORKSPACE_IMPLICIT_EDIT_RE.search(prompt)
+        and not is_discussion_q
+    )
+    ws_write = explicit_ws_write or implicit_ws_write
     if slash_cmd == "/write":
         return {
             "allow_web": False,
@@ -14074,6 +14096,7 @@ class OllamaGUI(Window):
             images_enabled=images_enabled,
             comfy_enabled=comfy_enabled,
             workspace_enabled=ws_enabled,
+            workspace_pane_open=self._is_ws_doc_pane_visible(),
         )
 
         session_name = self.session_var.get()
