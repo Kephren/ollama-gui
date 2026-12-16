@@ -30,7 +30,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 </p>
 
 <p align="center">
-  <sub><em>Live capture on Arch / Hyprland / Omarchy (Gruvbox Material) — showing top model controls with <code>✦</code> Auto defaults, live <code>Ctx</code> / <code>GPU 100%</code> / <code>tk/s</code> telemetry, formatted italic thinking traces + Markdown output, inline Session switcher, and universal status confirmations.</em></sub>
+  <sub><em>Live capture on Arch / Hyprland / Omarchy (Gruvbox Material) — showing top model controls with <code>✦</code> Auto defaults, clickable Online web-search citations, inline side-by-side ComfyUI batch renders (<code>moss-turbo ×2</code>), the <code>Thinking</code> / <code>Diffusion</code> / <code>Online</code> / <code>Images</code> toggles, inline Session switcher, and direct <code>[]</code> / <code>[]</code> buttons next to <code>Send</code>.</em></sub>
 </p>
 
 ### Focus Mode & Modal Diagrams
