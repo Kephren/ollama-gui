@@ -3654,8 +3654,12 @@ class OllamaGUI(Window):
         self._ghost_suffix: str = ""
         self._ghost_word_start: str = ""
         self._ghost_full_word: str = ""
+        self._session_vocab_cache: tuple[str, int, int, set[str]] | None = None
         self._vim_msg: str = ""
         self._vim_cmd_active: bool = False
+        self._last_vim_bar_mode: str = ""
+        self._last_vim_bar_msg: str = ""
+        self._last_vim_bar_pos: str = ""
         self._thinking_block_overrides: dict[str, set[int]] = {}
         self._brief_callout_overrides: dict[str, set[int]] = {}
         self._callout_block_counter: int = 0
@@ -5507,33 +5511,49 @@ class OllamaGUI(Window):
         # Also ignore Space keyup immediately after Ctrl+Space if Ctrl was lifted first
         if ks == "space" and (time.monotonic() - self._ac_just_triggered_ts) < 0.45:
             return
+        # Fast path for pure cursor navigation keys: zero text reads, zero spellcheck, zero regex scans!
+        if ks in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Escape"):
+            if ks not in ("Up", "Down") and self._ac_popup is not None:
+                self._close_ac_popup()
+            if self._ghost_suffix and ks != "Right":
+                self._clear_ghost_text()
+            if self.vim_mode_var.get():
+                self._update_vim_bar()
+            return
         # Any editing key exits history-browse cursor tracking
-        if ks not in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Escape"):
-            self._hist_idx = None
+        self._hist_idx = None
         if self.vim_mode_var.get():
             self._update_vim_bar()
+            if self._vim_mode != "insert":
+                if self._ac_popup is not None:
+                    self._close_ac_popup()
+                if self._ghost_suffix:
+                    self._clear_ghost_text()
+                return
         if self.spellcheck_var.get():
             self._schedule_spellcheck()
-        if ks in ("Up", "Down", "Return", "KP_Enter", "Escape", "Tab"):
-            return
-        if self.vim_mode_var.get() and self._vim_mode != "insert":
-            self._close_ac_popup()
-            self._clear_ghost_text()
+        if ks in ("Return", "KP_Enter", "Tab"):
             return
         try:
             raw = self._get_prompt_text_clean()
         except Exception:
             return
-        matches = self._slash_matches_for_input(raw)
-        if matches:
-            self._close_ac_popup()
-            self._clear_ghost_text()
-            self._show_slash_popup(matches)
-            return
-        self._close_slash_popup()
-        if ks in ("Left", "Right", "Home", "End", "Prior", "Next", "space", "comma", "period", "semicolon", "colon"):
-            self._close_ac_popup()
-            self._clear_ghost_text()
+        if raw.startswith("/"):
+            matches = self._slash_matches_for_input(raw)
+            if matches:
+                if self._ac_popup is not None:
+                    self._close_ac_popup()
+                if self._ghost_suffix:
+                    self._clear_ghost_text()
+                self._show_slash_popup(matches)
+                return
+        if self._slash_popup is not None:
+            self._close_slash_popup()
+        if ks in ("space", "comma", "period", "semicolon", "colon"):
+            if self._ac_popup is not None:
+                self._close_ac_popup()
+            if self._ghost_suffix:
+                self._clear_ghost_text()
             return
         # If the Ctrl+Space autocomplete menu is currently open, live-filter it as you type
         if self._ac_popup is not None:
@@ -5763,43 +5783,57 @@ class OllamaGUI(Window):
             self.prompt_text.configure(blockcursor=use_block)
         except tk.TclError:
             pass
-        self._update_vim_bar()
+        self._update_vim_bar(retheme=True)
 
-    def _update_vim_bar(self) -> None:
+    def _update_vim_bar(self, retheme: bool = False) -> None:
         if not hasattr(self, "vim_bar"):
             return
-        code_bg = self._computed_colors["code_bg"]
-        border = self._computed_colors["border_subtle"]
-        panel = self._theme["panel"]
-        text = self._theme["text"]
-        muted = self._theme["muted"]
-        accent = self._theme["accent"]
-        dark_fg = self._computed_colors["dark_fg"]
-        warn = self._computed_colors["warn"]
-        vim_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
-        vim_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        if not retheme and not self.vim_mode_var.get():
+            return
+        if retheme:
+            code_bg = self._computed_colors["code_bg"]
+            border = self._computed_colors["border_subtle"]
+            text = self._theme["text"]
+            muted = self._theme["muted"]
+            accent = self._theme["accent"]
+            vim_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+            vim_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+            self.vim_bar.configure(bg=code_bg, highlightbackground=border)
+            self.vim_msg_label.configure(bg=code_bg, fg=muted, font=vim_font)
+            self.vim_cmd_prefix.configure(bg=code_bg, fg=accent, font=vim_bold)
+            self.vim_cmd_entry.configure(
+                bg=code_bg,
+                fg=text,
+                insertbackground=accent,
+                selectbackground=accent,
+                selectforeground=self._computed_colors["accent_fg"],
+                font=vim_font,
+            )
+            self.vim_pos_label.configure(bg=code_bg, fg=muted, font=vim_font)
+            self._last_vim_bar_mode = ""
+            self._last_vim_bar_msg = "\x00"
+            self._last_vim_bar_pos = "\x00"
 
-        self.vim_bar.configure(bg=code_bg, highlightbackground=border)
-        self.vim_msg_label.configure(bg=code_bg, fg=muted, font=vim_font, text=self._vim_msg)
-        self.vim_cmd_prefix.configure(bg=code_bg, fg=accent, font=vim_bold)
-        self.vim_cmd_entry.configure(
-            bg=code_bg,
-            fg=text,
-            insertbackground=accent,
-            selectbackground=accent,
-            selectforeground=self._computed_colors["accent_fg"],
-            font=vim_font,
-        )
+        if self._vim_mode != self._last_vim_bar_mode:
+            self._last_vim_bar_mode = self._vim_mode
+            panel = self._theme["panel"]
+            accent = self._theme["accent"]
+            dark_fg = self._computed_colors["dark_fg"]
+            warn = self._computed_colors["warn"]
+            vim_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+            if self._vim_mode == "normal":
+                pill_txt, pill_bg, pill_fg = " NORMAL ", accent, dark_fg
+            elif self._vim_mode == "visual":
+                pill_txt, pill_bg, pill_fg = " VISUAL ", warn, dark_fg
+            elif self._vim_mode == "visual_line":
+                pill_txt, pill_bg, pill_fg = " V-LINE ", warn, dark_fg
+            else:
+                pill_txt, pill_bg, pill_fg = " INSERT ", panel, accent
+            self.vim_mode_pill.configure(text=pill_txt, bg=pill_bg, fg=pill_fg, font=vim_bold)
 
-        if self._vim_mode == "normal":
-            pill_txt, pill_bg, pill_fg = " NORMAL ", accent, dark_fg
-        elif self._vim_mode == "visual":
-            pill_txt, pill_bg, pill_fg = " VISUAL ", warn, dark_fg
-        elif self._vim_mode == "visual_line":
-            pill_txt, pill_bg, pill_fg = " V-LINE ", warn, dark_fg
-        else:
-            pill_txt, pill_bg, pill_fg = " INSERT ", panel, accent
-        self.vim_mode_pill.configure(text=pill_txt, bg=pill_bg, fg=pill_fg, font=vim_bold)
+        if self._vim_msg != self._last_vim_bar_msg:
+            self._last_vim_bar_msg = self._vim_msg
+            self.vim_msg_label.configure(text=self._vim_msg)
 
         try:
             line_s, col_s = self.prompt_text.index("insert").split(".")
@@ -5808,7 +5842,9 @@ class OllamaGUI(Window):
             pos_txt = ""
         if self._vim_pending:
             pos_txt = f"{self._vim_pending}   {pos_txt}" if pos_txt else self._vim_pending
-        self.vim_pos_label.configure(bg=code_bg, fg=muted, font=vim_font, text=pos_txt)
+        if pos_txt != self._last_vim_bar_pos:
+            self._last_vim_bar_pos = pos_txt
+            self.vim_pos_label.configure(text=pos_txt)
 
     def _toggle_spellcheck(self) -> None:
         if not self._spell_checker.available:
@@ -5986,25 +6022,28 @@ class OllamaGUI(Window):
 
     def _history_step(self, delta: int, force: bool = False) -> str | None:
         """Step through active session's sent prompts (delta=-1 older, +1 newer)."""
+        # Ultra-fast early exit on plain Up/Down inside multi-line text so arrow movement has zero overhead!
+        if not force and self._hist_idx is None:
+            if delta > 0:
+                return None
+            try:
+                line_no = int(self.prompt_text.index("insert").split(".")[0])
+                if line_no > 1:
+                    return None
+                end_line = int(self.prompt_text.index("end-1c").split(".")[0])
+                if end_line > 1:
+                    return None
+            except Exception:
+                pass
         hist = self._get_session_prompt_history()
         if not hist:
             if force:
                 self.status_var.set("No prompt history yet in this session")
                 return "break"
             return None
-        cur_txt = self.prompt_text.get("1.0", "end-1c")
+        cur_txt = self._get_prompt_text_clean()
         if delta < 0:
             if self._hist_idx is None:
-                if not force:
-                    # Only auto-recall on plain Up when Prompt is empty or cursor is on line 1
-                    try:
-                        line_no = int(self.prompt_text.index("insert").split(".")[0])
-                    except Exception:
-                        line_no = 1
-                    if cur_txt.strip() and line_no > 1:
-                        return None
-                    if "\n" in cur_txt and line_no == 1:
-                        return None
                 self._hist_draft_backup = cur_txt
                 self._hist_idx = len(hist) - 1
             elif self._hist_idx > 0:
@@ -6073,19 +6112,26 @@ class OllamaGUI(Window):
         return was_open
 
     def _active_session_vocab(self) -> set[str]:
-        """Collect distinctive words from the active session's sent prompts & drafted prompt cards."""
+        """Collect distinctive words from active session's prompts & drafted prompt cards (cached O(1))."""
         sess = self.session_var.get()
         if not sess:
             return set()
+        tr = self.sessions.get(sess, "")
+        hist = self._get_session_prompt_history(sess)
+        cache = self._session_vocab_cache
+        if cache is not None and cache[0] == sess and cache[1] == len(tr) and cache[2] == len(hist):
+            return cache[3]
         vocab: set[str] = set()
         tok_re = re.compile(r"[A-Za-z][A-Za-z0-9_-]{3,}")
-        for p in self._get_session_prompt_history(sess)[-30:]:
+        for p in hist[-30:]:
             for m in tok_re.finditer(p):
                 vocab.add(m.group(0))
-        cards = _extract_prompt_cards(self.sessions.get(sess, ""))[-10:]
-        for c in cards:
+        # Only scan the tail of long transcripts so vocab refresh stays <1ms even on 500KB chats
+        tail_tr = tr[-40000:] if len(tr) > 40000 else tr
+        for c in _extract_prompt_cards(tail_tr)[-10:]:
             for m in tok_re.finditer(c):
                 vocab.add(m.group(0))
+        self._session_vocab_cache = (sess, len(tr), len(hist), vocab)
         return vocab
 
     def _ac_prefix_at_cursor(self) -> tuple[str, str, str] | None:
