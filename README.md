@@ -125,7 +125,11 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **Workflow templates (`~/.config/ollama-gui/comfy-workflows/*.json`):** Drop any ComfyUI **Export (API)** workflow JSONs (e.g. `moss-turbo.json`, `moss-quality.json`, `qwen-turbo.json`, `qwen-quality.json`). Auto-detects Positive/Negative `CLIPTextEncode`, `SeedNode` / `KSampler` seed, `ResolutionSelector` (`megapixels` + `aspect_ratio`) or `EmptyLatentImage` (`width`/`height`), `KSampler` defaults, and `CacheCleaner` nodes.
   - **ComfyUI Settings modal (top-bar `  ComfyUI`, `Alt+G`):** Configure server URL (with async **Test** button showing remote GPU/VRAM and pulling live V1/V3 `ResolutionSelector` & `KSampler` dropdown choices — also auto-synced before first render, with automatic closest-ratio snapping so non-standard ratios like `4:5` never fail validation), per-session workflow selection, **Batch (`1`–`4`, default `1`)**, configurable **Thumbnail height (`Thumb px`, default `320` px, presets `224`–`768` or custom `120`–`1200` px — live-resizes existing ComfyUI previews on Save)**, optional initial overrides (`✦` = workflow default) for **Megapixels** (with a Max MP safety cap), **Aspect Ratio**, **Steps**, **CFG**, **Sampler**, **Scheduler**, and local output directory (`~/Pictures/ollama-gui`).
   - **Smart sequential batches & `CacheCleaner` handling:** Setting Batch `2`–`4` (or asking the AI for multiple variations) runs the workflow sequentially with fresh random seeds without mutating latent `batch_size`, automatically turns `CacheCleaner.clean_cache` **off** for intermediate batch runs and **back on** for the final run to avoid cache-artifact issues, and displays all results side-by-side in a compact strip.
-  - **Conversational rendering & direct 1-click render (`[]` / `Alt+Enter`):** Tool-capable models receive `generate_image` (auto-enabling [`skills/comfyui/SKILL.md`](skills/comfyui/SKILL.md)) and apply any attached prompt-crafting skills (e.g. `moss` or `qwen-image`) before dispatching — ask naturally to *"make it 2 megapixels, same seed"*, *"try 16:9"*, *"generate 3 variations"*, or *"switch to moss-quality"*. Or click the compact **`[]`** button next to `Send` (visible whenever `Diffusion` is ON, or press **`Alt+Enter`**) to fire your exact literal prompt straight to ComfyUI with zero LLM round-trip or rewording. Clicking **Stop (`Ctrl+.`)** sends `/interrupt` to ComfyUI (keeping any completed batch images). Finished full-res PNGs save to `~/Pictures/ollama-gui/<session>/`, render inline immediately (even with `Online`/`Images` OFF), and open in your default image viewer on click.
+  - **Prompt Cards (` ```prompt `), live `/` slash commands & per-message tool gating:**
+    - When drafting or iterating on image prompts with Ollama, normal conversation automatically keeps `generate_image` **disarmed** so you can refine wording freely without accidental renders; Ollama formats ready-to-render prompts inside **`prompt` cards** with 1-click **` Render`** and **` Copy`** action pills (regular code blocks also get **` Copy`**).
+    - **Zero-copy-paste rendering:** Click **` Render`** on *any* prompt card in history, press **`Alt+Shift+Enter`**, or type **`/render`** (optionally with inline overrides like `/render 2mp 16:9 x4 moss-quality`) to send that exact prompt straight to ComfyUI verbatim with zero LLM round-trip.
+    - **Live `/` slash-command menu:** Typing **`/`** in Prompt opens a Hyprland-safe autocomplete popup filtering live as you type (`/render`, `/comfy`, `/draw`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow <name>`, `/compact`), showing a live snippet preview of the latest `prompt` card for `/render`.
+    - **Per-message tool gating (disarms automatically after each turn):** Lookup phrases (*"look up..."*, *"what does X look like"*) or `/pic` / `/web` withhold `generate_image` so the model never draws when you ask for a real photo; explicit render phrases (*"draw..."*, *"render..."*, *"test it"*) or `/draw` arm `generate_image` for that turn only (and skip verbose second thinking blocks on the post-ComfyUI confirmation). Clicking **`[]`** (`Alt+Enter`) still fires whatever literal text is in Prompt directly to ComfyUI, and **Stop (`Ctrl+.`)** sends `/interrupt` (preserving completed batch images). Finished full-res PNGs save to `~/Pictures/ollama-gui/<session>/`, render inline immediately (even with `Online`/`Images` OFF), and open in your default image viewer on click.
 
 ### Loop Protection & Stream Control
 - **Transforming `  Send` / `  Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
@@ -189,6 +193,8 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Enter` | Send prompt (clears Prompt and resets cursor to top) |
 | `Ctrl+Shift+Enter` | Direct web search + AI summary (when ` Online` is enabled) |
 | `Alt+Enter` | Send exact literal prompt directly to ComfyUI — skips LLM (when ` Diffusion` is enabled) |
+| `Alt+Shift+Enter` | Render latest ` ```prompt ` card directly in ComfyUI — skips LLM (`/render`) |
+| `/` (in Prompt box) | Open live slash-command autocomplete menu (`/render`, `/draw`, `/comfy`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow`, `/compact`) |
 | `Ctrl+.` | Stop active generation or preload |
 | `Esc` | Close open dropdown / modal, or focus Prompt |
 | `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |
@@ -228,6 +234,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+I` | Toggle **` Images`** inline thumbnails (saved per session, requires `Online`) |
 | `Ctrl+Shift+F` | Toggle **` Formatted`** / Raw Markdown view |
 | `Ctrl+Shift+H` | Toggle **` Collapse Thinking`** blocks (click any header to expand/collapse) |
+| `Ctrl+Shift+C` | Copy latest ` ```prompt ` card (or latest reply) to clipboard (`/copy`) |
 
 ---
 
@@ -276,10 +283,11 @@ mkdir -p ~/.config/ollama-gui/comfy-workflows
 3. Pick your session's **Workflow**, **Batch (`1`–`4`, default `1`)**, **Thumb px** (inline preview height, default `320` px; saving immediately resizes existing ComfyUI previews), and any optional overrides (leave **`✦`** to keep the workflow's built-in defaults).
 4. Click **Save** (`~/Pictures/ollama-gui/<session>/` is used for full-res PNGs by default).
 
-### 3. Generate images
+### 3. Draft & generate images
 Flip **` Diffusion`** ON next to `Thinking` (**`Ctrl+Shift+G`**, saved per session and independent of `Online`):
-- **Conversational (via Ollama):** Ask naturally (*"Draw a tree in a lake"*, *"Make it 2 megapixels, same seed"*, *"Try 16:9"*, *"Generate 3 variations"*, or *"Switch to moss-quality"*). Automatically pins [`skills/comfyui/SKILL.md`](skills/comfyui/SKILL.md) and honors any attached prompt-crafting skills.
-- **Direct 1-click (exact literal prompt):** Click **`[]`** next to `Send` (or press **`Alt+Enter`**) to fire the exact text in Prompt straight to ComfyUI with zero LLM round-trip or rewording.
+- **Draft & iterate freely:** Chat naturally (or use `/prompt <idea>`) to articulate prompt wording — `generate_image` stays disarmed while drafting so Ollama outputs clean ```` ```prompt ```` cards with 1-click **` Render`** and **` Copy`** pills.
+- **Render exact prompt card (zero copy-paste, zero LLM round-trip):** Click **` Render`** on any prompt card, press **`Alt+Shift+Enter`**, or type **`/render`** (with optional inline overrides like `/render 2mp 16:9 x4 moss-quality`). Copy the latest card anytime with **`/copy`** or **`Ctrl+Shift+C`**.
+- **Conversational render or direct literal prompt:** Say *"draw a tree in a lake"* / **`/draw <idea>`** to let Ollama craft & render once (automatically disarming on the next turn), or press **`Alt+Enter`** / **`[]`** / **`/comfy <text>`** to send literal prompt text straight to ComfyUI. Type **`/`** in Prompt anytime for live command & `/workflow` autocomplete.
 
 ---
 

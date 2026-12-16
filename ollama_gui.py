@@ -938,6 +938,168 @@ _VISUAL_PROMPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_LOOKUP_PHOTO_RE = re.compile(
+    r"\b(?:look\s+up|lookup|find\s+(?:a\s+|me\s+)?(?:photo|photos|picture|pictures|image|images)|"
+    r"real\s+(?:photo|photos|picture|pictures|image|images)|"
+    r"what\s+(?:does|do|did)\b.{1,60}\blook\s+like|"
+    r"who\s+is\b|search\s+(?:the\s+web|online|for)|wikipedia|wikimedia|"
+    r"from\s+the\s+(?:web|internet)|on\s+the\s+(?:web|internet)|latest\s+news)\b",
+    re.IGNORECASE,
+)
+
+_RENDER_TRIGGER_RE = re.compile(
+    r"\b(?:draw|render|re-?render|reroll|re-?roll|upscale|sketch|paint|"
+    r"generate\s+(?:an?\s+|me\s+(?:an?\s+)?)?(?:image|images|picture|pictures|photo|photos|art|variation|variations|it|this|that)|"
+    r"create\s+(?:an?\s+|me\s+(?:an?\s+)?)?(?:image|images|picture|pictures|art|illustration)|"
+    r"make\s+(?:an?\s+|me\s+(?:an?\s+)?)?(?:image|images|picture|pictures|it\s+bigger|that\s+bigger)|"
+    r"test\s+(?:it|this|that)(?:\s+in\s+comfy(?:ui)?)?|"
+    r"send\s+(?:it|this|that)?\s*to\s+comfy(?:ui)?|"
+    r"try\s+(?:it|this|that)\s+in\s+comfy(?:ui)?|"
+    r"same\s+seed|\d+(?:\.\d+)?\s*mp)\b",
+    re.IGNORECASE,
+)
+
+SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
+    ("/render", "Render latest prompt card in ComfyUI (optional: 2mp, 16:9, x4, workflow)", False),
+    ("/comfy", "Send exact literal text directly to ComfyUI (skips LLM)", True),
+    ("/draw", "Ask Ollama to craft & render an image once in ComfyUI", True),
+    ("/prompt", "Draft/refine a ```prompt card only (ComfyUI locked off)", True),
+    ("/pic", "Look up real photos on Wikipedia/Wikimedia (never draws)", True),
+    ("/web", "Search the live web & read pages (never draws)", True),
+    ("/copy", "Copy latest prompt card (or last reply) to clipboard", False),
+    ("/workflow", "Switch active session's ComfyUI workflow preset", True),
+    ("/compact", "Compact older context messages now", False),
+)
+
+_PROMPT_CARD_FENCE_RE = re.compile(
+    r"```(?:prompt|comfy|comfyui)[ \t]*\n(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _extract_prompt_cards(transcript: str) -> list[str]:
+    """Extract ready-to-render ```prompt / ```comfy blocks outside [thinking]...[/thinking]."""
+    cleaned = re.sub(r"\[thinking\][\s\S]*?(?:\[/thinking\]|$)", "", transcript)
+    cards: list[str] = []
+    for m in _PROMPT_CARD_FENCE_RE.finditer(cleaned):
+        body = m.group(1).strip()
+        if body:
+            cards.append(body)
+    return cards
+
+
+def _parse_slash_command(raw_prompt: str) -> tuple[str | None, str]:
+    """If raw_prompt begins with a known /command, return (cmd_lower, rest_arg)."""
+    s = raw_prompt.strip()
+    if not s.startswith("/"):
+        return None, raw_prompt
+    parts = s.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    known = {c for c, _d, _a in SLASH_COMMANDS}
+    if cmd in known:
+        return cmd, arg
+    return None, raw_prompt
+
+
+def _parse_render_overrides(arg_text: str) -> dict[str, object]:
+    """Parse optional inline overrides from `/render 2mp 16:9 x3 moss-quality seed=123`."""
+    out: dict[str, object] = {}
+    if not arg_text or not arg_text.strip():
+        return out
+    tokens = arg_text.strip().split()
+    ar_words = {"square", "widescreen", "landscape", "wide", "vertical", "tall", "portrait", "standard", "classic", "photo", "ultrawide", "cinema"}
+    for tok in tokens:
+        low = tok.lower().strip(",")
+        m_mp = re.fullmatch(r"(\d+(?:\.\d+)?)mp", low)
+        if m_mp:
+            out["megapixels"] = float(m_mp.group(1))
+            continue
+        m_batch = re.fullmatch(r"(?:x([1-4])|([1-4])x|batch[=:]?([1-4]))", low)
+        if m_batch:
+            val = m_batch.group(1) or m_batch.group(2) or m_batch.group(3)
+            out["batch_count"] = int(val)
+            continue
+        m_seed = re.fullmatch(r"seed[=:](\d+)", low)
+        if m_seed:
+            out["seed"] = int(m_seed.group(1))
+            continue
+        if re.fullmatch(r"\d+[:/]\d+", low) or low in ar_words:
+            out["aspect_ratio"] = low
+            continue
+        wf = _resolve_comfy_workflow_path(low)
+        if wf is not None:
+            out["workflow"] = wf.stem
+    return out
+
+
+def _route_turn_tools(
+    prompt: str,
+    *,
+    slash_cmd: str | None,
+    online_enabled: bool,
+    images_enabled: bool,
+    comfy_enabled: bool,
+) -> dict[str, object]:
+    """Stateless per-message tool router so Ollama never confuses chat/drafting, web lookup, and ComfyUI."""
+    if slash_cmd == "/draw":
+        return {
+            "allow_web": False,
+            "allow_web_images": False,
+            "allow_comfy": comfy_enabled,
+            "mode_hint": "The user explicitly invoked /draw: craft the image prompt (applying any active prompt skill) and call `generate_image` once.",
+        }
+    if slash_cmd == "/prompt":
+        return {
+            "allow_web": False,
+            "allow_web_images": False,
+            "allow_comfy": False,
+            "mode_hint": (
+                "The user invoked /prompt (draft-only mode). Do NOT generate or render an image. "
+                "Articulate/refine the image prompt and place the exact ready-to-render prompt inside a fenced ```prompt block."
+            ),
+        }
+    if slash_cmd == "/pic":
+        return {
+            "allow_web": online_enabled,
+            "allow_web_images": online_enabled and images_enabled,
+            "allow_comfy": False,
+            "mode_hint": "The user invoked /pic: call `image_search` to show real Wikipedia/Wikimedia photos. Do NOT draw an image.",
+        }
+    if slash_cmd == "/web":
+        return {
+            "allow_web": online_enabled,
+            "allow_web_images": online_enabled and images_enabled,
+            "allow_comfy": False,
+            "mode_hint": "The user invoked /web: call `web_search` (and `web_fetch` if needed) to answer with clickable citations.",
+        }
+
+    # Natural message gating (resets cleanly on every turn!)
+    is_lookup = bool(_LOOKUP_PHOTO_RE.search(prompt))
+    is_render = bool(_RENDER_TRIGGER_RE.search(prompt))
+
+    if is_lookup and not is_render:
+        return {
+            "allow_web": online_enabled,
+            "allow_web_images": online_enabled and images_enabled,
+            "allow_comfy": False,
+            "mode_hint": "",
+        }
+    if is_render and comfy_enabled:
+        return {
+            "allow_web": False,
+            "allow_web_images": False,
+            "allow_comfy": True,
+            "mode_hint": "",
+        }
+    # Default conversational / prompt-drafting turn: withhold generate_image so brainstorming never triggers ComfyUI!
+    return {
+        "allow_web": online_enabled,
+        "allow_web_images": online_enabled and images_enabled,
+        "allow_comfy": False,
+        "mode_hint": "",
+    }
+
 
 def _prune_image_disk_cache() -> None:
     """Keep ~/.cache/ollama-gui/images/ bounded without slowing down normal renders."""
@@ -2887,6 +3049,9 @@ class OllamaGUI(Window):
         self._last_config_mtime_ns: int = 0
         self._lock_dialog_open: bool = False
         self._shortcuts_win: tk.Toplevel | None = None
+        self._slash_popup: tk.Frame | None = None
+        self._slash_listbox: tk.Listbox | None = None
+        self._slash_items: list[tuple[str, str, bool]] = []
 
         self._load_config()
         if self._follow_omarchy_theme:
@@ -3330,6 +3495,18 @@ class OllamaGUI(Window):
             rmargin=12,
             spacing1=6,
             spacing3=1,
+        )
+        t.tag_configure(
+            "md_card_action",
+            font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 2), "bold"),
+            foreground=self._computed_colors["dark_fg"],
+            background=accent,
+        )
+        t.tag_configure(
+            "md_card_action_copy",
+            font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 2), "bold"),
+            foreground=text,
+            background=inline_bg,
         )
         t.tag_configure(
             "md_code_block",
@@ -3939,6 +4116,15 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-Shift-KP_Enter>", self._on_direct_search_shortcut)
         self.prompt_text.bind("<Alt-Return>", self._on_direct_comfy_shortcut)
         self.prompt_text.bind("<Alt-KP_Enter>", self._on_direct_comfy_shortcut)
+        self.prompt_text.bind("<Alt-Shift-Return>", self._on_render_latest_prompt_shortcut)
+        self.prompt_text.bind("<Alt-Shift-KP_Enter>", self._on_render_latest_prompt_shortcut)
+        self.prompt_text.bind("<KeyRelease>", self._on_prompt_key_release, add="+")
+        self.prompt_text.bind("<Up>", self._on_prompt_slash_nav_up)
+        self.prompt_text.bind("<Down>", self._on_prompt_slash_nav_down)
+        self.prompt_text.bind("<Tab>", self._on_prompt_slash_tab)
+        self.prompt_text.bind("<Return>", self._on_prompt_slash_return)
+        self.prompt_text.bind("<KP_Enter>", self._on_prompt_slash_return)
+        self.prompt_text.bind("<FocusOut>", lambda _e: self.after(120, self._maybe_close_slash_popup), add="+")
         self.prompt_text.focus_set()
 
         # Bottom row below Prompt: Universal status bar (left) + optional [] ComfyUI + [] Search + Send/Stop (right)
@@ -4311,6 +4497,8 @@ class OllamaGUI(Window):
         self._bind_main(("<Control-Shift-I>", "<Control-Shift-i>"), self._toggle_images_shortcut)
         self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._toggle_raw_mode)
         self._bind_main(("<Control-Shift-H>", "<Control-Shift-h>"), self._toggle_collapse_thinking_shortcut)
+        self._bind_main(("<Control-Shift-C>", "<Control-Shift-c>"), self._on_copy_latest_prompt_shortcut)
+        self._bind_main(("<Alt-Shift-Return>", "<Alt-Shift-KP_Enter>"), self._on_render_latest_prompt_shortcut)
 
     def _focus_dropdown(self, dd: ThemedDropdown, open_list: bool = False) -> str:
         dd.focus_input(open_list=open_list)
@@ -4329,10 +4517,223 @@ class OllamaGUI(Window):
         return "break"
 
     def _on_global_escape(self, _event: object = None) -> str:
+        if self._close_slash_popup():
+            return "break"
         if ThemedDropdown.close_any():
             return "break"
         self.prompt_text.focus_set()
         return "break"
+
+    # ---------------------------
+    # Live `/` Slash-Command Popup & Prompt Card helpers
+    # ---------------------------
+
+    def _get_latest_prompt_card(self, session_name: str | None = None) -> str | None:
+        sess = session_name if session_name is not None else self.session_var.get()
+        if not sess:
+            return None
+        cards = _extract_prompt_cards(self.sessions.get(sess, ""))
+        return cards[-1] if cards else None
+
+    def _copy_text_with_status(self, raw_text: str, status_msg: str = "Copied to clipboard") -> None:
+        clean = raw_text.strip()
+        if not clean:
+            self.status_var.set("Nothing to copy")
+            return
+        self._write_clipboard(clean)
+        self.status_var.set(f"\uf0c5  {status_msg}")
+
+    def _on_copy_latest_prompt_shortcut(self) -> str:
+        sess = self.session_var.get()
+        card = self._get_latest_prompt_card(sess)
+        if card:
+            self._copy_text_with_status(card, f"Copied latest prompt card ({len(card)} chars)")
+            return "break"
+        msgs = self.session_messages.get(sess, [])
+        for m in reversed(msgs):
+            if m.get("role") == "assistant" and str(m.get("content", "")).strip():
+                body = str(m["content"]).strip()
+                self._copy_text_with_status(body, f"Copied latest reply ({len(body)} chars)")
+                return "break"
+        self.status_var.set("No prompt card or reply to copy yet")
+        return "break"
+
+    def _close_slash_popup(self) -> bool:
+        was_open = self._slash_popup is not None
+        if self._slash_popup is not None:
+            try:
+                self._slash_popup.destroy()
+            except Exception:
+                pass
+        self._slash_popup = None
+        self._slash_listbox = None
+        self._slash_items = []
+        return was_open
+
+    def _maybe_close_slash_popup(self) -> None:
+        try:
+            focused = self.focus_get()
+            if focused in (self.prompt_text, self._slash_listbox, self._slash_popup):
+                return
+        except Exception:
+            pass
+        self._close_slash_popup()
+
+    def _slash_matches_for_input(self, raw: str) -> list[tuple[str, str, bool]]:
+        """Return matching (insert_text, description, needs_arg) rows for the live `/` popup."""
+        if not raw.startswith("/") or "\n" in raw:
+            return []
+        low = raw.lower()
+        if low.startswith("/workflow "):
+            wf_prefix = raw[len("/workflow "):].strip().lower()
+            items: list[tuple[str, str, bool]] = []
+            for p in _discover_comfy_workflows():
+                if not wf_prefix or wf_prefix in p.stem.lower():
+                    items.append((f"/workflow {p.stem}", f"Switch ComfyUI workflow to {p.name}", False))
+            return items
+
+        if " " in raw:
+            return []
+
+        prefix = low.strip()
+        latest_card = self._get_latest_prompt_card()
+        matches: list[tuple[str, str, bool]] = []
+        for cmd, desc, needs_arg in SLASH_COMMANDS:
+            if cmd.startswith(prefix) or prefix[1:] in cmd[1:]:
+                eff_desc = desc
+                if cmd == "/render":
+                    if latest_card:
+                        preview = " ".join(latest_card.split())
+                        if len(preview) > 54:
+                            preview = preview[:51].rstrip() + "…"
+                        eff_desc = f'Render latest card: "{preview}"'
+                    else:
+                        eff_desc = "Render latest ```prompt card in ComfyUI (none drafted yet)"
+                matches.append((cmd, eff_desc, needs_arg))
+        return matches
+
+    def _on_prompt_key_release(self, event: tk.Event) -> None:
+        if getattr(event, "keysym", "") in ("Up", "Down", "Return", "KP_Enter", "Escape", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R"):
+            return
+        try:
+            raw = self.prompt_text.get("1.0", "end-1c")
+        except Exception:
+            return
+        matches = self._slash_matches_for_input(raw)
+        if not matches:
+            self._close_slash_popup()
+            return
+        self._show_slash_popup(matches)
+
+    def _show_slash_popup(self, items: list[tuple[str, str, bool]]) -> None:
+        self._slash_items = list(items)
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        dark_fg = self._computed_colors["dark_fg"]
+        border = self._computed_colors["border_subtle"]
+        small_sz = max(MIN_FONT_SIZE, self._font_size - 1)
+
+        if self._slash_popup is None or self._slash_listbox is None:
+            popup = tk.Frame(
+                self.body_host,
+                bg=border,
+                bd=1,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=accent,
+            )
+            lb = tk.Listbox(
+                popup,
+                bg=panel,
+                fg=text,
+                selectbackground=accent,
+                selectforeground=dark_fg,
+                activestyle="none",
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                exportselection=False,
+                font=("monospace", small_sz),
+            )
+            lb.pack(fill="both", expand=True, padx=1, pady=1)
+            lb.bind("<ButtonRelease-1>", lambda _e: self._accept_slash_selection(execute_if_complete=True))
+            self._slash_popup = popup
+            self._slash_listbox = lb
+
+        lb = self._slash_listbox
+        lb.delete(0, "end")
+        max_cmd_w = max((len(c) for c, _d, _a in items), default=8)
+        for cmd, desc, _needs_arg in items:
+            lb.insert("end", f" {cmd:<{max_cmd_w}}  —  {desc}")
+        lb.configure(height=min(9, len(items)))
+        lb.selection_clear(0, "end")
+        lb.selection_set(0)
+        lb.activate(0)
+
+        try:
+            px = self.prompt_text.winfo_x()
+            py = self.prompt_text.winfo_y()
+            pw = max(360, min(self.prompt_text.winfo_width(), 780))
+            line_h = max(20, int(small_sz * 2.1))
+            ph = min(9, len(items)) * line_h + 10
+            pop_y = max(4, py - 4)
+            self._slash_popup.place(x=px, y=pop_y, width=pw, height=ph, anchor="sw")
+            self._slash_popup.lift()
+        except Exception:
+            pass
+
+    def _move_slash_selection(self, delta: int) -> str:
+        if self._slash_listbox is None or not self._slash_items:
+            return ""
+        sel = self._slash_listbox.curselection()
+        idx = int(sel[0]) if sel else 0
+        nxt = (idx + delta) % len(self._slash_items)
+        self._slash_listbox.selection_clear(0, "end")
+        self._slash_listbox.selection_set(nxt)
+        self._slash_listbox.activate(nxt)
+        self._slash_listbox.see(nxt)
+        return "break"
+
+    def _on_prompt_slash_nav_up(self, _e: tk.Event) -> str | None:
+        return self._move_slash_selection(-1) if self._slash_popup is not None else None
+
+    def _on_prompt_slash_nav_down(self, _e: tk.Event) -> str | None:
+        return self._move_slash_selection(1) if self._slash_popup is not None else None
+
+    def _on_prompt_slash_tab(self, _e: tk.Event) -> str | None:
+        if self._slash_popup is not None:
+            self._accept_slash_selection(execute_if_complete=False)
+            return "break"
+        return None
+
+    def _on_prompt_slash_return(self, _e: tk.Event) -> str | None:
+        if self._slash_popup is not None:
+            self._accept_slash_selection(execute_if_complete=True)
+            return "break"
+        return None
+
+    def _accept_slash_selection(self, execute_if_complete: bool = False) -> None:
+        if self._slash_listbox is None or not self._slash_items:
+            self._close_slash_popup()
+            return
+        sel = self._slash_listbox.curselection()
+        idx = int(sel[0]) if sel else 0
+        idx = max(0, min(len(self._slash_items) - 1, idx))
+        cmd, _desc, needs_arg = self._slash_items[idx]
+        self._close_slash_popup()
+        self.prompt_text.delete("1.0", "end")
+        suffix = " " if needs_arg else ""
+        self.prompt_text.insert("1.0", cmd + suffix)
+        self.prompt_text.mark_set("insert", "end")
+        self.prompt_text.focus_set()
+        if cmd == "/workflow":
+            wf_matches = self._slash_matches_for_input("/workflow ")
+            if wf_matches:
+                self._show_slash_popup(wf_matches)
+            return
+        if execute_if_complete and not needs_arg:
+            self._on_generate(direct_web_search=False)
 
     def _toggle_thinking_shortcut(self) -> str:
         if not self._model_supports_thinking:
@@ -4797,6 +5198,7 @@ class OllamaGUI(Window):
         self._last_body_w = w
         self._last_body_h = h
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
         self._layout_body()
 
@@ -4819,6 +5221,7 @@ class OllamaGUI(Window):
 
     def _toggle_sidebar(self) -> str:
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
         if self._sidebar_collapsed:
             self._sidebar_collapsed = False
@@ -5550,8 +5953,31 @@ class OllamaGUI(Window):
         self._on_direct_comfy()
         return "break"
 
-    def _on_direct_comfy(self) -> None:
+    def _on_render_latest_prompt_shortcut(self, _event: object = None) -> str:
+        self._close_slash_popup()
+        if not self.comfy_var.get():
+            self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) to render prompt cards")
+            return "break"
+        card = self._get_latest_prompt_card()
+        if not card:
+            self.status_var.set("No ```prompt card drafted yet in this session")
+            return "break"
+        self._render_prompt_card_direct(card)
+        return "break"
+
+    def _render_prompt_card_direct(self, prompt_text: str, overrides: dict[str, object] | None = None) -> None:
+        if not self.comfy_var.get():
+            self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to render in ComfyUI")
+            return
+        self._on_direct_comfy(override_prompt=prompt_text, extra_overrides=overrides)
+
+    def _on_direct_comfy(
+        self,
+        override_prompt: str | None = None,
+        extra_overrides: dict[str, object] | None = None,
+    ) -> None:
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         if self._busy:
             self.status_var.set("Busy — click Stop (Ctrl+.) to cancel")
             return
@@ -5561,14 +5987,20 @@ class OllamaGUI(Window):
         if not self.comfy_var.get():
             self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first")
             return
-        prompt = self.prompt_text.get("1.0", "end").strip()
-        if not prompt:
-            messagebox.showwarning("Prompt required", "Please enter an image prompt to send to ComfyUI.")
-            return
+        if override_prompt is not None:
+            prompt = override_prompt.strip()
+        else:
+            prompt = self.prompt_text.get("1.0", "end").strip()
+            if not prompt:
+                messagebox.showwarning("Prompt required", "Please enter an image prompt to send to ComfyUI.")
+                return
+            self.prompt_text.delete("1.0", "end")
+            self.prompt_text.mark_set("insert", "1.0")
+            self.prompt_text.see("1.0")
 
-        self.prompt_text.delete("1.0", "end")
-        self.prompt_text.mark_set("insert", "1.0")
-        self.prompt_text.see("1.0")
+        if not prompt:
+            self.status_var.set("Prompt is empty")
+            return
 
         self._cancel_event.clear()
         self._active_resp = None
@@ -5578,19 +6010,26 @@ class OllamaGUI(Window):
         self._autoname_session_from_prompt(prompt)
         session_name = self.session_var.get()
         comfy_cfg = self._session_comfy_config(session_name)
-        wf_label = Path(str(comfy_cfg.get("workflow") or "")).stem or "ComfyUI"
+        tool_args: dict[str, object] = {"prompt": prompt}
+        if extra_overrides:
+            for k in ("megapixels", "aspect_ratio", "batch_count", "workflow", "seed"):
+                if extra_overrides.get(k) is not None:
+                    tool_args[k] = extra_overrides[k]
+        wf_name = str(tool_args.get("workflow") or comfy_cfg.get("workflow") or "")
+        wf_label = Path(wf_name).stem if wf_name else "ComfyUI"
         self.status_var.set(f"\uf1fc  Sending exact prompt to ComfyUI ({wf_label})...")
         self.prompt_text.focus_set()
 
         threading.Thread(
             target=self._direct_comfy_thread,
-            args=(prompt, comfy_cfg, session_name, wf_label),
+            args=(prompt, tool_args, comfy_cfg, session_name, wf_label),
             daemon=True,
         ).start()
 
     def _direct_comfy_thread(
         self,
         prompt: str,
+        tool_args: dict[str, object],
         comfy_cfg: dict[str, object],
         session_name: str,
         wf_label: str,
@@ -5599,7 +6038,7 @@ class OllamaGUI(Window):
         try:
             _tool_res, callout = self._execute_web_tool_call(
                 "generate_image",
-                {"prompt": prompt},
+                tool_args,
                 images_enabled=False,
                 comfy_enabled=True,
                 comfy_cfg=comfy_cfg,
@@ -5627,6 +6066,7 @@ class OllamaGUI(Window):
 
     def _on_generate(self, direct_web_search: bool = False) -> None:
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._on_ctx_changed(announce=False)
         self._on_temp_changed(announce=False)
         self._on_rep_changed(announce=False)
@@ -5636,14 +6076,84 @@ class OllamaGUI(Window):
         if not self.session_var.get():
             self.status_var.set("Select or create a session first")
             return
-        model = self.model_var.get().strip()
-        prompt = self.prompt_text.get("1.0", "end").strip()
+        raw_prompt = self.prompt_text.get("1.0", "end").strip()
+        if not raw_prompt:
+            messagebox.showwarning("Prompt required", "Please enter a prompt.")
+            return
 
+        # Handle deterministic local `/` slash commands first (zero LLM round-trip)
+        slash_cmd, slash_arg = (None, raw_prompt) if direct_web_search else _parse_slash_command(raw_prompt)
+        if slash_cmd == "/copy":
+            self.prompt_text.delete("1.0", "end")
+            self._on_copy_latest_prompt_shortcut()
+            return
+        if slash_cmd == "/compact":
+            self.prompt_text.delete("1.0", "end")
+            self._on_compact_now()
+            return
+        if slash_cmd == "/workflow":
+            if not slash_arg:
+                self._open_comfy_dialog()
+                return
+            wf_path = _resolve_comfy_workflow_path(slash_arg)
+            if wf_path is None:
+                avail = ", ".join(p.stem for p in _discover_comfy_workflows()) or "none"
+                self.status_var.set(f"Workflow '{slash_arg}' not found (available: {avail})")
+                return
+            sess = self.session_var.get()
+            cfg = self._session_comfy_config(sess)
+            cfg["workflow"] = wf_path.name
+            self.session_comfy_settings[sess] = _sanitize_comfy_settings(cfg)
+            self._dirty_sessions.add(sess)
+            self._save_config()
+            self._update_comfy_controls()
+            self.prompt_text.delete("1.0", "end")
+            self.status_var.set(f"\uf1fc  Switched ComfyUI workflow to '{wf_path.stem}' — saved")
+            return
+        if slash_cmd == "/render":
+            if not self.comfy_var.get():
+                self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to use /render")
+                return
+            card = self._get_latest_prompt_card()
+            if not card:
+                self.status_var.set("No ```prompt card drafted yet — use /prompt or chat to draft one first")
+                return
+            overrides = _parse_render_overrides(slash_arg)
+            self.prompt_text.delete("1.0", "end")
+            self._render_prompt_card_direct(card, overrides=overrides)
+            return
+        if slash_cmd == "/comfy":
+            if not self.comfy_var.get():
+                self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to use /comfy")
+                return
+            if not slash_arg:
+                self.status_var.set("Usage: /comfy <exact image prompt>")
+                return
+            self.prompt_text.delete("1.0", "end")
+            self._on_direct_comfy(override_prompt=slash_arg)
+            return
+
+        # LLM-backed slash commands validate required toggles before clearing Prompt
+        if slash_cmd == "/draw" and not self.comfy_var.get():
+            self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to use /draw")
+            return
+        if slash_cmd == "/pic" and not (self.auto_search_var.get() and self.images_var.get()):
+            self.status_var.set("Enable \uf0ac Online & \uf03e Images first to use /pic")
+            return
+        if slash_cmd == "/web" and not self.auto_search_var.get():
+            self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) first to use /web")
+            return
+
+        prompt = slash_arg if (slash_cmd in ("/draw", "/prompt", "/pic", "/web") and slash_arg) else raw_prompt
+        if slash_cmd == "/draw" and not slash_arg:
+            prompt = "Render the image prompt we just discussed in ComfyUI."
+        elif slash_cmd in ("/prompt", "/pic", "/web") and not slash_arg:
+            self.status_var.set(f"Usage: {slash_cmd} <your request>")
+            return
+
+        model = self.model_var.get().strip()
         if not model:
             messagebox.showwarning("Model required", "Please select a model.")
-            return
-        if not prompt:
-            messagebox.showwarning("Prompt required", "Please enter a prompt.")
             return
 
         online_enabled = bool(self.auto_search_var.get())
@@ -5655,6 +6165,14 @@ class OllamaGUI(Window):
             search_mode = "online"
         else:
             search_mode = "off"
+
+        tool_route = _route_turn_tools(
+            prompt,
+            slash_cmd=slash_cmd,
+            online_enabled=online_enabled,
+            images_enabled=images_enabled,
+            comfy_enabled=comfy_enabled,
+        )
 
         self.prompt_text.delete("1.0", "end")
         self.prompt_text.mark_set("insert", "1.0")
@@ -5698,6 +6216,7 @@ class OllamaGUI(Window):
                 images_enabled,
                 comfy_enabled,
                 comfy_cfg,
+                tool_route,
                 self._model_supports_tools,
                 session_name,
                 history,
@@ -6310,6 +6829,7 @@ class OllamaGUI(Window):
         images_enabled: bool,
         comfy_enabled: bool,
         comfy_cfg: dict[str, object] | None,
+        tool_route: dict[str, object] | None,
         model_supports_tools: bool,
         session_name: str,
         history: list[dict[str, str]],
@@ -6443,17 +6963,26 @@ class OllamaGUI(Window):
 
         self._send_to_queue("append", f"\n\n[model: {model}]\n> {prompt}\n\n{web_display_note}")
 
-        use_online_tools = effective_mode == "online" and model_supports_tools
-        use_comfy_tool = comfy_enabled and model_supports_tools
-        use_any_tools = use_online_tools or use_comfy_tool
+        route = tool_route if isinstance(tool_route, dict) else {
+            "allow_web": effective_mode == "online",
+            "allow_web_images": images_enabled,
+            "allow_comfy": comfy_enabled,
+            "mode_hint": "",
+        }
+        allow_web = bool(route.get("allow_web", False)) and effective_mode == "online" and model_supports_tools
+        allow_web_imgs = bool(route.get("allow_web_images", False)) and allow_web and images_enabled
+        allow_comfy = bool(route.get("allow_comfy", False)) and comfy_enabled and model_supports_tools
+        route_hint = str(route.get("mode_hint") or "").strip()
+
+        use_any_tools = allow_web or allow_comfy
         active_tool_schemas: list[dict[str, object]] = []
-        if use_online_tools:
+        if allow_web:
             active_tool_schemas.extend(OLLAMA_WEB_TOOLS)
-            if images_enabled:
+            if allow_web_imgs:
                 active_tool_schemas.append(OLLAMA_IMAGE_TOOL)
-        comfy_wf_names = [p.stem for p in _discover_comfy_workflows()] if use_comfy_tool else []
+        comfy_wf_names = [p.stem for p in _discover_comfy_workflows()] if allow_comfy else []
         comfy_default_wf = Path(str((comfy_cfg or {}).get("workflow") or "")).stem if comfy_cfg else ""
-        if use_comfy_tool:
+        if allow_comfy:
             active_tool_schemas.append(
                 _build_comfy_tool_schema(
                     comfy_wf_names,
@@ -6466,9 +6995,9 @@ class OllamaGUI(Window):
         sys_parts: list[str] = []
         if skill_sys_msg is not None and skill_sys_msg.get("content"):
             sys_parts.append(str(skill_sys_msg["content"]))
-        if use_online_tools:
+        if allow_web:
             today = time.strftime("%Y-%m-%d")
-            if images_enabled:
+            if allow_web_imgs:
                 cap_note = (
                     "Tools available right now: `web_search`, `web_fetch`, and `image_search`. "
                     "For any visual, appearance, or photo request (e.g. 'show me a picture of X' or 'what does X look like'), "
@@ -6480,18 +7009,26 @@ class OllamaGUI(Window):
                 f"[Online mode — Current date: {today}]\n"
                 f"{cap_note} Follow the active skill instructions above and never mention internal tool names in your reply."
             )
-        if use_comfy_tool:
+        if allow_comfy:
             wf_summary = ", ".join(comfy_wf_names) if comfy_wf_names else (comfy_default_wf or "default")
             sys_parts.append(
-                f"[ComfyUI image generation enabled — user's configured default workflow: {comfy_default_wf or (comfy_wf_names[0] if comfy_wf_names else 'default')}; "
+                f"[ComfyUI image generation armed for this turn — user's configured default workflow: {comfy_default_wf or (comfy_wf_names[0] if comfy_wf_names else 'default')}; "
                 f"available workflows: {wf_summary}]\n"
-                "ONLY call `generate_image` when the user explicitly asks to generate, create, draw, render, or resize an image — "
-                "NEVER call it for ordinary conversation or questions. Call it AT MOST ONCE per turn, and OMIT `workflow`, `aspect_ratio`, "
+                "Call `generate_image` AT MOST ONCE for this request, and OMIT `workflow`, `aspect_ratio`, "
                 "`megapixels`, and `batch_count` unless the user explicitly asked to change them (even if a prompt-crafting skill suggests a ratio). "
                 "Never mention internal tool names in your reply."
             )
         elif comfy_enabled and not model_supports_tools:
-            self._send_to_queue("status", f"{model} does not support tool calling — ComfyUI tool unavailable")
+            self._send_to_queue("status", f"{model} does not support tool calling — use [] (Alt+Enter) for direct ComfyUI")
+        elif comfy_enabled:
+            sys_parts.append(
+                "[ComfyUI Prompt-Drafting mode]\n"
+                "Do NOT claim to render an image on this turn. When articulating, refining, or proposing an image prompt for review, "
+                "place the exact ready-to-render prompt inside a fenced ```prompt block (prompt text only, no extra commentary inside the block) "
+                "so the user can render or copy it in one click."
+            )
+        if route_hint:
+            sys_parts.append(route_hint)
         if sys_parts:
             messages.append({"role": "system", "content": "\n\n---\n\n".join(sys_parts)})
         messages.extend(history)
@@ -6515,6 +7052,7 @@ class OllamaGUI(Window):
         final_metrics: dict[str, object] | None = None
         max_rounds = (MAX_TOOL_ROUNDS + 1) if use_any_tools else 1
         tools_active = use_any_tools
+        comfy_ran_this_turn = False
 
         try:
             for round_idx in range(max_rounds):
@@ -6524,7 +7062,8 @@ class OllamaGUI(Window):
 
                 payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
                 if think_mode is not None:
-                    payload["think"] = think_mode
+                    # Skip verbose second thinking monologue on post-ComfyUI closing confirmation
+                    payload["think"] = False if (round_idx > 0 and comfy_ran_this_turn) else think_mode
                 if options:
                     payload["options"] = options
                 if tools_active and active_tool_schemas and round_idx < MAX_TOOL_ROUNDS:
@@ -6722,6 +7261,7 @@ class OllamaGUI(Window):
                             }
                         )
                     if comfy_invoked_this_turn:
+                        comfy_ran_this_turn = True
                         # Remove generate_image for subsequent rounds in this turn so the model confirms cleanly instead of looping renders
                         active_tool_schemas = [
                             sch
@@ -7451,9 +7991,56 @@ class OllamaGUI(Window):
                 _maybe_gap()
                 first_block_in_quote = False
                 info = (tok.info or "").strip().split()[0] if tok.info else ""
-                if info:
-                    t.insert("end", f" {info} \n", ("md_code_lang",))
                 code_body = tok.content
+                clean_body = code_body.strip()
+                is_prompt_card = (not thinking) and info.lower() in ("prompt", "comfy", "comfyui") and bool(clean_body)
+                if is_prompt_card:
+                    t.insert("end", " \uf1fc prompt ", ("md_code_lang",))
+                    t.insert("end", "  ", ("md_code_lang",))
+                    self._link_counter += 1
+                    r_tag = f"md_act_{self._link_counter}"
+                    t.tag_bind(
+                        r_tag,
+                        "<ButtonRelease-1>",
+                        lambda _e, txt=clean_body: None if t.tag_ranges("sel") else self._render_prompt_card_direct(txt),
+                    )
+                    t.tag_bind(r_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                    t.tag_bind(r_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+                    t.insert("end", " \uf1fc Render ", ("md_code_lang", "md_card_action", r_tag))
+                    t.insert("end", "  ", ("md_code_lang",))
+                    self._link_counter += 1
+                    c_tag = f"md_act_{self._link_counter}"
+                    t.tag_bind(
+                        c_tag,
+                        "<ButtonRelease-1>",
+                        lambda _e, txt=clean_body: None
+                        if t.tag_ranges("sel")
+                        else self._copy_text_with_status(txt, f"Copied prompt card ({len(txt)} chars)"),
+                    )
+                    t.tag_bind(c_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                    t.tag_bind(c_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+                    t.insert("end", " \uf0c5 Copy ", ("md_code_lang", "md_card_action_copy", c_tag))
+                    t.insert("end", "\n", ("md_code_lang",))
+                elif (not thinking) and (info or clean_body):
+                    hdr_lbl = f" {info} " if info else " code "
+                    t.insert("end", hdr_lbl, ("md_code_lang",))
+                    if clean_body:
+                        t.insert("end", "  ", ("md_code_lang",))
+                        self._link_counter += 1
+                        c_tag = f"md_act_{self._link_counter}"
+                        t.tag_bind(
+                            c_tag,
+                            "<ButtonRelease-1>",
+                            lambda _e, txt=clean_body: None
+                            if t.tag_ranges("sel")
+                            else self._copy_text_with_status(txt, "Copied code block to clipboard"),
+                        )
+                        t.tag_bind(c_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                        t.tag_bind(c_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+                        t.insert("end", " \uf0c5 Copy ", ("md_code_lang", "md_card_action_copy", c_tag))
+                    t.insert("end", "\n", ("md_code_lang",))
+                elif info:
+                    t.insert("end", f" {info} \n", ("md_code_lang",))
                 if code_body and not code_body.endswith("\n"):
                     code_body += "\n"
                 t.insert("end", code_body, ("md_code_block",))
@@ -7571,9 +8158,9 @@ class OllamaGUI(Window):
         saved_index = t.index("@0,0")
 
         t.configure(state="normal")
-        # Clean up dynamic link, image & thinking-toggle tags from prior render
+        # Clean up dynamic link, image, action & thinking-toggle tags from prior render
         for tag in t.tag_names():
-            if tag.startswith(("md_link_", "md_img_", "md_think_tog_")):
+            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_")):
                 t.tag_delete(tag)
         self._link_counter = 0
         self._rendered_images.clear()
@@ -8753,6 +9340,7 @@ class OllamaGUI(Window):
             return
         self._lock_dialog_open = True
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
 
         self._sync_sessions_from_disk_if_changed()
@@ -9010,6 +9598,7 @@ class OllamaGUI(Window):
 
     def _duplicate_session(self) -> None:
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
         source = self._selected_session_name()
         if not source or source not in self.sessions:
@@ -9219,6 +9808,7 @@ class OllamaGUI(Window):
 
     def _delete_session(self) -> None:
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
         if len(self.sessions) <= 1:
             messagebox.showinfo("Keep at least one", "You must have at least one session.")
@@ -9865,6 +10455,7 @@ class OllamaGUI(Window):
     def _open_comfy_dialog(self) -> None:
         """Open a per-session ComfyUI server, workflow, and initial parameter settings modal (Alt+G)."""
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
         session = self.session_var.get()
         if not session:
@@ -10380,6 +10971,7 @@ class OllamaGUI(Window):
     def _open_shortcuts_dialog(self) -> None:
         """Open a themed 3-plane Keyboard Shortcuts cheat sheet (Ctrl+/)."""
         ThemedDropdown.close_any()
+        self._close_slash_popup()
         self._hide_tooltip()
         if self._shortcuts_win is not None:
             try:
@@ -10445,6 +11037,8 @@ class OllamaGUI(Window):
                     ("Ctrl + Enter", "Send prompt"),
                     ("Ctrl + Shift + Enter", "Direct web search + AI summary (Online)"),
                     ("Alt + Enter", "Direct ComfyUI render — exact prompt (Diffusion)"),
+                    ("Alt + Shift + Enter", "Render latest ```prompt card in ComfyUI (/render)"),
+                    ("/ (in Prompt box)", "Open live slash-command autocomplete menu"),
                     ("Ctrl + .", "Stop generation or preload"),
                     ("Esc", "Close popup / focus Prompt"),
                     ("Ctrl + /", "Toggle this shortcuts sheet"),
@@ -10470,6 +11064,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + I", "Toggle Inline Images (requires Online)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
                     ("Ctrl + Shift + H", "Toggle Collapse Thinking blocks"),
+                    ("Ctrl + Shift + C", "Copy latest ```prompt card / reply (/copy)"),
                 ],
             ),
         ]

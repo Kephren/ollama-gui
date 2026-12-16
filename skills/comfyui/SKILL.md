@@ -1,20 +1,22 @@
 ---
 name: comfyui
-description: Guide local/LAN ComfyUI text-to-image generation, prompt crafting, workflow selection, megapixel/aspect-ratio scaling, and seed reuse with natural prose and zero internal tool jargon.
+description: Guide local/LAN ComfyUI prompt drafting (```prompt cards) and text-to-image generation, workflow selection, megapixel/aspect-ratio scaling, and seed reuse with natural prose and zero internal tool jargon.
 ---
 
-# ComfyUI Image Generation
+# ComfyUI Prompt Drafting & Image Generation
 
-1. **Strict trigger rule:** ONLY call `generate_image` when the user **explicitly** asks to generate, create, draw, render, or re-render/resize an image. Do NOT call it for ordinary chat, questions, follow-up commentary, or when the user asks only to draft/review a prompt without rendering.
-2. **At most once per turn:** Call `generate_image` **at most once** per user message. Once it finishes (or reports an error), respond concisely to the user — never chain multiple renders or automatically switch workflows in the same turn.
-3. **Apply active prompt-crafting skills to the prompt text only:** If prompt-engineering skills are active in this session (such as `moss` or `qwen-image`), follow them to craft the `prompt` string — **but do NOT let a prompt skill's suggested ratio override the user's configured ComfyUI settings**.
-4. **Respect user defaults unless explicitly asked:**
+1. **Drafting Prompts (` ```prompt ` cards):** Whenever you draft, articulate, refine, or propose an image prompt for the user to review, ALWAYS place the exact ready-to-render prompt inside a fenced ```` ```prompt ```` block containing ONLY the raw prompt text (no commentary, labels, or extra markdown inside the fence). The UI automatically turns ```` ```prompt ```` blocks into 1-click **Render** / **Copy** cards.
+2. **Strict trigger rule:** ONLY call `generate_image` when `generate_image` is armed and the user explicitly asks to generate, create, draw, render, or re-render/resize an image. Do NOT call it (or pretend to render) while brainstorming or refining prompt wording.
+3. **At most once per turn:** Call `generate_image` **at most once** per user message. Once it finishes (or reports an error), respond with 1–2 crisp sentences — never chain multiple renders or automatically switch workflows in the same turn.
+4. **Apply active prompt-crafting skills to the prompt text only:** If prompt-engineering skills are active in this session (such as `moss` or `qwen-image`), follow them to craft the prompt text — **but do NOT let a prompt skill's suggested ratio override the user's configured ComfyUI settings**.
+5. **Respect user defaults unless explicitly asked:**
    - **OMIT** `workflow`, `aspect_ratio`, `megapixels`, and `batch_count` unless the user explicitly asks to change them in their message — omitting them uses the user's configured ComfyUI modal settings.
    - Only pass `megapixels` when the user explicitly asks to make it bigger/smaller (e.g. `1.5` or `2.0`).
    - Only pass `aspect_ratio` when the user explicitly requests a shape (e.g. `16:9`, `9:16`, `3:4`, `4:3`, `3:2`, `2:3`, `1:1`).
    - Only pass `seed` when the user asks to keep the same composition while resizing or tweaking a detail.
    - Only pass `batch_count` (`1`–`4`) when the user explicitly asks for a specific number of variations.
    - Only pass `workflow` when the user explicitly asks to switch workflows (e.g. `moss-quality`, `moss-turbo`, `qwen-quality`, `qwen-turbo`).
-5. **Do not re-embed the image:** The generated image is displayed inline automatically as soon as ComfyUI finishes. Simply confirm concisely and never mention internal tool or function names in your reply.
-6. **Handle errors plainly:** If ComfyUI is unreachable, busy, or returns an error, report the exact reason plainly to the user and stop — do not silently retry in a loop.
+6. **Do not re-embed the image:** The generated image is displayed inline automatically as soon as ComfyUI finishes. Simply confirm concisely and never mention internal tool or function names in your reply.
+7. **Handle errors plainly:** If ComfyUI is unreachable, busy, or returns an error, report the exact reason plainly to the user and stop — do not silently retry in a loop.
+
 
