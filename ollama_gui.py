@@ -6059,18 +6059,28 @@ class OllamaGUI(Window):
             self._set_vim_mode("insert", announce=False)
 
     def _get_session_prompt_history(self, session_name: str | None = None) -> list[str]:
-        """Return chronological list of sent prompts for the active session (seeded from chat history)."""
+        """Return chronological list of sent prompts for the active session (persisted in ~/.ollama_gui.json)."""
         sess = session_name if session_name is not None else self.session_var.get()
         if not sess:
             return []
         hist = self._session_prompt_history.get(sess)
         if hist is None:
             hist = []
+            # Seed from existing multi-turn chat messages + any direct ComfyUI transcript turns
             for m in self.session_messages.get(sess, []):
                 if m.get("role") == "user":
                     body = str(m.get("content") or "").strip()
                     if body and (not hist or hist[-1] != body):
                         hist.append(body)
+            tr = self.sessions.get(sess, "")
+            if tr:
+                for mm in re.finditer(r"\[model:\s*ComfyUI[^\n]*\]\n((?:>[^\n]*(?:\n|$))+)", tr):
+                    lines = [re.sub(r"^>\s?", "", ln) for ln in mm.group(1).splitlines()]
+                    body = "\n".join(lines).strip()
+                    if body and (not hist or hist[-1] != body):
+                        hist.append(body)
+            if len(hist) > 200:
+                hist = hist[-200:]
             self._session_prompt_history[sess] = hist
         return hist
 
@@ -6081,6 +6091,10 @@ class OllamaGUI(Window):
         hist = self._get_session_prompt_history(session_name)
         if not hist or hist[-1] != clean:
             hist.append(clean)
+            if len(hist) > 200:
+                del hist[:-200]
+            self._dirty_sessions.add(session_name)
+            self._schedule_save_config()
 
     def _set_prompt_content(self, text: str) -> None:
         self._clear_ghost_text()
@@ -11837,6 +11851,20 @@ class OllamaGUI(Window):
                         for k, v in saved_comp_info.items()
                         if isinstance(v, str) and v.strip()
                     }
+                saved_phist = data.get("session_prompt_history", {})
+                if isinstance(saved_phist, dict):
+                    self._session_prompt_history = {
+                        k: [str(x).strip() for x in v if isinstance(x, str) and x.strip()][-200:]
+                        for k, v in saved_phist.items()
+                        if isinstance(k, str) and isinstance(v, list)
+                    }
+                saved_drafts = data.get("session_drafts", {})
+                if isinstance(saved_drafts, dict):
+                    self._session_drafts = {
+                        k: str(v)
+                        for k, v in saved_drafts.items()
+                        if isinstance(k, str) and isinstance(v, str) and v
+                    }
                 legacy_settings = _sanitize_model_settings_entry(data)
                 if "session_model_settings" in data and isinstance(data.get("session_model_settings"), dict):
                     self.session_model_settings = {
@@ -11961,6 +11989,20 @@ class OllamaGUI(Window):
             self.session_apis[session_name] = disk_apis[session_name].strip().rstrip("/")
         else:
             self.session_apis.pop(session_name, None)
+
+        disk_phist = data.get("session_prompt_history")
+        if isinstance(disk_phist, dict) and isinstance(disk_phist.get(session_name), list):
+            self._session_prompt_history[session_name] = [
+                str(x).strip() for x in disk_phist[session_name] if isinstance(x, str) and x.strip()
+            ][-200:]
+        else:
+            self._session_prompt_history.pop(session_name, None)
+
+        disk_drafts = data.get("session_drafts")
+        if isinstance(disk_drafts, dict) and isinstance(disk_drafts.get(session_name), str) and disk_drafts[session_name]:
+            self._session_drafts[session_name] = disk_drafts[session_name]
+        else:
+            self._session_drafts.pop(session_name, None)
 
         disk_mcfg = data.get("session_model_settings")
         if isinstance(disk_mcfg, dict) and isinstance(disk_mcfg.get(session_name), dict):
@@ -12092,18 +12134,20 @@ class OllamaGUI(Window):
                     d_apis = dict(disk.get("session_apis", {})) if isinstance(disk.get("session_apis"), dict) else {}
                     d_mcfg = dict(disk.get("session_model_settings", {})) if isinstance(disk.get("session_model_settings"), dict) else {}
                     d_comp = dict(disk.get("session_compress_info", {})) if isinstance(disk.get("session_compress_info"), dict) else {}
+                    d_phist = dict(disk.get("session_prompt_history", {})) if isinstance(disk.get("session_prompt_history"), dict) else {}
+                    d_drafts = dict(disk.get("session_drafts", {})) if isinstance(disk.get("session_drafts"), dict) else {}
 
                     # Apply explicit renames in order
                     for old_n, new_n in self._renamed_sessions:
                         if old_n in d_sessions and new_n not in d_sessions:
                             d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
-                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp, d_phist, d_drafts):
                             if old_n in dm:
                                 dm[new_n] = dm.pop(old_n)
 
                     # Apply explicit deletions
                     for del_n in self._deleted_sessions:
-                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp, d_phist, d_drafts):
                             dm.pop(del_n, None)
 
                     # Write only sessions owned/mutated by this window (or all on first save)
@@ -12159,6 +12203,12 @@ class OllamaGUI(Window):
                             d_comp[s] = self.session_compress_info[s]
                         else:
                             d_comp.pop(s, None)
+                        if s in self._session_prompt_history and self._session_prompt_history[s]:
+                            d_phist[s] = list(self._session_prompt_history[s][-200:])
+                        if s in self._session_drafts and self._session_drafts[s]:
+                            d_drafts[s] = self._session_drafts[s]
+                        else:
+                            d_drafts.pop(s, None)
 
                     # Apply explicit ordering changes while preserving any sessions added by other windows
                     if self._order_dirty:
@@ -12188,6 +12238,8 @@ class OllamaGUI(Window):
                         "session_apis": d_apis,
                         "session_model_settings": d_mcfg,
                         "session_compress_info": d_comp,
+                        "session_prompt_history": d_phist,
+                        "session_drafts": d_drafts,
                         "active_session": self.session_var.get() or disk.get("active_session", ""),
                         "theme": self._theme,
                         "follow_omarchy_theme": self._follow_omarchy_theme,
@@ -14741,6 +14793,10 @@ class OllamaGUI(Window):
             except Exception:
                 pass
             self._save_config_after_id = None
+        cur_sess = self.session_var.get()
+        if cur_sess:
+            self._stash_session_draft(cur_sess)
+            self._dirty_sessions.add(cur_sess)
         self._capture_pane_positions()
         if self._claimed_session or self._dirty_sessions or self._deleted_sessions or self._renamed_sessions or self._order_dirty:
             self._save_config()
