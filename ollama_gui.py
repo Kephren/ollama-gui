@@ -4953,6 +4953,8 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-c>", self._on_prompt_copy)
         self.prompt_text.bind("<Control-x>", self._on_prompt_cut)
         self.prompt_text.bind("<Control-a>", self._on_prompt_select_all)
+        self.prompt_text.bind("<Control-l>", self._on_clear_prompt_shortcut)
+        self.prompt_text.bind("<Control-L>", self._on_clear_prompt_shortcut)
         self.prompt_text.bind("<Button-3>", self._on_prompt_context_menu)
         self.prompt_text.bind("<ButtonPress-1>", lambda _e: (self._close_ac_popup(), self._clear_ghost_text()), add="+")
         self.prompt_text.bind("<ButtonRelease-1>", lambda _e: self._update_vim_bar(), add="+")
@@ -5313,6 +5315,7 @@ class OllamaGUI(Window):
         self._bind_main("<Control-Prior>", lambda: self._cycle_session(-1))
         self._bind_main("<Control-Next>", lambda: self._cycle_session(1))
         self._bind_main(("<Control-r>", "<Control-R>"), self._open_history_popup)
+        self._bind_main(("<Control-l>", "<Control-L>"), self._on_clear_prompt_shortcut)
         self._bind_main("<Escape>", self._on_global_escape)
 
         # Plane 2: Alt + <First Letter> = Model Bar, Server & Pickers (Alt+Shift resets to Auto ✦)
@@ -6776,6 +6779,28 @@ class OllamaGUI(Window):
             pass
         return "break"
 
+    def _on_clear_prompt_shortcut(self, _e: tk.Event | None = None) -> str:
+        """Clear Prompt text (undoable via Ctrl+Z) and focus Prompt."""
+        self._close_slash_popup()
+        self._close_ac_popup()
+        self._close_history_popup()
+        self._close_prompt_context_menu()
+        self._clear_ghost_text()
+        self._hist_idx = None
+        self._hist_draft_backup = ""
+        sess = self.session_var.get()
+        if sess:
+            self._session_drafts.pop(sess, None)
+        if self.prompt_text.get("1.0", "end-1c"):
+            self._set_prompt_content("")
+            if self.vim_mode_var.get():
+                self._vim_msg = "Cleared prompt (u to undo)"
+                self._update_vim_bar()
+            else:
+                self.status_var.set("Cleared prompt (Ctrl+Z to undo)")
+        self.prompt_text.focus_set()
+        return "break"
+
     def _close_prompt_context_menu(self) -> bool:
         was_open = self._prompt_context_menu is not None
         if self._prompt_ctx_outside_b1 is not None:
@@ -6903,8 +6928,8 @@ class OllamaGUI(Window):
         _add_item("Paste", self._on_prompt_paste)
         _add_item("Select All", self._on_prompt_select_all, enabled=has_text)
         _add_item(
-            "Clear Prompt",
-            lambda: (self._set_prompt_content(""), self.prompt_text.focus_set()),
+            "Clear Prompt  (Ctrl+L)",
+            self._on_clear_prompt_shortcut,
             enabled=has_text,
         )
 
@@ -8916,7 +8941,6 @@ class OllamaGUI(Window):
             if not prompt:
                 messagebox.showwarning("Prompt required", "Please enter an image prompt to send to ComfyUI.")
                 return
-            self._clear_prompt_after_send()
 
         if not prompt:
             self.status_var.set("Prompt is empty")
@@ -9068,7 +9092,6 @@ class OllamaGUI(Window):
             if not slash_arg:
                 self.status_var.set("Usage: /comfy <exact image prompt>")
                 return
-            self._clear_prompt_after_send()
             self._record_session_prompt(self.session_var.get(), raw_prompt)
             self._on_direct_comfy(override_prompt=slash_arg)
             return
@@ -9115,7 +9138,8 @@ class OllamaGUI(Window):
             comfy_enabled=comfy_enabled,
         )
 
-        self._clear_prompt_after_send()
+        if not direct_web_search:
+            self._clear_prompt_after_send()
 
         self._cancel_event.clear()
         self._active_resp = None
@@ -14267,6 +14291,7 @@ class OllamaGUI(Window):
                 "Prompt Editor, History & Vim",
                 [
                     ("Ctrl + R", "Reverse prompt history search (active session)"),
+                    ("Ctrl + L", "Clear Prompt text (undoable with Ctrl+Z)"),
                     ("Up / Down  (Ctrl+↑/↓)", "Recall previous / next prompt in session"),
                     ("Ctrl + Z / Ctrl+Shift+Z", "Undo / Redo in Prompt (Vim: u / U)"),
                     ("Ctrl + BkSp / Del", "Delete word left / right"),

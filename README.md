@@ -200,12 +200,13 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Enter` | Send prompt (clears Prompt and resets cursor to top) |
-| `Ctrl+Shift+Enter` | Direct web search + AI summary (when ` Online` is enabled) |
-| `Alt+Enter` | Send exact literal prompt directly to ComfyUI — skips LLM (when ` Diffusion` is enabled) |
+| `Ctrl+Shift+Enter` | Direct web search + AI summary (when ` Online` is enabled — keeps Prompt text for quick tweaks) |
+| `Alt+Enter` | Send exact literal prompt directly to ComfyUI — skips LLM (when ` Diffusion` is enabled — keeps Prompt text for quick tweaks) |
 | `Alt+Shift+Enter` | Render latest ` ```prompt ` card directly in ComfyUI — skips LLM (`/render`) |
 | `/` (in Prompt box) | Open live slash-command autocomplete menu (`/render`, `/draw`, `/comfy`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow`, `/compact`, `/vim`, `/spell`) |
 | `Tab` / `Right` (`Ctrl+Space`) | Accept Fish-style inline ghost autocomplete / open multi-choice menu on demand |
 | `Ctrl+R` | Open terminal-style reverse prompt history search (active session) |
+| `Ctrl+L` | Clear Prompt text (undoable with `Ctrl+Z`) |
 | `Up` / `Down` (`Ctrl+Up`/`Down`) | Recall previous / next prompt in active session |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo in Prompt (Vim Normal: `u` / `U`) |
 | `Ctrl+BackSpace` / `Ctrl+Delete` | Delete word left / right in Prompt |
