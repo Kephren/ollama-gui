@@ -111,8 +111,8 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
     - **` Brief`** collapses `[thinking]` blocks to a slim 1-line clickable header (`▸  Thinking (142 words)`), folds tool-activity `[!NOTE]` search/lookup boxes into 1-line clickable summaries (`▸  Web search — 5 links`) while keeping `[!WARNING]` errors visible, trims decorative `---` rules, and tightens vertical spacing — click any collapsed header to expand or collapse it individually.
     - **` Images`** (default ON, saved per session) toggles inline image rendering across Response for **both** local ComfyUI/Diffusion renders and web/Wikimedia images — turning it OFF collapses all images to compact clickable `[ caption]` links. Privacy-safe: when `Online` is OFF, local ComfyUI images and disk-cached thumbnails render normally while uncached `http(s)` URLs never hit the network.
   - **Results Search (`Ctrl+F`) & Global Search (`Ctrl+Shift+F`):**
-    - **Find in Results (`Ctrl+F` or `` button in Response header):** Opens a compact bar above Results defaulting to **lightweight Fuzzy search** (exact phrase, multi-token, typo-tolerant 1-edit, and tight subsequence matching) with **Regex (`.*`)** and **Match case (`Aa`)** toggles, live amber highlights, `Enter`/`Shift+Enter` navigation, and an `All…` button to jump straight into Global Search.
-    - **Global Search across all sessions (`Ctrl+Shift+F`):** Searches Results across every session using Fuzzy (default) or Regex + Case matching, with a live highlighted preview pane and one-click/`Enter` jump directly to that session and matched line (respecting multi-window locks). Includes an optional **`All session data`** checkbox (OFF by default) that expands search to everything inside every session: Results, session name, API URL, active & per-model settings, model names, skills, ComfyUI config, mode toggles, compression info, prompt history, and unsent drafts.
+    - **Find in Results (`Ctrl+F` or `` button in Response header):** Opens a compact bar above Results with **Regex (`.*`)** and **Match case (`Aa`)** toggles, live amber highlights, `Enter`/`Shift+Enter` navigation, and an `All…` button to jump straight into Global Search.
+    - **Global Search across all sessions (`Ctrl+Shift+F`):** Searches Results across every session (with optional Regex `.*` and Match case `Aa`), a live highlighted preview pane, and one-click/`Enter` jump directly to that session and matched line (respecting multi-window locks). Includes an optional **`All session data`** checkbox (OFF by default) that expands search to everything inside every session: Results, session name, API URL, active & per-model settings, model names, skills, ComfyUI config, mode toggles, compression info, prompt history, and unsent drafts.
 
 ### Context Management & Real Auto-Compression
 - **Multi-turn `/api/chat` history** stored per session with accurate token tracking (`prompt_eval_count + eval_count`).
@@ -213,14 +213,14 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `/` (in Prompt box) | Open live slash-command autocomplete menu (`/render`, `/draw`, `/comfy`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow`, `/compact`, `/vim`, `/spell`) |
 | `Tab` / `Right` (`Ctrl+Space`) | Accept Fish-style inline ghost autocomplete / open multi-choice menu on demand |
 | `Ctrl+R` | Open terminal-style reverse prompt history search (active session) |
-| `Ctrl+L` | Clear Prompt text (undoable with `Ctrl+Z`) |
+| `Ctrl+L` | Clear Prompt text (saved to prompt history; undoable with `Ctrl+Z` or `↑`) |
 | `Up` / `Down` (`Ctrl+Up`/`Down`) | Recall previous / next prompt in active session |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo in Prompt (Vim Normal: `u` / `U`) |
 | `Ctrl+BackSpace` / `Ctrl+Delete` | Delete word left / right in Prompt |
 | `Ctrl+C`/`V`/`X` & `Ctrl+Shift+V` | Copy / Paste / Cut in Prompt (works in all Vim modes) |
 | `Ctrl+M` | Toggle **` Markdown`** / Raw text view |
-| `Ctrl+F` | Find in Results — active session (Fuzzy default / Regex / Match case) |
-| `Ctrl+Shift+F` | Global Search across all sessions (Fuzzy / Regex / optional All session data) |
+| `Ctrl+F` | Find in Results — active session (optional `.*` Regex / `Aa` Match case) |
+| `Ctrl+Shift+F` | Global Search across all sessions (optional `.*` Regex / `All session data`) |
 | `Ctrl+.` | Stop active generation or preload |
 | `Esc` | Close open popup / enter Vim Normal mode / focus Prompt |
 | `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |

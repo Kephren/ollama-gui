@@ -5029,7 +5029,7 @@ class OllamaGUI(Window):
         self.find_results_btn.pack(side="left", padx=(0, 6))
         self._attach_tooltip(
             self.find_results_btn,
-            "Find in Results (Ctrl+F — Fuzzy / Regex; Global Search: Ctrl+Shift+F)",
+            "Find in Results (Ctrl+F • Global Search: Ctrl+Shift+F)",
         )
         self.compact_btn = ttk.Button(
             self.telemetry_frame,
@@ -5129,7 +5129,7 @@ class OllamaGUI(Window):
             cursor="hand2",
         )
         self.find_regex_cb.pack(side="left", padx=(4, 4))
-        self._attach_tooltip(self.find_regex_cb, "Toggle Regex mode (off = lightweight Fuzzy search)")
+        self._attach_tooltip(self.find_regex_cb, "Use regular expression (Regex)")
 
         self.find_case_cb = ttk.Checkbutton(
             self.find_bar,
@@ -8420,7 +8420,7 @@ class OllamaGUI(Window):
         if self.find_query_var.get().strip():
             self._apply_results_find(scroll=True, target_line_hint=target_line_hint)
         else:
-            self.find_count_lbl.configure(text="Fuzzy" if not self.find_regex_var.get() else "Regex", fg=self._theme["muted"])
+            self.find_count_lbl.configure(text="", fg=self._theme["muted"])
         return "break"
 
     def _close_results_find_bar(self) -> None:
@@ -8469,10 +8469,7 @@ class OllamaGUI(Window):
         use_regex = bool(self.find_regex_var.get())
         case_sens = bool(self.find_case_var.get())
         if not query.strip():
-            self.find_count_lbl.configure(
-                text="Regex" if use_regex else "Fuzzy",
-                fg=self._theme["muted"],
-            )
+            self.find_count_lbl.configure(text="", fg=self._theme["muted"])
             return
 
         compiled_rx: re.Pattern[str] | None = None
@@ -8535,9 +8532,8 @@ class OllamaGUI(Window):
         t.tag_raise("search_hit")
         t.tag_raise("search_hit_cur")
         t.tag_raise("sel")
-        mode_tag = "Regex" if self.find_regex_var.get() else "Fuzzy"
         self.find_count_lbl.configure(
-            text=f"{self._find_cur_idx + 1} / {len(self._find_matches)} ({mode_tag})",
+            text=f"{self._find_cur_idx + 1} / {len(self._find_matches)}",
             fg=self._theme["accent"],
         )
         if scroll:
@@ -8818,10 +8814,12 @@ class OllamaGUI(Window):
         opts_row = tk.Frame(outer, bg=bg)
         opts_row.pack(fill="x", pady=(0, 8))
 
-        regex_cb = ttk.Checkbutton(opts_row, text="Regex (.*)", variable=regex_var, cursor="hand2")
-        regex_cb.pack(side="left", padx=(0, 14))
-        case_cb = ttk.Checkbutton(opts_row, text="Match case (Aa)", variable=case_var, cursor="hand2")
+        regex_cb = ttk.Checkbutton(opts_row, text=".*", variable=regex_var, cursor="hand2")
+        regex_cb.pack(side="left", padx=(0, 12))
+        self._attach_tooltip(regex_cb, "Use regular expression (Regex)")
+        case_cb = ttk.Checkbutton(opts_row, text="Aa", variable=case_var, cursor="hand2")
         case_cb.pack(side="left", padx=(0, 14))
+        self._attach_tooltip(case_cb, "Match case")
         all_cb = ttk.Checkbutton(
             opts_row,
             text="All session data (settings, models, skills, API, history, drafts)",
@@ -8832,7 +8830,7 @@ class OllamaGUI(Window):
 
         summary_lbl = tk.Label(
             opts_row,
-            text="Type to fuzzy-search Results across all sessions",
+            text="Type to search Results across all sessions",
             bg=bg,
             fg=muted,
             font=("sans-serif", small_sz),
@@ -8951,9 +8949,8 @@ class OllamaGUI(Window):
             iid_to_hit.clear()
             current_hits.clear()
             if not q.strip():
-                mode_lbl = "regex" if regex_var.get() else "fuzzy"
                 scope_lbl = "all session data" if all_data_var.get() else "Results"
-                summary_lbl.configure(text=f"Type to {mode_lbl}-search {scope_lbl} across all sessions", fg=muted)
+                summary_lbl.configure(text=f"Type to search {scope_lbl} across all sessions", fg=muted)
                 _update_preview()
                 return
             hits, err = self._run_global_search_query(
@@ -8979,11 +8976,10 @@ class OllamaGUI(Window):
                 tree.selection_set(first_iid)
                 tree.focus(first_iid)
                 tree.see(first_iid)
-                mode_lbl = "Regex" if regex_var.get() else "Fuzzy"
-                scope_lbl = "all data" if all_data_var.get() else "Results"
                 n_s = len(sess_seen)
+                scope_suffix = " (all data)" if all_data_var.get() else ""
                 summary_lbl.configure(
-                    text=f"{len(hits)} {'match' if len(hits) == 1 else 'matches'} across {n_s} {'session' if n_s == 1 else 'sessions'} ({mode_lbl} • {scope_lbl})",
+                    text=f"{len(hits)} {'match' if len(hits) == 1 else 'matches'} across {n_s} {'session' if n_s == 1 else 'sessions'}{scope_suffix}",
                     fg=accent,
                 )
             else:
@@ -16124,8 +16120,8 @@ class OllamaGUI(Window):
                     ("Alt + Shift + Enter", "Render latest ```prompt card in ComfyUI (/render)"),
                     ("/ (in Prompt box)", "Open live slash-command autocomplete menu"),
                     ("Ctrl + M", "Toggle Markdown / Raw text view"),
-                    ("Ctrl + F", "Find in Results (Fuzzy / Regex)"),
-                    ("Ctrl + Shift + F", "Global search across all sessions (Fuzzy / Regex / All data)"),
+                    ("Ctrl + F", "Find in Results"),
+                    ("Ctrl + Shift + F", "Global search across all sessions"),
                     ("Ctrl + .", "Stop generation or preload"),
                     ("Esc", "Close popup / Vim Normal mode / focus Prompt"),
                     ("Ctrl + /", "Toggle this shortcuts sheet"),
