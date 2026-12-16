@@ -487,17 +487,17 @@ def _discover_skill_files() -> list[Path]:
 
 def _auto_feature_skills(
     online_enabled: bool,
-    images_enabled: bool,
+    images_enabled: bool = False,
     comfy_enabled: bool = False,
 ) -> list[tuple[str, Path]]:
     """Return [(feature_label, skill_path), ...] for bundled repo skills auto-enabled by toggles."""
     auto: list[tuple[str, Path]] = []
     if comfy_enabled and BUNDLED_COMFYUI_SKILL.is_file():
-        auto.append(("ComfyUI", BUNDLED_COMFYUI_SKILL))
+        auto.append(("Diffusion", BUNDLED_COMFYUI_SKILL))
     if online_enabled and BUNDLED_WEB_SEARCH_SKILL.is_file():
         auto.append(("Online", BUNDLED_WEB_SEARCH_SKILL))
-    if online_enabled and images_enabled and BUNDLED_IMAGE_SEARCH_SKILL.is_file():
-        auto.append(("Images", BUNDLED_IMAGE_SEARCH_SKILL))
+    if online_enabled and BUNDLED_IMAGE_SEARCH_SKILL.is_file():
+        auto.append(("Online", BUNDLED_IMAGE_SEARCH_SKILL))
     return auto
 
 
@@ -2971,13 +2971,15 @@ class OllamaGUI(Window):
         self._models_req_id: int = 0
         self._legacy_model_settings: dict[str, object] | None = None
         self.auto_search_var = tk.BooleanVar(value=False)
-        self.images_var = tk.BooleanVar(value=False)
+        self.images_var = tk.BooleanVar(value=True)
         self.comfy_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         self.formatted_mode_var = tk.BooleanVar(value=True)
         self.collapse_thinking_var = tk.BooleanVar(value=False)
         self.thinking_var = tk.BooleanVar(value=True)
         self._thinking_block_overrides: dict[str, set[int]] = {}
+        self._brief_callout_overrides: dict[str, set[int]] = {}
+        self._callout_block_counter: int = 0
         self._image_photo_cache: OrderedDict[str, tk.PhotoImage] = OrderedDict()
         self._rendered_images: list[tk.PhotoImage] = []
         self._image_loading: set[str] = set()
@@ -3478,12 +3480,13 @@ class OllamaGUI(Window):
         user_bg = self._computed_colors["user_bg"]
 
         # Block-level tags first (lower priority than inline tags below)
-        t.tag_configure("md_body", font=("sans-serif", ui_sz), foreground=text, spacing1=1, spacing2=2, spacing3=1)
+        brief = bool(self.collapse_thinking_var.get()) if hasattr(self, "collapse_thinking_var") else False
+        t.tag_configure("md_body", font=("sans-serif", ui_sz), foreground=text, spacing1=0 if brief else 1, spacing2=1 if brief else 2, spacing3=0 if brief else 1)
         t.tag_configure("md_raw", font=("monospace", mono_sz), foreground=text, spacing1=1, spacing2=1, spacing3=1)
-        t.tag_configure("md_h1", font=("sans-serif", ui_sz + 5, "bold"), foreground=accent, spacing1=8, spacing3=4)
-        t.tag_configure("md_h2", font=("sans-serif", ui_sz + 3, "bold"), foreground=accent, spacing1=7, spacing3=3)
-        t.tag_configure("md_h3", font=("sans-serif", ui_sz + 1, "bold"), foreground=text, spacing1=5, spacing3=2)
-        t.tag_configure("md_h4", font=("sans-serif", ui_sz, "bold"), foreground=muted, spacing1=4, spacing3=2)
+        t.tag_configure("md_h1", font=("sans-serif", ui_sz + 5, "bold"), foreground=accent, spacing1=4 if brief else 8, spacing3=2 if brief else 4)
+        t.tag_configure("md_h2", font=("sans-serif", ui_sz + 3, "bold"), foreground=accent, spacing1=3 if brief else 7, spacing3=1 if brief else 3)
+        t.tag_configure("md_h3", font=("sans-serif", ui_sz + 1, "bold"), foreground=text, spacing1=2 if brief else 5, spacing3=1 if brief else 2)
+        t.tag_configure("md_h4", font=("sans-serif", ui_sz, "bold"), foreground=muted, spacing1=2 if brief else 4, spacing3=1 if brief else 2)
 
         t.tag_configure(
             "md_code_lang",
@@ -3566,15 +3569,15 @@ class OllamaGUI(Window):
             spacing1=1,
             spacing3=1,
         )
-        t.tag_configure("md_hr", font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)), foreground=muted, spacing1=4, spacing3=4)
+        t.tag_configure("md_hr", font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)), foreground=muted, spacing1=1 if brief else 4, spacing3=1 if brief else 4)
 
         # Turn markers & thinking block-level tags
         t.tag_configure(
             "md_model_hdr",
             font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1), "bold"),
             foreground=muted,
-            spacing1=8,
-            spacing3=2,
+            spacing1=4 if brief else 8,
+            spacing3=1 if brief else 2,
         )
         t.tag_configure(
             "md_user_prompt",
@@ -3584,8 +3587,8 @@ class OllamaGUI(Window):
             lmargin1=10,
             lmargin2=10,
             rmargin=10,
-            spacing1=3,
-            spacing3=6,
+            spacing1=2 if brief else 3,
+            spacing3=2 if brief else 6,
         )
         t.tag_configure(
             "md_think_hdr",
@@ -3595,8 +3598,19 @@ class OllamaGUI(Window):
             lmargin1=14,
             lmargin2=14,
             rmargin=12,
-            spacing1=6,
-            spacing3=2,
+            spacing1=2 if brief else 6,
+            spacing3=1 if brief else 2,
+        )
+        t.tag_configure(
+            "md_brief_callout",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2), "bold"),
+            foreground=muted,
+            background=quote_bg,
+            lmargin1=14,
+            lmargin2=14,
+            rmargin=12,
+            spacing1=2,
+            spacing3=1,
         )
         t.tag_configure(
             "md_think_body",
@@ -3883,7 +3897,7 @@ class OllamaGUI(Window):
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
-        # Response header strip: Formatted + Collapse Thinking toggles (left) + live telemetry (right)
+        # Response header strip: Formatted + Brief + Images display toggles (left) + live telemetry (right)
         self.response_toggles = ttk.Frame(self.body_host)
         self.formatted_cb = ttk.Checkbutton(
             self.response_toggles,
@@ -3897,7 +3911,7 @@ class OllamaGUI(Window):
         self._attach_tooltip(self.formatted_cb, "Render formatted Markdown (turn off for raw text — Ctrl+Shift+F)")
         self.collapse_thinking_cb = ttk.Checkbutton(
             self.response_toggles,
-            text="\uf066  Collapse Thinking",
+            text="\uf066  Brief",
             variable=self.collapse_thinking_var,
             command=self._on_collapse_thinking_changed,
             style=self._toggle_style,
@@ -3906,7 +3920,20 @@ class OllamaGUI(Window):
         self.collapse_thinking_cb.pack(side="left", padx=(14, 0))
         self._attach_tooltip(
             self.collapse_thinking_cb,
-            "Collapse thinking traces to a 1-line clickable header (Ctrl+Shift+H — click any header to expand/collapse individually)",
+            "Brief view (Ctrl+Shift+H) — folds thinking traces & lookup notes into 1-line clickable headers and tightens spacing",
+        )
+        self.images_cb = ttk.Checkbutton(
+            self.response_toggles,
+            text="\uf03e  Images",
+            variable=self.images_var,
+            command=self._on_images_toggled,
+            style=self._toggle_style,
+            cursor="hand2",
+        )
+        self.images_cb.pack(side="left", padx=(14, 0))
+        self._attach_tooltip(
+            self.images_cb,
+            "Render inline images in Response (saved per session, Ctrl+Shift+I — off = clickable links only)",
         )
 
         self.telemetry_frame = ttk.Frame(self.body_host)
@@ -4054,24 +4081,7 @@ class OllamaGUI(Window):
         self.search_cb.pack(side="left", padx=(14, 0))
         self._attach_tooltip(
             self.search_cb,
-            "Online mode (saved per session, Ctrl+Shift+W) — off = 100% local/private; on = AI-first with web tools + direct search button",
-        )
-        self.images_cb = ttk.Checkbutton(
-            self.prompt_toggles,
-            text="\uf03e  Images",
-            variable=self.images_var,
-            command=self._on_images_toggled,
-            style=self._toggle_style,
-            cursor="hand2",
-        )
-        self.images_cb.pack(side="left", padx=(14, 0))
-        self._attach_tooltip(
-            self.images_cb,
-            lambda: (
-                "Inline images (saved per session, Ctrl+Shift+I) — fetch Wikimedia/Wikipedia photos & page preview images"
-                if self.auto_search_var.get()
-                else "Inline images (Ctrl+Shift+I) — enable Online mode first to allow image fetching"
-            ),
+            "Online mode (saved per session, Ctrl+Shift+W) — off = 100% local/private; on = web search, page reading, Wikimedia photo lookup & direct search button",
         )
 
         self.session_combo = ThemedDropdown(
@@ -4749,8 +4759,8 @@ class OllamaGUI(Window):
         return "break"
 
     def _toggle_images_shortcut(self) -> str:
-        if not self.auto_search_var.get():
-            self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) first to toggle Images")
+        if not self.formatted_mode_var.get():
+            self.status_var.set("Enable \uf15c Formatted view (Ctrl+Shift+F) to toggle inline images")
             return "break"
         self.images_var.set(not self.images_var.get())
         self._on_images_toggled()
@@ -4792,6 +4802,9 @@ class OllamaGUI(Window):
         return "break"
 
     def _images_display_enabled(self) -> bool:
+        return bool(self.images_var.get())
+
+    def _web_image_network_allowed(self) -> bool:
         return bool(self.auto_search_var.get()) and bool(self.images_var.get())
 
     def _session_comfy_config(self, session_name: str | None = None) -> dict[str, object]:
@@ -4868,6 +4881,7 @@ class OllamaGUI(Window):
 
     def _update_online_controls(self) -> None:
         online = bool(self.auto_search_var.get())
+        formatted = bool(self.formatted_mode_var.get())
         if hasattr(self, "submit_btn") and not self._busy:
             send_label = "\uf0ac  Send" if online else "\uf1d8  Send"
             self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
@@ -4875,8 +4889,13 @@ class OllamaGUI(Window):
             self.direct_search_btn.configure(state="disabled" if self._busy else "normal")
         if hasattr(self, "images_cb"):
             self.images_cb.configure(
-                state="normal" if online else "disabled",
-                cursor="hand2" if online else "",
+                state="normal" if formatted else "disabled",
+                cursor="hand2" if formatted else "",
+            )
+        if hasattr(self, "collapse_thinking_cb"):
+            self.collapse_thinking_cb.configure(
+                state="normal" if formatted else "disabled",
+                cursor="hand2" if formatted else "",
             )
         self._update_comfy_controls()
         if hasattr(self, "body_host") and self._last_body_w > 0:
@@ -4893,17 +4912,11 @@ class OllamaGUI(Window):
         if session and "![" in self.sessions.get(session, ""):
             self._schedule_render(immediate=True)
         if online:
-            if self.images_var.get():
-                self.status_var.set("Online mode + Inline Images enabled — saved")
-            else:
-                self.status_var.set("Online mode enabled (AI-first with web tools) — saved")
+            self.status_var.set("Online mode enabled (web search, page reading & Wikimedia photos) — saved")
         else:
             self.status_var.set("Online mode disabled (local/private only) — saved")
 
     def _on_images_toggled(self) -> None:
-        if not self.auto_search_var.get():
-            self._update_online_controls()
-            return
         enabled = bool(self.images_var.get())
         session = self.session_var.get()
         if session:
@@ -4912,21 +4925,21 @@ class OllamaGUI(Window):
             self._save_config()
         if enabled:
             self._image_failed.clear()
-        self._update_skills_button()
         if session and "![" in self.sessions.get(session, ""):
             self._schedule_render(immediate=True)
         if enabled:
-            self.status_var.set("Inline Images enabled (Wikimedia + page previews) — saved")
+            self.status_var.set("\uf03e  Inline image rendering enabled — saved")
         else:
-            self.status_var.set("Inline Images disabled (text & links only) — saved")
+            self.status_var.set("\uf03e  Inline image rendering hidden (links only) — saved")
 
     def _on_formatted_mode_changed(self) -> None:
         formatted = bool(self.formatted_mode_var.get())
-        if hasattr(self, "collapse_thinking_cb"):
-            self.collapse_thinking_cb.configure(
-                state="normal" if formatted else "disabled",
-                cursor="hand2" if formatted else "",
-            )
+        for cb in (getattr(self, "collapse_thinking_cb", None), getattr(self, "images_cb", None)):
+            if cb is not None:
+                cb.configure(
+                    state="normal" if formatted else "disabled",
+                    cursor="hand2" if formatted else "",
+                )
         self._schedule_render(immediate=True)
         mode_name = "Formatted Markdown" if formatted else "Raw text"
         self.status_var.set(f"View: {mode_name}")
@@ -4940,14 +4953,16 @@ class OllamaGUI(Window):
         session = self.session_var.get()
         if session:
             self._thinking_block_overrides.pop(session, None)
+            self._brief_callout_overrides.pop(session, None)
+        self._configure_markdown_tags()
         self._save_config()
         self._schedule_render(immediate=True)
-        state = "collapsed (click any header to expand)" if self.collapse_thinking_var.get() else "expanded"
-        self.status_var.set(f"\uf066  Thinking blocks {state} — saved")
+        state = "enabled (compact spacing, thinking & lookup notes folded)" if self.collapse_thinking_var.get() else "disabled (full view)"
+        self.status_var.set(f"\uf066  Brief mode {state} — saved")
 
     def _toggle_collapse_thinking_shortcut(self) -> str:
         if not self.formatted_mode_var.get():
-            self.status_var.set("Enable \uf15c Formatted view (Ctrl+Shift+F) to collapse thinking blocks")
+            self.status_var.set("Enable \uf15c Formatted view (Ctrl+Shift+F) to toggle Brief mode")
             return "break"
         self.collapse_thinking_var.set(not self.collapse_thinking_var.get())
         self._on_collapse_thinking_changed()
@@ -4969,6 +4984,17 @@ class OllamaGUI(Window):
             overrides.remove(block_idx)
         else:
             overrides.add(block_idx)
+        self._schedule_render(immediate=True)
+
+    def _toggle_brief_callout_override(self, callout_idx: int) -> None:
+        session = self.session_var.get()
+        if not session:
+            return
+        overrides = self._brief_callout_overrides.setdefault(session, set())
+        if callout_idx in overrides:
+            overrides.remove(callout_idx)
+        else:
+            overrides.add(callout_idx)
         self._schedule_render(immediate=True)
 
     def _place_if_changed(
@@ -6137,8 +6163,8 @@ class OllamaGUI(Window):
         if slash_cmd == "/draw" and not self.comfy_var.get():
             self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to use /draw")
             return
-        if slash_cmd == "/pic" and not (self.auto_search_var.get() and self.images_var.get()):
-            self.status_var.set("Enable \uf0ac Online & \uf03e Images first to use /pic")
+        if slash_cmd == "/pic" and not self.auto_search_var.get():
+            self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) first to use /pic")
             return
         if slash_cmd == "/web" and not self.auto_search_var.get():
             self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) first to use /web")
@@ -6157,7 +6183,8 @@ class OllamaGUI(Window):
             return
 
         online_enabled = bool(self.auto_search_var.get())
-        images_enabled = online_enabled and bool(self.images_var.get())
+        # When Online is enabled, Wikimedia photo lookup & og:image extraction are enabled automatically
+        images_enabled = online_enabled
         comfy_enabled = bool(self.comfy_var.get())
         if direct_web_search and online_enabled:
             search_mode = "direct"
@@ -7402,11 +7429,11 @@ class OllamaGUI(Window):
     def _request_image_load(self, url: str) -> None:
         if not url or url in self._image_photo_cache or url in self._image_loading or url in self._image_failed:
             return
+        if not self._images_display_enabled():
+            return
         local_path = self._is_safe_local_image_uri(url)
         is_comfy = local_path is not None
-        if not is_comfy and not self._images_display_enabled():
-            return
-        # Fast-path: already resized on disk cache (instant, zero network)
+        # Fast-path: already resized on disk cache (instant, zero network — allowed even when Online is OFF)
         cache_path = self._image_disk_cache_path(url, is_local_comfy=is_comfy)
         if cache_path.is_file():
             try:
@@ -7427,6 +7454,10 @@ class OllamaGUI(Window):
                     cache_path.unlink(missing_ok=True)
                 except Exception:
                     pass
+
+        # Privacy guard: never download uncached remote http(s) images when Online is OFF
+        if not is_comfy and not self._web_image_network_allowed():
+            return
 
         self._image_loading.add(url)
         max_w, max_h = self._comfy_thumb_bounds() if is_comfy else self._image_thumb_bounds()
@@ -7553,16 +7584,15 @@ class OllamaGUI(Window):
             link_base = "md_link"
 
         link_tag_cache: dict[str, str] = {}
-        show_web_imgs = (not monospace) and (not thinking) and self._images_display_enabled()
-        allow_local_imgs = (not monospace) and (not thinking)
+        show_inline_imgs = (not monospace) and (not thinking) and self._images_display_enabled()
 
         for idx, (text, st) in enumerate(spans):
             img_src = st.get("image_src")
             if isinstance(img_src, str) and img_src:
                 alt = str(st.get("image_alt") or text or "image").strip()
                 click_url = str(st.get("link") or img_src).strip()
-                is_local_img = allow_local_imgs and self._is_safe_local_image_uri(img_src) is not None
-                if show_web_imgs or is_local_img:
+                is_local_img = self._is_safe_local_image_uri(img_src) is not None
+                if show_inline_imgs:
                     photo = self._image_photo_cache.get(img_src)
                     if photo is None and img_src not in self._image_failed:
                         self._request_image_load(img_src)
@@ -7576,10 +7606,11 @@ class OllamaGUI(Window):
                         t.tag_add(img_tag, img_idx, f"{img_idx}+1c")
                         continue
                     short_alt = alt if len(alt) <= 36 else alt[:33].rstrip() + "…"
+                    is_loading = img_src in self._image_loading
                     label_txt = (
-                        f"[\uf03e  {short_alt}]"
-                        if img_src in self._image_failed
-                        else f"[\uf03e  Loading {short_alt}…]"
+                        f"[\uf03e  Loading {short_alt}…]"
+                        if is_loading and (is_local_img or self._web_image_network_allowed())
+                        else f"[\uf03e  {short_alt}]"
                     )
                     ltag = link_tag_cache.get(click_url)
                     if ltag is None:
@@ -7601,7 +7632,7 @@ class OllamaGUI(Window):
 
             # Coalesce a softbreak directly between two inline images into spacing for a compact filmstrip row
             if (
-                allow_local_imgs
+                show_inline_imgs
                 and text == "\n"
                 and st.get("is_break")
                 and idx > 0
@@ -7805,12 +7836,77 @@ class OllamaGUI(Window):
             _emit_row(brow, "md_table_row", is_header=False)
         return i
 
+    @staticmethod
+    def _summarize_tool_note_blockquote(tokens: list[object], open_idx: int) -> tuple[str, int] | None:
+        """If tokens[open_idx] is a tool-activity `[!NOTE]` blockquote, return (1-line summary, next_idx)."""
+        n = len(tokens)
+        depth = 0
+        close_idx = -1
+        for k in range(open_idx, n):
+            tt = tokens[k].type
+            if tt == "blockquote_open":
+                depth += 1
+            elif tt == "blockquote_close":
+                depth -= 1
+                if depth == 0:
+                    close_idx = k
+                    break
+        if close_idx == -1:
+            return None
+
+        # Collect inline spans inside the blockquote
+        all_spans: list[tuple[str, dict[str, object]]] = []
+        for k in range(open_idx + 1, close_idx):
+            if tokens[k].type == "inline":
+                all_spans.extend(_flatten_inline_tokens(tokens[k].children))
+        if not all_spans:
+            return None
+
+        first_txt = all_spans[0][0].strip()
+        am = _ALERT_RE.match(first_txt)
+        if not am or am.group(1).upper() != "NOTE":
+            return None
+
+        full_text = " ".join(txt.strip() for txt, _st in all_spans if txt.strip())
+        # Only fold our tool-activity notes (web search, page read, Wikimedia image lookup) — never warnings or user quotes!
+        if not any(
+            marker in full_text
+            for marker in ("\uf0ac Web search", "\uf002 Web search", "\uf0ac Read page", "\uf03e Images", "\uf03e Image lookup")
+        ):
+            return None
+
+        link_urls = {str(st.get("link")) for _t, st in all_spans if st.get("link")}
+        n_links = len(link_urls)
+        link_suffix = f" — {n_links} {'link' if n_links == 1 else 'links'}" if n_links else ""
+
+        # Extract concise header like " Web search (query)" or " Read page"
+        body_clean = re.sub(r"^\[!NOTE\]\s*", "", full_text, flags=re.IGNORECASE).strip()
+        body_clean = body_clean.replace("( ", "(").replace(" )", ")").replace(" :", ":")
+        if ":" in body_clean:
+            head, tail = body_clean.split(":", 1)
+            head = head.strip()
+            if "Read page" in head:
+                short_tail = tail.strip().split()[0] if tail.strip() else ""
+                if len(short_tail) > 44:
+                    short_tail = short_tail[:41].rstrip() + "…"
+                summary = f"▸  {head} — {short_tail}" if short_tail else f"▸  {head}"
+            else:
+                if len(head) > 62:
+                    head = head[:59].rstrip() + "…"
+                summary = f"▸  {head}{link_suffix}"
+        else:
+            short_body = body_clean if len(body_clean) <= 68 else body_clean[:65].rstrip() + "…"
+            summary = f"▸  {short_body}{link_suffix}"
+        return summary, close_idx + 1
+
     def _render_md_ast(self, md_text: str, thinking: bool = False) -> None:
         """Render a CommonMark + GFM + LaTeX Markdown chunk using markdown-it-py's token AST."""
         t = self.output_text
         body_tag = "md_think_body" if thinking else "md_body"
         qtag = "md_think_body" if thinking else "md_quote"
         bullet_tag = "md_think_bullet" if thinking else "md_bullet"
+        brief = (not thinking) and bool(getattr(self, "collapse_thinking_var", None) and self.collapse_thinking_var.get())
+        cur_session = self.session_var.get()
 
         if _MD_PARSER is None:
             t.insert("end", md_text + ("\n" if not md_text.endswith("\n") else ""), (body_tag,))
@@ -7830,6 +7926,8 @@ class OllamaGUI(Window):
             if not need_block_gap:
                 return
             need_block_gap = False
+            if brief and quote_depth == 0 and not list_stack:
+                return
             if quote_depth > 0:
                 t.insert("end", "\n", (qtag,))
             elif not list_stack:
@@ -7840,6 +7938,29 @@ class OllamaGUI(Window):
             ttype = tok.type
 
             if ttype == "blockquote_open":
+                if quote_depth == 0 and brief:
+                    tool_note = self._summarize_tool_note_blockquote(tokens, i)
+                    if tool_note is not None:
+                        summary_txt, next_i = tool_note
+                        c_idx = self._callout_block_counter
+                        self._callout_block_counter += 1
+                        overrides = self._brief_callout_overrides.get(cur_session)
+                        expanded = bool(overrides and c_idx in overrides)
+                        tog_tag = f"md_callout_tog_{c_idx}"
+                        t.tag_bind(
+                            tog_tag,
+                            "<ButtonRelease-1>",
+                            lambda _e, idx=c_idx: None if t.tag_ranges("sel") else self._toggle_brief_callout_override(idx),
+                        )
+                        t.tag_bind(tog_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                        t.tag_bind(tog_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+                        if not expanded:
+                            t.insert("end", summary_txt + "\n", ("md_brief_callout", tog_tag))
+                            need_block_gap = False
+                            i = next_i
+                            continue
+                        # Expanded individually while in Brief mode: render clickable collapse header then normal blockquote
+                        t.insert("end", summary_txt.replace("▸", "▾", 1) + "\n", ("md_brief_callout", tog_tag))
                 if quote_depth == 0:
                     _maybe_gap()
                 quote_depth += 1
@@ -8062,10 +8183,10 @@ class OllamaGUI(Window):
                 _maybe_gap()
                 first_block_in_quote = False
                 if quote_depth > 0:
-                    t.insert("end", "─" * 40 + "\n", (qtag, "md_hr"))
+                    t.insert("end", "─" * (28 if brief else 40) + "\n", (qtag, "md_hr"))
                 else:
-                    t.insert("end", "─" * 48 + "\n", ("md_hr",))
-                need_block_gap = True
+                    t.insert("end", "─" * (28 if brief else 48) + "\n", ("md_hr",))
+                need_block_gap = not brief
                 i += 1
                 continue
 
@@ -8158,11 +8279,12 @@ class OllamaGUI(Window):
         saved_index = t.index("@0,0")
 
         t.configure(state="normal")
-        # Clean up dynamic link, image, action & thinking-toggle tags from prior render
+        # Clean up dynamic link, image, action, callout & thinking-toggle tags from prior render
         for tag in t.tag_names():
-            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_")):
+            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_", "md_callout_tog_")):
                 t.tag_delete(tag)
         self._link_counter = 0
+        self._callout_block_counter = 0
         self._rendered_images.clear()
         t.delete("1.0", "end")
 
@@ -8186,19 +8308,21 @@ class OllamaGUI(Window):
 
         segments = _split_transcript_segments(content)
         cur_session = self.session_var.get()
+        brief_mode = bool(self.collapse_thinking_var.get())
         think_block_idx = 0
         s_idx = 0
         n_segs = len(segments)
         while s_idx < n_segs:
             kind, payload = segments[s_idx]
             if kind == "model_hdr":
-                if s_idx > 0:
+                if s_idx > 0 and not brief_mode:
                     t.insert("end", "\n", ("md_body",))
                 t.insert("end", payload + "\n", ("md_model_hdr",))
                 s_idx += 1
             elif kind == "user_prompt":
                 t.insert("end", payload + "\n", ("md_user_prompt",))
-                t.insert("end", "\n", ("md_body",))
+                if not brief_mode:
+                    t.insert("end", "\n", ("md_body",))
                 s_idx += 1
             elif kind == "thinking_start":
                 b_idx = think_block_idx
@@ -8227,21 +8351,21 @@ class OllamaGUI(Window):
                 if collapsed:
                     word_cnt = len(think_body.split())
                     if not has_end:
-                        hdr_txt = f"▸  \uf0eb  Thinking… ({word_cnt} words, streaming — click to expand)\n"
+                        hdr_txt = f"▸  \uf0eb  Thinking… ({word_cnt} words, streaming)\n"
                     elif word_cnt > 0:
                         unit = "word" if word_cnt == 1 else "words"
-                        hdr_txt = f"▸  \uf0eb  Thinking ({word_cnt} {unit} — click to expand)\n"
+                        hdr_txt = f"▸  \uf0eb  Thinking ({word_cnt} {unit})\n"
                     else:
-                        hdr_txt = "▸  \uf0eb  Thinking (click to expand)\n"
+                        hdr_txt = "▸  \uf0eb  Thinking\n"
                     t.insert("end", hdr_txt, ("md_think_hdr", tog_tag))
-                    if has_end:
+                    if has_end and not brief_mode:
                         t.insert("end", "\n", ("md_body",))
                 else:
-                    hdr_txt = "▾  \uf0eb  Thinking…\n" if not has_end else "▾  \uf0eb  Thinking  (click to collapse)\n"
+                    hdr_txt = "▾  \uf0eb  Thinking…\n" if not has_end else "▾  \uf0eb  Thinking\n"
                     t.insert("end", hdr_txt, ("md_think_hdr", tog_tag))
                     if think_body:
                         self._render_md_ast(think_body, thinking=True)
-                    if has_end:
+                    if has_end and not brief_mode:
                         t.insert("end", "\n", ("md_body",))
             elif kind == "thinking_md":
                 self._render_md_ast(payload, thinking=True)
@@ -8635,7 +8759,7 @@ class OllamaGUI(Window):
         if initial_model:
             self.model_var.set(initial_model)
         self.auto_search_var.set(bool(self.session_online.get(initial_session, False)))
-        self.images_var.set(bool(self.session_images.get(initial_session, False)))
+        self.images_var.set(bool(self.session_images.get(initial_session, True)))
         self.comfy_var.set(bool(self.session_comfy_enabled.get(initial_session, False)))
         self._apply_model_settings(initial_session, self.api_base, initial_model)
 
@@ -9170,7 +9294,7 @@ class OllamaGUI(Window):
 
     def _load_session_text(self, session_name: str) -> None:
         self.auto_search_var.set(bool(self.session_online.get(session_name, False)))
-        self.images_var.set(bool(self.session_images.get(session_name, False)))
+        self.images_var.set(bool(self.session_images.get(session_name, True)))
         self.comfy_var.set(bool(self.session_comfy_enabled.get(session_name, False)))
         self._update_online_controls()
 
@@ -9237,7 +9361,7 @@ class OllamaGUI(Window):
         self.session_ctx_used[name] = 0
         self.session_skills[name] = []
         self.session_online[name] = False
-        self.session_images[name] = False
+        self.session_images[name] = True
         self.session_comfy_enabled[name] = False
         cur_model = self.model_var.get().strip()
         if cur_model:
@@ -9297,7 +9421,7 @@ class OllamaGUI(Window):
 
         self.session_skills[new_name] = list(self.session_skills.get(source, []))
         self.session_online[new_name] = bool(self.session_online.get(source, False))
-        self.session_images[new_name] = bool(self.session_images.get(source, False))
+        self.session_images[new_name] = bool(self.session_images.get(source, True))
         self.session_comfy_enabled[new_name] = bool(self.session_comfy_enabled.get(source, False))
         if source in self.session_comfy_settings:
             self.session_comfy_settings[new_name] = copy.deepcopy(self.session_comfy_settings[source])
@@ -10050,9 +10174,8 @@ class OllamaGUI(Window):
 
     def _active_auto_feature_skills(self) -> list[tuple[str, Path]]:
         online = bool(self.auto_search_var.get())
-        images = online and bool(self.images_var.get())
         comfy = bool(self.comfy_var.get())
-        candidates = _auto_feature_skills(online, images, comfy)
+        candidates = _auto_feature_skills(online, online, comfy)
         if not candidates:
             return []
         manual_names: set[str] = set()
@@ -11060,10 +11183,10 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + A", "Compact / archive context now"),
                     ("Ctrl + Shift + T", "Toggle Thinking mode"),
                     ("Ctrl + Shift + G", "Toggle Diffusion / ComfyUI generation (LAN)"),
-                    ("Ctrl + Shift + W", "Toggle Online mode (saved per session)"),
-                    ("Ctrl + Shift + I", "Toggle Inline Images (requires Online)"),
+                    ("Ctrl + Shift + W", "Toggle Online mode (web + Wikimedia photos)"),
+                    ("Ctrl + Shift + I", "Toggle inline Images display (saved per session)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
-                    ("Ctrl + Shift + H", "Toggle Collapse Thinking blocks"),
+                    ("Ctrl + Shift + H", "Toggle Brief view (folds thinking & lookup notes)"),
                     ("Ctrl + Shift + C", "Copy latest ```prompt card / reply (/copy)"),
                 ],
             ),
