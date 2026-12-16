@@ -3998,6 +3998,10 @@ class OllamaGUI(Window):
         self._spell_after_id: str | None = None
         self._vim_mode: str = "insert"  # "insert" | "normal" | "visual" | "visual_line"
         self._vim_pending: str = ""
+        self._vim_count: str = ""
+        self._vim_op_count: str = ""
+        self._vim_last_find: tuple[str, str] | None = None
+        self._vim_last_edit: dict[str, object] | None = None
         self._vim_visual_anchor: str = "1.0"
         self._vim_linewise: bool = False
         self._session_drafts: dict[str, str] = {}
@@ -5943,8 +5947,10 @@ class OllamaGUI(Window):
                         pass
                 self._update_vim_bar()
                 return "break"
-            if self._vim_pending or self._vim_msg:
+            if self._vim_pending or self._vim_count or self._vim_op_count or self._vim_msg:
                 self._vim_pending = ""
+                self._vim_count = ""
+                self._vim_op_count = ""
                 self._vim_msg = ""
                 self._update_vim_bar()
                 return "break"
@@ -6439,8 +6445,9 @@ class OllamaGUI(Window):
             pos_txt = f"Ln {int(line_s)}, Col {int(col_s) + 1}"
         except Exception:
             pos_txt = ""
-        if self._vim_pending:
-            pos_txt = f"{self._vim_pending}   {pos_txt}" if pos_txt else self._vim_pending
+        pending_cmd = f"{self._vim_count}{self._vim_pending}{self._vim_op_count}"
+        if pending_cmd:
+            pos_txt = f"{pending_cmd}   {pos_txt}" if pos_txt else pending_cmd
         if pos_txt != self._last_vim_bar_pos:
             self._last_vim_bar_pos = pos_txt
             self.vim_pos_label.configure(text=pos_txt)
@@ -7654,6 +7661,8 @@ class OllamaGUI(Window):
     def _set_vim_mode(self, mode: str, announce: bool = True) -> None:
         self._vim_mode = mode
         self._vim_pending = ""
+        self._vim_count = ""
+        self._vim_op_count = ""
         if mode != "insert":
             self._close_ac_popup()
             self._clear_ghost_text()
@@ -7677,6 +7686,8 @@ class OllamaGUI(Window):
             return
         self._vim_cmd_active = True
         self._vim_pending = ""
+        self._vim_count = ""
+        self._vim_op_count = ""
         self._vim_msg = ""
         self.vim_mode_pill.pack_forget()
         self.vim_msg_label.pack_forget()
@@ -7880,26 +7891,87 @@ class OllamaGUI(Window):
         except Exception:
             pass
 
-    def _vim_motion_target(self, motion: str, char_arg: str = "") -> str | None:
+    def _vim_consume_count(self) -> tuple[int, bool]:
+        has_count = bool(self._vim_count or self._vim_op_count)
+        c1 = int(self._vim_count) if self._vim_count else 1
+        c2 = int(self._vim_op_count) if self._vim_op_count else 1
+        self._vim_count = ""
+        self._vim_op_count = ""
+        return max(1, min(9999, c1 * c2)), has_count
+
+    def _vim_find_matching_bracket(self, idx: str) -> str | None:
+        t = self.prompt_text
+        pairs_open = {"(": ")", "[": "]", "{": "}"}
+        pairs_close = {")": "(", "]": "[", "}": "{"}
+        line_no, col_no = (int(x) for x in idx.split("."))
+        line_txt = t.get(f"{line_no}.0", f"{line_no}.end")
+        if not line_txt:
+            return None
+        start_col = None
+        for c in range(min(col_no, len(line_txt) - 1), len(line_txt)):
+            if line_txt[c] in pairs_open or line_txt[c] in pairs_close:
+                start_col = c
+                break
+        if start_col is None:
+            return None
+        full = t.get("1.0", "end-1c")
+        if not full:
+            return None
+        # Convert (line_no, start_col) to flat offset
+        lines = full.split("\n")
+        offset = sum(len(lines[i]) + 1 for i in range(line_no - 1)) + start_col
+        ch = full[offset]
+        if ch in pairs_open:
+            want = pairs_open[ch]
+            depth = 0
+            for pos in range(offset, len(full)):
+                if full[pos] == ch:
+                    depth += 1
+                elif full[pos] == want:
+                    depth -= 1
+                    if depth == 0:
+                        return t.index(f"1.0+{pos}c")
+            return None
+        want = pairs_close[ch]
+        depth = 0
+        for pos in range(offset, -1, -1):
+            if full[pos] == ch:
+                depth += 1
+            elif full[pos] == want:
+                depth -= 1
+                if depth == 0:
+                    return t.index(f"1.0+{pos}c")
+        return None
+
+    def _vim_motion_target(
+        self,
+        motion: str,
+        char_arg: str = "",
+        *,
+        count: int = 1,
+        has_count: bool = False,
+        for_change: bool = False,
+    ) -> str | None:
         t = self.prompt_text
         idx = t.index("insert")
         line_str, col_str = idx.split(".")
         line_no, col_no = int(line_str), int(col_str)
+        end_line = int(t.index("end-1c").split(".")[0])
         line_txt = t.get(f"{line_no}.0", f"{line_no}.end")
+        cnt = max(1, int(count))
 
         if motion == "h":
-            return f"{line_no}.{max(0, col_no - 1)}"
+            return f"{line_no}.{max(0, col_no - cnt)}"
         if motion == "l":
             max_c = max(0, len(line_txt) - 1) if self._vim_mode == "normal" else len(line_txt)
-            return f"{line_no}.{min(max_c, col_no + 1)}"
+            return f"{line_no}.{min(max_c, col_no + cnt)}"
         if motion == "j":
-            end_line = int(t.index("end-1c").split(".")[0])
-            nxt_line = min(end_line, line_no + 1)
+            nxt_line = min(end_line, line_no + cnt)
             nxt_txt = t.get(f"{nxt_line}.0", f"{nxt_line}.end")
             max_c = max(0, len(nxt_txt) - 1) if self._vim_mode == "normal" else len(nxt_txt)
             return f"{nxt_line}.{min(max_c, col_no)}"
         if motion == "k":
-            prv_line = max(1, line_no - 1)
+            prv_line = max(1, line_no - cnt)
             prv_txt = t.get(f"{prv_line}.0", f"{prv_line}.end")
             max_c = max(0, len(prv_txt) - 1) if self._vim_mode == "normal" else len(prv_txt)
             return f"{prv_line}.{min(max_c, col_no)}"
@@ -7909,48 +7981,159 @@ class OllamaGUI(Window):
             m = re.match(r"^\s*", line_txt)
             first_nb = m.end() if m else 0
             return f"{line_no}.{min(first_nb, max(0, len(line_txt) - 1))}"
+        if motion == "_":
+            tgt_line = min(end_line, line_no + cnt - 1)
+            tgt_txt = t.get(f"{tgt_line}.0", f"{tgt_line}.end")
+            m = re.match(r"^\s*", tgt_txt)
+            first_nb = m.end() if m else 0
+            return f"{tgt_line}.{min(first_nb, max(0, len(tgt_txt) - 1))}"
+        if motion == "+":
+            tgt_line = min(end_line, line_no + cnt)
+            tgt_txt = t.get(f"{tgt_line}.0", f"{tgt_line}.end")
+            m = re.match(r"^\s*", tgt_txt)
+            first_nb = m.end() if m else 0
+            return f"{tgt_line}.{min(first_nb, max(0, len(tgt_txt) - 1))}"
+        if motion == "-":
+            tgt_line = max(1, line_no - cnt)
+            tgt_txt = t.get(f"{tgt_line}.0", f"{tgt_line}.end")
+            m = re.match(r"^\s*", tgt_txt)
+            first_nb = m.end() if m else 0
+            return f"{tgt_line}.{min(first_nb, max(0, len(tgt_txt) - 1))}"
         if motion == "$":
-            return f"{line_no}.{max(0, len(line_txt) - 1)}"
+            tgt_line = min(end_line, line_no + cnt - 1)
+            tgt_txt = t.get(f"{tgt_line}.0", f"{tgt_line}.end")
+            return f"{tgt_line}.{max(0, len(tgt_txt) - 1)}"
         if motion == "gg":
-            return "1.0"
+            tgt_line = min(end_line, max(1, cnt)) if has_count else 1
+            return f"{tgt_line}.0"
         if motion == "G":
-            end_line = int(t.index("end-1c").split(".")[0])
-            return f"{end_line}.0"
-        if motion == "w":
-            after = t.get(idx, "end-1c")
-            m = re.match(r"^(?:\w+\s*|[^\w\s]+\s*|\s+)", after)
-            step = m.end() if m and m.end() > 0 else 1
-            return t.index(f"{idx}+{step}c")
-        if motion == "e":
-            after = t.get(idx, "end-1c")
-            if len(after) <= 1:
-                return idx
-            m = re.match(r"^.(?:\s*(?:\w+|[^\w\s]+))", after)
-            step = (m.end() - 1) if m and m.end() > 1 else 1
-            return t.index(f"{idx}+{step}c")
-        if motion == "b":
-            before = t.get("1.0", idx)
-            if not before:
-                return "1.0"
-            m = re.search(r"(?:\w+|[^\w\s]+)\s*$", before)
-            step = len(m.group(0)) if m else 1
-            return t.index(f"{idx}-{step}c")
+            tgt_line = min(end_line, max(1, cnt)) if has_count else end_line
+            return f"{tgt_line}.0"
+        if motion == "%":
+            return self._vim_find_matching_bracket(idx)
+        if motion == "}":
+            cur_l = line_no
+            for _ in range(cnt):
+                while cur_l < end_line and not t.get(f"{cur_l}.0", f"{cur_l}.end").strip():
+                    cur_l += 1
+                while cur_l < end_line and t.get(f"{cur_l}.0", f"{cur_l}.end").strip():
+                    cur_l += 1
+                if cur_l >= end_line:
+                    break
+            return f"{cur_l}.0"
+        if motion == "{":
+            cur_l = line_no
+            for _ in range(cnt):
+                if cur_l > 1:
+                    cur_l -= 1
+                while cur_l > 1 and not t.get(f"{cur_l}.0", f"{cur_l}.end").strip():
+                    cur_l -= 1
+                while cur_l > 1 and t.get(f"{cur_l - 1}.0", f"{cur_l - 1}.end").strip():
+                    cur_l -= 1
+                if cur_l <= 1:
+                    break
+            return f"{cur_l}.0"
+        if motion in ("w", "W"):
+            cur = idx
+            is_big = motion == "W"
+            pat = r"^(?:\S+\s*|\s+)" if is_big else r"^(?:\w+\s*|[^\w\s]+\s*|\s+)"
+            pat_cw = r"^(?:\S+|\s+)" if is_big else r"^(?:\w+|[^\w\s]+|\s+)"
+            for step_i in range(cnt):
+                after = t.get(cur, "end-1c")
+                if not after:
+                    break
+                use_pat = pat_cw if (for_change and step_i == cnt - 1) else pat
+                m = re.match(use_pat, after)
+                step = m.end() if m and m.end() > 0 else 1
+                cur = t.index(f"{cur}+{step}c")
+            return cur
+        if motion in ("e", "E"):
+            cur = idx
+            pat = r"^.(?:\s*\S+)" if motion == "E" else r"^.(?:\s*(?:\w+|[^\w\s]+))"
+            for _ in range(cnt):
+                after = t.get(cur, "end-1c")
+                if len(after) <= 1:
+                    break
+                m = re.match(pat, after)
+                step = (m.end() - 1) if m and m.end() > 1 else 1
+                cur = t.index(f"{cur}+{step}c")
+            return cur
+        if motion in ("b", "B"):
+            cur = idx
+            pat = r"\S+\s*$" if motion == "B" else r"(?:\w+|[^\w\s]+)\s*$"
+            for _ in range(cnt):
+                before = t.get("1.0", cur)
+                if not before:
+                    return "1.0"
+                m = re.search(pat, before)
+                step = len(m.group(0)) if m else 1
+                cur = t.index(f"{cur}-{step}c")
+            return cur
+        if motion in ("ge", "gE"):
+            cur = idx
+            is_big = motion == "gE"
+            for _ in range(cnt):
+                before_inc = t.get("1.0", f"{cur}+1c")
+                if len(before_inc) <= 1:
+                    return "1.0"
+                p = len(before_inc) - 1
+                ch0 = before_inc[p]
+                if is_big:
+                    if not ch0.isspace():
+                        while p >= 0 and not before_inc[p].isspace():
+                            p -= 1
+                else:
+                    if ch0.isalnum() or ch0 == "_":
+                        while p >= 0 and (before_inc[p].isalnum() or before_inc[p] == "_"):
+                            p -= 1
+                    elif not ch0.isspace():
+                        while p >= 0 and not before_inc[p].isspace() and not (before_inc[p].isalnum() or before_inc[p] == "_"):
+                            p -= 1
+                while p >= 0 and before_inc[p].isspace():
+                    p -= 1
+                cur = t.index(f"1.0+{max(0, p)}c")
+            return cur
+        if motion in (";", ","):
+            if not self._vim_last_find:
+                return None
+            last_op, last_ch = self._vim_last_find
+            if motion == ",":
+                flip = {"f": "F", "F": "f", "t": "T", "T": "t"}
+                last_op = flip[last_op]
+            return self._vim_motion_target(last_op, last_ch, count=cnt, has_count=has_count)
         if motion in ("f", "t") and char_arg:
-            pos = line_txt.find(char_arg, col_no + 1)
-            if pos >= 0:
-                target_c = pos if motion == "f" else max(col_no, pos - 1)
-                return f"{line_no}.{target_c}"
-            return None
+            self._vim_last_find = (motion, char_arg)
+            search_from = col_no + 1
+            pos = -1
+            for _ in range(cnt):
+                pos = line_txt.find(char_arg, search_from)
+                if pos < 0:
+                    return None
+                search_from = pos + 1
+            target_c = pos if motion == "f" else max(col_no, pos - 1)
+            return f"{line_no}.{target_c}"
         if motion in ("F", "T") and char_arg:
-            pos = line_txt.rfind(char_arg, 0, col_no)
-            if pos >= 0:
-                target_c = pos if motion == "F" else min(col_no, pos + 1)
-                return f"{line_no}.{target_c}"
-            return None
+            self._vim_last_find = (motion, char_arg)
+            search_end = col_no
+            pos = -1
+            for _ in range(cnt):
+                pos = line_txt.rfind(char_arg, 0, search_end)
+                if pos < 0:
+                    return None
+                search_end = pos
+            target_c = pos if motion == "F" else min(col_no, pos + 1)
+            return f"{line_no}.{target_c}"
         return None
 
-    def _vim_move_cursor(self, motion: str, char_arg: str = "") -> str:
-        target = self._vim_motion_target(motion, char_arg)
+    def _vim_move_cursor(
+        self,
+        motion: str,
+        char_arg: str = "",
+        *,
+        count: int = 1,
+        has_count: bool = False,
+    ) -> str:
+        target = self._vim_motion_target(motion, char_arg, count=count, has_count=has_count)
         if target is not None:
             self.prompt_text.mark_set("insert", target)
             if self._vim_mode == "normal":
@@ -7961,21 +8144,60 @@ class OllamaGUI(Window):
             self._update_vim_bar()
         return "break"
 
+    def _vim_indent_lines(self, start: str, end: str, *, dedent: bool = False, shifts: int = 1) -> None:
+        t = self.prompt_text
+        if t.compare(start, ">", end):
+            start, end = end, start
+        s_line = int(t.index(start).split(".")[0])
+        e_line = int(t.index(end).split(".")[0])
+        step = "  " * max(1, shifts)
+        t.edit_separator()
+        for ln in range(s_line, e_line + 1):
+            ltxt = t.get(f"{ln}.0", f"{ln}.end")
+            if dedent:
+                rem = 0
+                want = 2 * max(1, shifts)
+                while rem < len(ltxt) and rem < want:
+                    if ltxt[rem] == " ":
+                        rem += 1
+                    elif ltxt[rem] == "\t":
+                        rem += 1
+                        break
+                    else:
+                        break
+                if rem > 0:
+                    t.delete(f"{ln}.0", f"{ln}.{rem}")
+            elif ltxt or s_line == e_line:
+                t.insert(f"{ln}.0", step)
+        t.edit_separator()
+        t.mark_set("insert", f"{s_line}.0")
+        self._vim_move_cursor("^")
+        self._schedule_spellcheck()
+
     def _vim_apply_operator(self, op: str, start: str, end: str, *, linewise: bool = False) -> None:
         t = self.prompt_text
         if t.compare(start, ">", end):
             start, end = end, start
-        txt = t.get(start, end)
+        if op in (">", "<"):
+            self._vim_indent_lines(start, end, dedent=(op == "<"))
+            return
+        if linewise:
+            txt = t.get(f"{start} linestart", f"{end} lineend")
+        else:
+            txt = t.get(start, end)
         if txt:
-            self._write_clipboard(txt)
+            self._write_clipboard(txt + ("\n" if linewise and not txt.endswith("\n") else ""))
             self._vim_linewise = linewise
         if op == "y":
-            self._vim_msg = f"Yanked {len(txt)} chars"
+            if linewise:
+                n_lines = int(t.index(end).split(".")[0]) - int(t.index(start).split(".")[0]) + 1
+                self._vim_msg = f"Yanked {n_lines} {'line' if n_lines == 1 else 'lines'}"
+            else:
+                self._vim_msg = f"Yanked {len(txt)} chars"
             self._update_vim_bar()
             return
         t.edit_separator()
         if linewise and op == "d":
-            # Delete full line including trailing newline if present, else preceding newline
             ls = t.index(f"{start} linestart")
             le_nl = t.index(f"{end} lineend+1c")
             if t.compare(le_nl, "<=", "end-1c"):
@@ -7997,8 +8219,9 @@ class OllamaGUI(Window):
             self._set_vim_mode("insert")
         else:
             self._vim_clamp_normal_cursor()
+            self._update_vim_bar()
 
-    def _vim_word_object_range(self, around: bool) -> tuple[str, str]:
+    def _vim_word_object_range(self, around: bool, *, big_word: bool = False) -> tuple[str, str]:
         t = self.prompt_text
         idx = t.index("insert")
         line_no, col_no = (int(x) for x in idx.split("."))
@@ -8006,21 +8229,39 @@ class OllamaGUI(Window):
         if not line_txt:
             return idx, idx
         c = min(col_no, len(line_txt) - 1)
-        is_word = lambda ch: ch.isalnum() or ch == "_"
-        if is_word(line_txt[c]):
-            s, e = c, c + 1
-            while s > 0 and is_word(line_txt[s - 1]):
-                s -= 1
-            while e < len(line_txt) and is_word(line_txt[e]):
-                e += 1
-        elif line_txt[c].isspace():
-            s, e = c, c + 1
-            while s > 0 and line_txt[s - 1].isspace():
-                s -= 1
-            while e < len(line_txt) and line_txt[e].isspace():
-                e += 1
+        if big_word:
+            if not line_txt[c].isspace():
+                s, e = c, c + 1
+                while s > 0 and not line_txt[s - 1].isspace():
+                    s -= 1
+                while e < len(line_txt) and not line_txt[e].isspace():
+                    e += 1
+            else:
+                s, e = c, c + 1
+                while s > 0 and line_txt[s - 1].isspace():
+                    s -= 1
+                while e < len(line_txt) and line_txt[e].isspace():
+                    e += 1
         else:
-            s, e = c, c + 1
+            is_word = lambda ch: ch.isalnum() or ch == "_"
+            if is_word(line_txt[c]):
+                s, e = c, c + 1
+                while s > 0 and is_word(line_txt[s - 1]):
+                    s -= 1
+                while e < len(line_txt) and is_word(line_txt[e]):
+                    e += 1
+            elif line_txt[c].isspace():
+                s, e = c, c + 1
+                while s > 0 and line_txt[s - 1].isspace():
+                    s -= 1
+                while e < len(line_txt) and line_txt[e].isspace():
+                    e += 1
+            else:
+                s, e = c, c + 1
+                while s > 0 and not line_txt[s - 1].isspace() and not is_word(line_txt[s - 1]):
+                    s -= 1
+                while e < len(line_txt) and not line_txt[e].isspace() and not is_word(line_txt[e]):
+                    e += 1
         if around:
             if e < len(line_txt) and line_txt[e].isspace():
                 while e < len(line_txt) and line_txt[e].isspace():
@@ -8030,34 +8271,329 @@ class OllamaGUI(Window):
                     s -= 1
         return f"{line_no}.{s}", f"{line_no}.{e}"
 
-    def _vim_paste(self, after: bool) -> None:
+    def _vim_text_object_range(self, obj_char: str, around: bool) -> tuple[str, str, bool] | None:
+        t = self.prompt_text
+        idx = t.index("insert")
+        if obj_char == "w":
+            st, en = self._vim_word_object_range(around=around, big_word=False)
+            return st, en, False
+        if obj_char == "W":
+            st, en = self._vim_word_object_range(around=around, big_word=True)
+            return st, en, False
+        if obj_char == "p":
+            line_no = int(idx.split(".")[0])
+            end_line = int(t.index("end-1c").split(".")[0])
+            is_blank = lambda ln: not t.get(f"{ln}.0", f"{ln}.end").strip()
+            s_l, e_l = line_no, line_no
+            if is_blank(line_no):
+                while s_l > 1 and is_blank(s_l - 1):
+                    s_l -= 1
+                while e_l < end_line and is_blank(e_l + 1):
+                    e_l += 1
+            else:
+                while s_l > 1 and not is_blank(s_l - 1):
+                    s_l -= 1
+                while e_l < end_line and not is_blank(e_l + 1):
+                    e_l += 1
+                if around:
+                    if e_l < end_line and is_blank(e_l + 1):
+                        while e_l < end_line and is_blank(e_l + 1):
+                            e_l += 1
+                    elif s_l > 1 and is_blank(s_l - 1):
+                        while s_l > 1 and is_blank(s_l - 1):
+                            s_l -= 1
+            return f"{s_l}.0", f"{e_l}.end", True
+        if obj_char in ('"', "'", "`"):
+            line_no, col_no = (int(x) for x in idx.split("."))
+            line_txt = t.get(f"{line_no}.0", f"{line_no}.end")
+            positions = [i for i, ch in enumerate(line_txt) if ch == obj_char]
+            if len(positions) < 2:
+                return None
+            # Find enclosing pair (preferring pair containing col_no, else next pair on line)
+            chosen: tuple[int, int] | None = None
+            for i in range(0, len(positions) - 1, 2):
+                a_p, b_p = positions[i], positions[i + 1]
+                if a_p <= col_no <= b_p:
+                    chosen = (a_p, b_p)
+                    break
+            if chosen is None:
+                for i in range(len(positions) - 1):
+                    a_p, b_p = positions[i], positions[i + 1]
+                    if a_p <= col_no <= b_p:
+                        chosen = (a_p, b_p)
+                        break
+            if chosen is None:
+                for i in range(0, len(positions) - 1, 2):
+                    if positions[i] >= col_no:
+                        chosen = (positions[i], positions[i + 1])
+                        break
+            if chosen is None:
+                return None
+            a_p, b_p = chosen
+            if around:
+                return f"{line_no}.{a_p}", f"{line_no}.{b_p + 1}", False
+            return f"{line_no}.{a_p + 1}", f"{line_no}.{b_p}", False
+        delim_map = {
+            "(": ("(", ")"),
+            ")": ("(", ")"),
+            "b": ("(", ")"),
+            "[": ("[", "]"),
+            "]": ("[", "]"),
+            "{": ("{", "}"),
+            "}": ("{", "}"),
+            "B": ("{", "}"),
+            "<": ("<", ">"),
+            ">": ("<", ">"),
+        }
+        if obj_char in delim_map:
+            op_ch, cl_ch = delim_map[obj_char]
+            full = t.get("1.0", "end-1c")
+            if not full:
+                return None
+            line_no, col_no = (int(x) for x in idx.split("."))
+            lines = full.split("\n")
+            cur_off = sum(len(lines[i]) + 1 for i in range(line_no - 1)) + min(col_no, len(lines[line_no - 1]))
+            # Walk backward to find unmatched opener
+            open_pos = -1
+            depth = 0
+            scan_start = cur_off if cur_off < len(full) else max(0, len(full) - 1)
+            if scan_start < len(full) and full[scan_start] == op_ch:
+                open_pos = scan_start
+            else:
+                p = scan_start - 1 if (scan_start < len(full) and full[scan_start] == cl_ch) else scan_start
+                while p >= 0:
+                    if full[p] == cl_ch and p != cur_off:
+                        depth += 1
+                    elif full[p] == op_ch:
+                        if depth == 0:
+                            open_pos = p
+                            break
+                        depth -= 1
+                    p -= 1
+            if open_pos < 0:
+                # Fallback: look ahead on current line for opener
+                line_end_off = sum(len(lines[i]) + 1 for i in range(line_no - 1)) + len(lines[line_no - 1])
+                nxt = full.find(op_ch, cur_off, line_end_off)
+                if nxt >= 0:
+                    open_pos = nxt
+            if open_pos < 0:
+                return None
+            # Find matching closer
+            close_pos = -1
+            depth = 0
+            for p in range(open_pos, len(full)):
+                if full[p] == op_ch:
+                    depth += 1
+                elif full[p] == cl_ch:
+                    depth -= 1
+                    if depth == 0:
+                        close_pos = p
+                        break
+            if close_pos < 0:
+                return None
+            if around:
+                return t.index(f"1.0+{open_pos}c"), t.index(f"1.0+{close_pos + 1}c"), False
+            return t.index(f"1.0+{open_pos + 1}c"), t.index(f"1.0+{close_pos}c"), False
+        return None
+
+    def _vim_paste(self, after: bool, *, count: int = 1) -> None:
         clip = self._read_clipboard_text()
         if not clip:
             return
         t = self.prompt_text
+        cnt = max(1, int(count))
         t.edit_separator()
         linewise = self._vim_linewise or (clip.endswith("\n") and "\n" in clip)
         if linewise:
             clean = clip.rstrip("\n")
+            block = "\n".join([clean] * cnt)
             if after:
                 le = t.index("insert lineend")
-                t.insert(le, "\n" + clean)
+                t.insert(le, "\n" + block)
                 t.mark_set("insert", f"{le}+1c")
             else:
                 ls = t.index("insert linestart")
-                t.insert(ls, clean + "\n")
+                t.insert(ls, block + "\n")
                 t.mark_set("insert", ls)
         else:
+            rep = clip * cnt
             idx = t.index("insert")
             if after and t.compare(idx, "<", f"{idx} lineend"):
                 ins = t.index(f"{idx}+1c")
             else:
                 ins = idx
-            t.insert(ins, clip)
-            t.mark_set("insert", f"{ins}+{max(0, len(clip) - 1)}c")
+            t.insert(ins, rep)
+            t.mark_set("insert", f"{ins}+{max(0, len(rep) - 1)}c")
         t.edit_separator()
         t.see("insert")
         self._schedule_spellcheck()
+        self._update_vim_bar()
+
+    def _vim_exec_line_op(self, op: str, count: int, *, record: bool = True) -> None:
+        t = self.prompt_text
+        cur_line = int(t.index("insert").split(".")[0])
+        end_line = int(t.index("end-1c").split(".")[0])
+        tgt_line = min(end_line, cur_line + max(1, count) - 1)
+        if record and op != "y":
+            self._vim_last_edit = {"kind": "line_op", "op": op, "count": count}
+        self._vim_apply_operator(op, f"{cur_line}.0", f"{tgt_line}.end", linewise=True)
+
+    def _vim_exec_op_motion(
+        self,
+        op: str,
+        motion: str,
+        char_arg: str = "",
+        *,
+        count: int = 1,
+        has_count: bool = False,
+        record: bool = True,
+    ) -> None:
+        t = self.prompt_text
+        idx = t.index("insert")
+        tgt = self._vim_motion_target(
+            motion,
+            char_arg,
+            count=count,
+            has_count=has_count,
+            for_change=(op == "c" and motion in ("w", "W")),
+        )
+        if tgt is None:
+            return
+        if record and op != "y":
+            self._vim_last_edit = {
+                "kind": "op_motion",
+                "op": op,
+                "motion": motion,
+                "char_arg": char_arg,
+                "count": count,
+                "has_count": has_count,
+            }
+        eff_motion = motion
+        if motion in (";", ",") and self._vim_last_find:
+            eff_motion = self._vim_last_find[0]
+            if motion == ",":
+                eff_motion = {"f": "F", "F": "f", "t": "T", "T": "t"}[eff_motion]
+        lw = op in (">", "<") or eff_motion in ("j", "k", "G", "gg", "{", "}", "_", "+", "-")
+        st, en = idx, tgt
+        if not lw:
+            if t.compare(tgt, ">=", idx) and eff_motion in ("e", "E", "$", "f", "t", "%"):
+                en = t.index(f"{tgt}+1c")
+                if t.compare(en, ">", "end-1c"):
+                    en = t.index("end-1c")
+            elif t.compare(tgt, "<", idx) and eff_motion in ("ge", "gE", "%"):
+                st = tgt
+                en = t.index(f"{idx}+1c")
+                if t.compare(en, ">", "end-1c"):
+                    en = t.index("end-1c")
+        self._vim_apply_operator(op, st, en, linewise=lw)
+
+    def _vim_toggle_case(self, count: int, *, record: bool = True) -> None:
+        t = self.prompt_text
+        idx = t.index("insert")
+        line_no, col_no = (int(x) for x in idx.split("."))
+        line_txt = t.get(f"{line_no}.0", f"{line_no}.end")
+        if not line_txt or col_no >= len(line_txt):
+            return
+        end_c = min(len(line_txt), col_no + max(1, count))
+        seg = line_txt[col_no:end_c]
+        swapped = seg.swapcase()
+        if record:
+            self._vim_last_edit = {"kind": "tilde", "count": count}
+        t.edit_separator()
+        t.delete(f"{line_no}.{col_no}", f"{line_no}.{end_c}")
+        t.insert(f"{line_no}.{col_no}", swapped)
+        t.edit_separator()
+        nxt_c = min(max(0, len(line_txt) - 1), end_c)
+        t.mark_set("insert", f"{line_no}.{nxt_c}")
+        self._schedule_spellcheck()
+        self._update_vim_bar()
+
+    def _vim_join_lines(self, count: int, *, record: bool = True) -> None:
+        t = self.prompt_text
+        joins = max(1, count - 1) if count >= 2 else 1
+        if record:
+            self._vim_last_edit = {"kind": "join", "count": count}
+        t.edit_separator()
+        joined = False
+        for _ in range(joins):
+            le = t.index("insert lineend")
+            if t.compare(f"{le}+1c", "<", "end"):
+                nxt_line = int(le.split(".")[0]) + 1
+                nxt_txt = t.get(f"{nxt_line}.0", f"{nxt_line}.end")
+                lead_ws = len(nxt_txt) - len(nxt_txt.lstrip(" \t"))
+                cur_txt = t.get(f"{int(le.split('.')[0])}.0", le)
+                sep = "" if (not cur_txt or cur_txt.endswith((" ", "\t")) or not nxt_txt.strip()) else " "
+                t.delete(le, f"{nxt_line}.{lead_ws}")
+                if sep:
+                    t.insert(le, sep)
+                t.mark_set("insert", le)
+                joined = True
+            else:
+                break
+        t.edit_separator()
+        if joined:
+            self._schedule_spellcheck()
+            self._update_vim_bar()
+
+    def _vim_replay_last_edit(self, override_count: int | None = None) -> None:
+        ed = self._vim_last_edit
+        if not ed:
+            return
+        t = self.prompt_text
+        kind = str(ed.get("kind") or "")
+        cnt = override_count if override_count is not None else int(ed.get("count") or 1)
+        if kind == "line_op":
+            self._vim_exec_line_op(str(ed["op"]), cnt, record=False)
+        elif kind == "op_motion":
+            self._vim_exec_op_motion(
+                str(ed["op"]),
+                str(ed["motion"]),
+                str(ed.get("char_arg") or ""),
+                count=cnt,
+                has_count=bool(override_count is not None or ed.get("has_count")),
+                record=False,
+            )
+        elif kind == "text_obj":
+            res = self._vim_text_object_range(str(ed["obj"]), bool(ed.get("around")))
+            if res is not None:
+                st, en, lw = res
+                self._vim_apply_operator(str(ed["op"]), st, en, linewise=lw)
+        elif kind == "x":
+            idx = t.index("insert")
+            line_no, col_no = (int(x) for x in idx.split("."))
+            line_len = len(t.get(f"{line_no}.0", f"{line_no}.end"))
+            if col_no < line_len:
+                self._vim_apply_operator("d", idx, f"{line_no}.{min(line_len, col_no + cnt)}")
+        elif kind == "X":
+            idx = t.index("insert")
+            line_no, col_no = (int(x) for x in idx.split("."))
+            if col_no > 0:
+                self._vim_apply_operator("d", f"{line_no}.{max(0, col_no - cnt)}", idx)
+        elif kind == "D":
+            idx = t.index("insert")
+            cur_l = int(idx.split(".")[0])
+            end_l = int(t.index("end-1c").split(".")[0])
+            tgt_l = min(end_l, cur_l + cnt - 1)
+            self._vim_apply_operator("d", idx, f"{tgt_l}.end")
+        elif kind == "replace":
+            ch_rep = str(ed.get("char") or "")
+            idx = t.index("insert")
+            line_no, col_no = (int(x) for x in idx.split("."))
+            line_len = len(t.get(f"{line_no}.0", f"{line_no}.end"))
+            if ch_rep and col_no + cnt <= line_len:
+                t.edit_separator()
+                t.delete(idx, f"{line_no}.{col_no + cnt}")
+                t.insert(idx, ch_rep * cnt)
+                t.mark_set("insert", f"{line_no}.{col_no + cnt - 1}")
+                t.edit_separator()
+                self._schedule_spellcheck()
+                self._update_vim_bar()
+        elif kind == "tilde":
+            self._vim_toggle_case(cnt, record=False)
+        elif kind == "join":
+            self._vim_join_lines(cnt, record=False)
+        elif kind == "paste":
+            self._vim_paste(after=bool(ed.get("after")), count=cnt)
 
     def _on_prompt_key_press(self, event: tk.Event) -> str | None:
         ks = getattr(event, "keysym", "")
@@ -8086,32 +8622,77 @@ class OllamaGUI(Window):
         if ks in ("Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R", "Caps_Lock", "Escape"):
             return None
         if ks in ("Return", "KP_Enter"):
-            return self._vim_move_cursor("j")
+            cnt, has_c = self._vim_consume_count()
+            return self._vim_move_cursor("+", count=cnt, has_count=has_c)
         if ks == "Tab":
             return "break"
         if ks in ("Left", "Right", "Up", "Down", "Home", "End"):
             m_map = {"Left": "h", "Right": "l", "Up": "k", "Down": "j", "Home": "0", "End": "$"}
-            return self._vim_move_cursor(m_map[ks])
+            cnt, has_c = self._vim_consume_count()
+            return self._vim_move_cursor(m_map[ks], count=cnt, has_count=has_c)
 
         t = self.prompt_text
+        basic_motions = ("h", "j", "k", "l", "w", "W", "b", "B", "e", "E", "0", "^", "$", "_", "+", "-", "G", "{", "}", "%", ";", ",")
+        text_obj_chars = ("w", "W", "p", '"', "'", "`", "(", ")", "b", "[", "]", "{", "}", "B", "<", ">")
 
         # --- VISUAL / VISUAL_LINE mode ---
         if self._vim_mode in ("visual", "visual_line"):
             if self._vim_pending in ("f", "t", "F", "T"):
                 op = self._vim_pending
                 self._vim_pending = ""
+                cnt, has_c = self._vim_consume_count()
                 if ch:
-                    return self._vim_move_cursor(op, ch)
+                    return self._vim_move_cursor(op, ch, count=cnt, has_count=has_c)
+                self._update_vim_bar()
                 return "break"
             if self._vim_pending == "g":
                 self._vim_pending = ""
-                if ch == "g":
-                    return self._vim_move_cursor("gg")
+                cnt, has_c = self._vim_consume_count()
+                if ch in ("g", "e", "E"):
+                    m_name = "gg" if ch == "g" else ("ge" if ch == "e" else "gE")
+                    return self._vim_move_cursor(m_name, count=cnt, has_count=has_c)
+                self._update_vim_bar()
                 return "break"
-            if ch in ("h", "j", "k", "l", "w", "b", "e", "0", "^", "$", "G"):
-                return self._vim_move_cursor(ch)
-            if ch in ("g", "f", "t", "F", "T"):
+            if self._vim_pending in ("i", "a"):
+                around = self._vim_pending == "a"
+                self._vim_pending = ""
+                self._vim_consume_count()
+                if ch in text_obj_chars:
+                    res = self._vim_text_object_range(ch, around=around)
+                    if res is not None:
+                        st, en, lw = res
+                        if lw:
+                            self._vim_mode = "visual_line"
+                        else:
+                            self._vim_mode = "visual"
+                        self._vim_visual_anchor = st
+                        end_cursor = t.index(f"{en}-1c") if t.compare(en, ">", st) else st
+                        t.mark_set("insert", end_cursor)
+                        self._vim_update_visual_selection()
+                        t.see("insert")
+                self._update_vim_bar()
+                return "break"
+            if ch.isdigit() and (ch != "0" or self._vim_count):
+                if len(self._vim_count) < 4:
+                    self._vim_count += ch
+                self._update_vim_bar()
+                return "break"
+            if ch in basic_motions:
+                cnt, has_c = self._vim_consume_count()
+                return self._vim_move_cursor(ch, count=cnt, has_count=has_c)
+            if ch in ("g", "f", "t", "F", "T", "i", "a"):
                 self._vim_pending = ch
+                self._update_vim_bar()
+                return "break"
+            if ch == "o":
+                self._vim_consume_count()
+                cur = t.index("insert")
+                anc = self._vim_visual_anchor
+                self._vim_visual_anchor = cur
+                t.mark_set("insert", anc)
+                self._vim_update_visual_selection()
+                t.see("insert")
+                self._update_vim_bar()
                 return "break"
             if ch == "v":
                 self._set_vim_mode("normal" if self._vim_mode == "visual" else "visual")
@@ -8122,7 +8703,8 @@ class OllamaGUI(Window):
             if ch == ":":
                 self._vim_open_cmdline()
                 return "break"
-            if ch in ("y", "d", "x", "c", "p"):
+            if ch in ("y", "d", "x", "c", "p", ">", "<", "~", "u", "U"):
+                cnt, _ = self._vim_consume_count()
                 if t.tag_ranges("sel"):
                     st, en = t.index("sel.first"), t.index("sel.last")
                     lw = self._vim_mode == "visual_line"
@@ -8132,6 +8714,19 @@ class OllamaGUI(Window):
                         t.delete(st, en)
                         if clip:
                             t.insert(st, clip)
+                        t.edit_separator()
+                        self._schedule_spellcheck()
+                        self._set_vim_mode("normal")
+                    elif ch in (">", "<"):
+                        self._vim_indent_lines(st, en, dedent=(ch == "<"), shifts=cnt)
+                        self._set_vim_mode("normal")
+                    elif ch in ("~", "u", "U"):
+                        seg = t.get(st, en)
+                        rep = seg.swapcase() if ch == "~" else (seg.lower() if ch == "u" else seg.upper())
+                        t.edit_separator()
+                        t.delete(st, en)
+                        t.insert(st, rep)
+                        t.mark_set("insert", st)
                         t.edit_separator()
                         self._schedule_spellcheck()
                         self._set_vim_mode("normal")
@@ -8149,61 +8744,108 @@ class OllamaGUI(Window):
         # Handle pending multi-key sequences first
         if self._vim_pending:
             pend = self._vim_pending
+            # Allow numeric count between operator and motion (e.g., d2w, d2W, 2d3w, >2j)
+            if pend in ("d", "c", "y", ">", "<") and ch.isdigit() and (ch != "0" or self._vim_op_count):
+                if len(self._vim_op_count) < 4:
+                    self._vim_op_count += ch
+                self._update_vim_bar()
+                return "break"
             self._vim_pending = ""
             if pend == "r":
+                cnt, _ = self._vim_consume_count()
                 if ch and len(ch) == 1 and ch.isprintable():
                     idx = t.index("insert")
-                    if t.compare(idx, "<", f"{idx} lineend"):
+                    line_no, col_no = (int(x) for x in idx.split("."))
+                    line_len = len(t.get(f"{line_no}.0", f"{line_no}.end"))
+                    if col_no + cnt <= line_len:
+                        self._vim_last_edit = {"kind": "replace", "char": ch, "count": cnt}
                         t.edit_separator()
-                        t.delete(idx, f"{idx}+1c")
-                        t.insert(idx, ch)
-                        t.mark_set("insert", idx)
+                        t.delete(idx, f"{line_no}.{col_no + cnt}")
+                        t.insert(idx, ch * cnt)
+                        t.mark_set("insert", f"{line_no}.{col_no + cnt - 1}")
                         t.edit_separator()
                         self._schedule_spellcheck()
+                self._update_vim_bar()
                 return "break"
             if pend in ("f", "t", "F", "T"):
+                cnt, has_c = self._vim_consume_count()
                 if ch:
-                    return self._vim_move_cursor(pend, ch)
+                    return self._vim_move_cursor(pend, ch, count=cnt, has_count=has_c)
+                self._update_vim_bar()
                 return "break"
             if pend == "g":
-                if ch == "g":
-                    return self._vim_move_cursor("gg")
+                cnt, has_c = self._vim_consume_count()
+                if ch in ("g", "e", "E"):
+                    m_name = "gg" if ch == "g" else ("ge" if ch == "e" else "gE")
+                    return self._vim_move_cursor(m_name, count=cnt, has_count=has_c)
+                self._update_vim_bar()
                 return "break"
-            if pend in ("d", "c", "y"):
-                if ch == pend:
-                    idx = t.index("insert")
-                    self._vim_apply_operator(pend, f"{idx} linestart", f"{idx} lineend", linewise=True)
-                    return "break"
-                if ch in ("i", "a"):
-                    self._vim_pending = pend + ch
-                    return "break"
-                if ch in ("w", "e", "b", "0", "^", "$", "h", "l", "j", "k", "G"):
-                    idx = t.index("insert")
-                    tgt = self._vim_motion_target(ch)
-                    if tgt is not None:
-                        if ch in ("e", "$"):
-                            tgt = t.index(f"{tgt}+1c")
-                            if t.compare(tgt, ">", "end-1c"):
-                                tgt = t.index("end-1c")
-                        lw = ch in ("j", "k", "G")
-                        self._vim_apply_operator(pend, idx, tgt, linewise=lw)
+            if len(pend) == 2 and pend[0] in ("d", "c", "y", ">", "<") and pend[1] in ("f", "t", "F", "T"):
+                cnt, has_c = self._vim_consume_count()
+                if ch:
+                    self._vim_exec_op_motion(pend[0], pend[1], ch, count=cnt, has_count=has_c)
+                self._update_vim_bar()
+                return "break"
+            if len(pend) == 2 and pend[0] in ("d", "c", "y", ">", "<") and pend[1] == "g":
+                cnt, has_c = self._vim_consume_count()
+                if ch in ("g", "e", "E"):
+                    m_name = "gg" if ch == "g" else ("ge" if ch == "e" else "gE")
+                    self._vim_exec_op_motion(pend[0], m_name, count=cnt, has_count=has_c)
+                self._update_vim_bar()
                 return "break"
             if len(pend) == 2 and pend[0] in ("d", "c", "y") and pend[1] in ("i", "a"):
-                if ch == "w":
-                    st, en = self._vim_word_object_range(around=(pend[1] == "a"))
-                    self._vim_apply_operator(pend[0], st, en, linewise=False)
+                self._vim_consume_count()
+                if ch in text_obj_chars:
+                    around = pend[1] == "a"
+                    res = self._vim_text_object_range(ch, around=around)
+                    if res is not None:
+                        st, en, lw = res
+                        if pend[0] != "y":
+                            self._vim_last_edit = {"kind": "text_obj", "op": pend[0], "obj": ch, "around": around, "count": 1}
+                        self._vim_apply_operator(pend[0], st, en, linewise=lw)
+                self._update_vim_bar()
+                return "break"
+            if pend in ("d", "c", "y", ">", "<"):
+                if ch == pend:
+                    cnt, _ = self._vim_consume_count()
+                    self._vim_exec_line_op(pend, cnt)
+                    return "break"
+                if ch in ("i", "a") and pend in ("d", "c", "y"):
+                    self._vim_pending = pend + ch
+                    self._update_vim_bar()
+                    return "break"
+                if ch in ("f", "t", "F", "T", "g"):
+                    self._vim_pending = pend + ch
+                    self._update_vim_bar()
+                    return "break"
+                if ch in basic_motions:
+                    cnt, has_c = self._vim_consume_count()
+                    self._vim_exec_op_motion(pend, ch, count=cnt, has_count=has_c)
+                    return "break"
+                self._vim_consume_count()
+                self._update_vim_bar()
                 return "break"
 
-        # Motions
+        # Leading numeric count prefix (1-9, or 0 when count already started)
+        if ch.isdigit() and (ch != "0" or self._vim_count):
+            if len(self._vim_count) < 4:
+                self._vim_count += ch
+            self._update_vim_bar()
+            return "break"
+
+        # Motions & prefixes
         if ch == ":":
             self._vim_open_cmdline()
             return "break"
-        if ch in ("h", "j", "k", "l", "w", "b", "e", "0", "^", "$", "G"):
-            return self._vim_move_cursor(ch)
-        if ch in ("g", "f", "t", "F", "T", "d", "c", "y", "r"):
+        if ch in basic_motions:
+            cnt, has_c = self._vim_consume_count()
+            return self._vim_move_cursor(ch, count=cnt, has_count=has_c)
+        if ch in ("g", "f", "t", "F", "T", "d", "c", "y", "r", ">", "<"):
             self._vim_pending = ch
             self._update_vim_bar()
             return "break"
+
+        cnt, has_c = self._vim_consume_count()
 
         # Enter Insert mode
         if ch == "i":
@@ -8240,58 +8882,78 @@ class OllamaGUI(Window):
             return "break"
         if ch == "s":
             idx = t.index("insert")
-            if t.compare(idx, "<", f"{idx} lineend"):
-                self._vim_apply_operator("c", idx, f"{idx}+1c")
+            line_no, col_no = (int(x) for x in idx.split("."))
+            line_len = len(t.get(f"{line_no}.0", f"{line_no}.end"))
+            if col_no < line_len:
+                self._vim_apply_operator("c", idx, f"{line_no}.{min(line_len, col_no + cnt)}")
             else:
                 self._set_vim_mode("insert")
             return "break"
         if ch == "S":
-            idx = t.index("insert")
-            self._vim_apply_operator("c", f"{idx} linestart", f"{idx} lineend", linewise=True)
+            self._vim_exec_line_op("c", cnt)
             return "break"
 
-        # Single-key Normal edits
+        # Single-key Normal edits (all count-aware)
         if ch == "x":
             idx = t.index("insert")
-            if t.compare(idx, "<", f"{idx} lineend"):
-                self._vim_apply_operator("d", idx, f"{idx}+1c")
+            line_no, col_no = (int(x) for x in idx.split("."))
+            line_len = len(t.get(f"{line_no}.0", f"{line_no}.end"))
+            if col_no < line_len:
+                self._vim_last_edit = {"kind": "x", "count": cnt}
+                self._vim_apply_operator("d", idx, f"{line_no}.{min(line_len, col_no + cnt)}")
             return "break"
         if ch == "X":
             idx = t.index("insert")
-            if t.compare(idx, ">", f"{idx} linestart"):
-                self._vim_apply_operator("d", f"{idx}-1c", idx)
+            line_no, col_no = (int(x) for x in idx.split("."))
+            if col_no > 0:
+                self._vim_last_edit = {"kind": "X", "count": cnt}
+                self._vim_apply_operator("d", f"{line_no}.{max(0, col_no - cnt)}", idx)
             return "break"
         if ch == "D":
             idx = t.index("insert")
-            self._vim_apply_operator("d", idx, f"{idx} lineend")
+            cur_l = int(idx.split(".")[0])
+            end_l = int(t.index("end-1c").split(".")[0])
+            tgt_l = min(end_l, cur_l + cnt - 1)
+            self._vim_last_edit = {"kind": "D", "count": cnt}
+            self._vim_apply_operator("d", idx, f"{tgt_l}.end")
             return "break"
         if ch == "C":
             idx = t.index("insert")
-            self._vim_apply_operator("c", idx, f"{idx} lineend")
+            cur_l = int(idx.split(".")[0])
+            end_l = int(t.index("end-1c").split(".")[0])
+            tgt_l = min(end_l, cur_l + cnt - 1)
+            self._vim_apply_operator("c", idx, f"{tgt_l}.end")
             return "break"
         if ch == "Y":
-            idx = t.index("insert")
-            self._vim_apply_operator("y", f"{idx} linestart", f"{idx} lineend", linewise=True)
+            self._vim_exec_line_op("y", cnt, record=False)
+            return "break"
+        if ch == "~":
+            self._vim_toggle_case(cnt)
             return "break"
         if ch == "J":
-            le = t.index("insert lineend")
-            if t.compare(f"{le}+1c", "<", "end"):
-                t.edit_separator()
-                t.delete(le, f"{le}+1c")
-                t.insert(le, " ")
-                t.edit_separator()
-                self._schedule_spellcheck()
+            self._vim_join_lines(cnt)
             return "break"
         if ch == "p":
-            self._vim_paste(after=True)
+            self._vim_last_edit = {"kind": "paste", "after": True, "count": cnt}
+            self._vim_paste(after=True, count=cnt)
             return "break"
         if ch == "P":
-            self._vim_paste(after=False)
+            self._vim_last_edit = {"kind": "paste", "after": False, "count": cnt}
+            self._vim_paste(after=False, count=cnt)
+            return "break"
+        if ch == ".":
+            self._vim_replay_last_edit(override_count=(cnt if has_c else None))
             return "break"
         if ch == "u":
-            return self._on_prompt_undo()
+            for _ in range(cnt):
+                self._on_prompt_undo()
+            self._update_vim_bar()
+            return "break"
         if ch == "U":
-            return self._on_prompt_redo()
+            for _ in range(cnt):
+                self._on_prompt_redo()
+            self._update_vim_bar()
+            return "break"
         if ch == "v":
             self._set_vim_mode("visual")
             return "break"
@@ -8299,6 +8961,7 @@ class OllamaGUI(Window):
             self._set_vim_mode("visual_line")
             return "break"
         # Swallow any other bare key in Normal mode so stray characters never insert
+        self._update_vim_bar()
         return "break"
 
     def _toggle_thinking_shortcut(self) -> str:
@@ -16182,7 +16845,8 @@ class OllamaGUI(Window):
                     ("Tab / → (or Ctrl+Space)", "Accept Fish ghost / history hint; Ctrl+Space menu"),
                     ("Right-click (in Prompt)", "Spell suggestions, dictionary & edit menu"),
                     ("Prompt rail ( /  /  / )", "Toggle Vim (/vim), Spell (/spell), History, Cursor blink"),
-                    ("Vim Normal / Visual", "hjkl w/b/e 0/^/$ gg/G f/t i/a/o dd/yy/p diw/ciw v/V"),
+                    ("Vim motions & counts", "[N] hjkl w/W/b/B/e/E ge/gE 0/^/$/_ {/} % f/t/F/T ;/, gg/G"),
+                    ("Vim edits & text objs", "[N]dd/yy/cc/>>/<< d2w cW ~ J . iw/aW i\"/i(/i[/i{/ip v/V/o"),
                     ("Vim : commands", ":w/:wq :q/:clear :s/a/b/g :%s/a/b/g :<ln> :render"),
                 ],
             ),
