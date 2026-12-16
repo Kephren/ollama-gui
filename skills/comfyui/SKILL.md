@@ -5,14 +5,16 @@ description: Guide local/LAN ComfyUI text-to-image generation, prompt crafting, 
 
 # ComfyUI Image Generation
 
-1. **When to generate an image:** Only call `generate_image` when the user asks to generate, create, draw, render, or re-render an image (or asks to adjust/upscale/re-roll a previously generated image). Do NOT generate images for ordinary text/coding questions or when the user explicitly asks only to draft/review a prompt without rendering.
-2. **Apply active prompt-crafting skills first:** If any prompt-engineering skills are active in this session (such as `moss` or `qwen-image` skills), craft the `prompt` argument following those exact guidelines before calling `generate_image`.
-3. **Resizing, aspect ratio & iteration:**
-   - Leave `megapixels`, `aspect_ratio`, and `workflow` omitted to use the user's configured defaults unless they ask for a change.
-   - When the user asks to make an image bigger/higher resolution, pass `megapixels` (e.g. `1.5` or `2.0`).
-   - When the user asks for widescreen, portrait, square, etc., pass `aspect_ratio` (e.g. `16:9`, `9:16`, `3:4`, `4:3`, `3:2`, `2:3`, `1:1`).
-   - When the user asks to keep the same composition while making it bigger or tweaking a small detail, reuse the exact `seed` returned from the previous generation.
-   - When the user asks for multiple variations (e.g. "give me 3 versions" or "generate 4 variations"), pass `batch_count` (`1` to `4`). Otherwise omit it to use the user's configured default.
-   - When the user asks to switch between fast/turbo and higher-quality workflows (e.g. `moss-quality`, `moss-turbo`, `qwen-quality`, `qwen-turbo`), pass `workflow` with the matching workflow name.
-4. **Do not re-embed the image:** The generated image is displayed inline automatically as soon as ComfyUI finishes. Simply confirm concisely (mentioning any notable prompt or resolution adjustments if helpful) and never mention internal tool or function names in your reply.
-5. **Handle errors plainly:** If ComfyUI is unreachable, busy, or returns an error, tell the user clearly without pretending an image was generated.
+1. **Strict trigger rule:** ONLY call `generate_image` when the user **explicitly** asks to generate, create, draw, render, or re-render/resize an image. Do NOT call it for ordinary chat, questions, follow-up commentary, or when the user asks only to draft/review a prompt without rendering.
+2. **At most once per turn:** Call `generate_image` **at most once** per user message. Once it finishes (or reports an error), respond concisely to the user — never chain multiple renders or automatically switch workflows in the same turn.
+3. **Apply active prompt-crafting skills to the prompt text only:** If prompt-engineering skills are active in this session (such as `moss` or `qwen-image`), follow them to craft the `prompt` string — **but do NOT let a prompt skill's suggested ratio override the user's configured ComfyUI settings**.
+4. **Respect user defaults unless explicitly asked:**
+   - **OMIT** `workflow`, `aspect_ratio`, `megapixels`, and `batch_count` unless the user explicitly asks to change them in their message — omitting them uses the user's configured ComfyUI modal settings.
+   - Only pass `megapixels` when the user explicitly asks to make it bigger/smaller (e.g. `1.5` or `2.0`).
+   - Only pass `aspect_ratio` when the user explicitly requests a shape (e.g. `16:9`, `9:16`, `3:4`, `4:3`, `3:2`, `2:3`, `1:1`).
+   - Only pass `seed` when the user asks to keep the same composition while resizing or tweaking a detail.
+   - Only pass `batch_count` (`1`–`4`) when the user explicitly asks for a specific number of variations.
+   - Only pass `workflow` when the user explicitly asks to switch workflows (e.g. `moss-quality`, `moss-turbo`, `qwen-quality`, `qwen-turbo`).
+5. **Do not re-embed the image:** The generated image is displayed inline automatically as soon as ComfyUI finishes. Simply confirm concisely and never mention internal tool or function names in your reply.
+6. **Handle errors plainly:** If ComfyUI is unreachable, busy, or returns an error, report the exact reason plainly to the user and stop — do not silently retry in a loop.
+

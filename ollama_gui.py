@@ -84,12 +84,12 @@ MAX_COMFY_THUMB_PX = 1200
 COMFY_THUMB_PRESETS: tuple[str, ...] = ("224", "320", "400", "512", "640", "768")
 COMFY_DEFAULT_ASPECT_RATIOS: tuple[str, ...] = (
     "1:1 (Square)",
-    "16:9 (Widescreen)",
-    "9:16 (Vertical)",
+    "2:3 (Portrait Photo)",
+    "3:2 (Photo)",
+    "3:4 (Portrait Standard)",
     "4:3 (Standard)",
-    "3:4 (Portrait)",
-    "3:2 (Classic)",
-    "2:3 (Portrait)",
+    "9:16 (Portrait Widescreen)",
+    "16:9 (Widescreen)",
     "21:9 (Ultrawide)",
 )
 COMFY_DEFAULT_SAMPLERS: tuple[str, ...] = (
@@ -1134,19 +1134,39 @@ def _resolve_comfy_workflow_path(name_or_file: str) -> Path | None:
     return None
 
 
-def _build_comfy_tool_schema(available_workflows: list[str], default_workflow: str) -> dict[str, object]:
+def _extract_comfy_combo_options(spec: object) -> list[str]:
+    """Extract dropdown choices from either ComfyUI V1 [[...], {...}] or V3 ['COMBO', {'options': [...]}]."""
+    if not isinstance(spec, list) or not spec:
+        return []
+    first = spec[0]
+    if isinstance(first, list) and first:
+        return [str(x) for x in first]
+    if first == "COMBO" and len(spec) >= 2 and isinstance(spec[1], dict):
+        opts = spec[1].get("options")
+        if isinstance(opts, list) and opts:
+            return [str(x) for x in opts]
+    return []
+
+
+def _build_comfy_tool_schema(
+    available_workflows: list[str],
+    default_workflow: str,
+    valid_aspect_ratios: list[str] | tuple[str, ...] = COMFY_DEFAULT_ASPECT_RATIOS,
+) -> dict[str, object]:
     wf_list = ", ".join(available_workflows) if available_workflows else "configured default"
     wf_desc = (
-        f"Optional workflow preset name to use (default: '{default_workflow or (available_workflows[0] if available_workflows else '')}'). "
-        f"Available: {wf_list}."
+        f"ONLY set if the user explicitly asked to switch workflows (default: '{default_workflow or (available_workflows[0] if available_workflows else '')}'). "
+        f"Otherwise OMIT. Available: {wf_list}."
     )
+    ar_list = ", ".join(valid_aspect_ratios) if valid_aspect_ratios else "1:1 (Square)"
     return {
         "type": "function",
         "function": {
             "name": "generate_image",
             "description": (
-                "Generate an image on the user's private ComfyUI server using a text-to-image workflow. "
-                "Use ONLY when the user asks to generate, create, draw, render, or re-render/resize an image."
+                "Generate an image on the user's private ComfyUI server using their configured workflow. "
+                "Call AT MOST ONCE per turn, and ONLY when the user explicitly asks to generate, create, draw, render, or resize an image. "
+                "Do NOT call for general chat, questions, or follow-ups unless image generation is explicitly requested."
             ),
             "parameters": {
                 "type": "object",
@@ -1161,11 +1181,14 @@ def _build_comfy_tool_schema(available_workflows: list[str], default_workflow: s
                     },
                     "megapixels": {
                         "type": "number",
-                        "description": "Optional output size in megapixels (e.g. 1.0, 1.5, 2.0). Omit to use configured default.",
+                        "description": "ONLY set if the user explicitly asked for a specific size/megapixels (e.g. 1.5, 2.0). Otherwise OMIT.",
                     },
                     "aspect_ratio": {
                         "type": "string",
-                        "description": "Optional aspect ratio such as '1:1', '16:9', '9:16', '3:4', '4:3', '3:2', '2:3', '21:9'. Omit for default.",
+                        "description": (
+                            "ONLY set if the user explicitly requested a specific aspect ratio. Otherwise OMIT to keep their configured setting. "
+                            f"Valid options: {ar_list}."
+                        ),
                     },
                     "workflow": {
                         "type": "string",
@@ -1177,7 +1200,7 @@ def _build_comfy_tool_schema(available_workflows: list[str], default_workflow: s
                     },
                     "batch_count": {
                         "type": "integer",
-                        "description": "Optional number of sequential variations to generate (1 to 4). Omit to use configured default.",
+                        "description": "ONLY set if the user explicitly asked for a specific number of variations (1 to 4). Otherwise OMIT.",
                     },
                 },
                 "required": ["prompt"],
@@ -1329,10 +1352,16 @@ def _inspect_comfy_workflow(workflow: dict[str, object]) -> dict[str, object]:
     return info
 
 
-def _resolve_aspect_ratio_choice(requested: str, valid_choices: list[str] | tuple[str, ...]) -> str:
+def _resolve_aspect_ratio_choice(
+    requested: str,
+    valid_choices: list[str] | tuple[str, ...],
+    fallback: str | None = None,
+) -> str:
+    choices = list(valid_choices) if valid_choices else list(COMFY_DEFAULT_ASPECT_RATIOS)
+    default_choice = fallback if (fallback and fallback in choices) else choices[0]
     req = requested.strip()
     if not req:
-        return valid_choices[0] if valid_choices else "1:1 (Square)"
+        return default_choice
     low = req.lower()
     aliases = {
         "square": "1:1",
@@ -1344,24 +1373,43 @@ def _resolve_aspect_ratio_choice(requested: str, valid_choices: list[str] | tupl
         "portrait": "3:4",
         "standard": "4:3",
         "classic": "3:2",
+        "photo": "3:2",
         "ultrawide": "21:9",
         "cinema": "21:9",
     }
     norm = aliases.get(low, low)
-    for choice in valid_choices:
+    for choice in choices:
         if choice.lower() == low:
             return choice
-    # Ratio token match (e.g. "16:9" matches "16:9 (Widescreen)")
-    m_ratio = re.search(r"(\d+)\s*[:x/]\s*(\d+)", norm)
+    # Exact W:H ratio token match (e.g. "3:2" -> "3:2 (Photo)")
+    m_ratio = re.search(r"(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)", norm)
     if m_ratio:
+        rw = float(m_ratio.group(1))
+        rh = float(m_ratio.group(2))
         ratio_tok = f"{m_ratio.group(1)}:{m_ratio.group(2)}"
-        for choice in valid_choices:
+        for choice in choices:
             if choice.lower().startswith(ratio_tok) or f" {ratio_tok}" in choice.lower():
                 return choice
-    for choice in valid_choices:
+        # Snap arbitrary ratios (like 4:5 or 16:10) to the closest valid option so ComfyUI never rejects it!
+        if rw > 0 and rh > 0:
+            target_r = rw / rh
+            best_choice: str | None = None
+            best_dist = float("inf")
+            for choice in choices:
+                cm = re.search(r"(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)", choice)
+                if cm:
+                    cw, ch = float(cm.group(1)), float(cm.group(2))
+                    if cw > 0 and ch > 0:
+                        dist = abs(math.log(target_r / (cw / ch)))
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_choice = choice
+            if best_choice is not None:
+                return best_choice
+    for choice in choices:
         if norm in choice.lower():
             return choice
-    return req
+    return default_choice
 
 
 def _compute_dims_from_mp_and_ar(mp: float, aspect_ratio: str, multiple: int = 32) -> tuple[int, int]:
@@ -1422,7 +1470,11 @@ def _prepare_comfy_workflow(
     if megapixels is not None:
         used_mp = round(max(0.25, min(cap, float(megapixels))), 2)
     if aspect_ratio is not None and str(aspect_ratio).strip():
-        used_ar = _resolve_aspect_ratio_choice(str(aspect_ratio), valid_aspect_ratios)
+        used_ar = _resolve_aspect_ratio_choice(
+            str(aspect_ratio),
+            valid_aspect_ratios,
+            fallback=str(defaults.get("aspect_ratio") or "") or None,
+        )
 
     res_id = info.get("resolution_id")
     lat_id = info.get("latent_id")
@@ -1510,34 +1562,64 @@ def _comfy_fetch_server_info(base_url: str) -> dict[str, object]:
         "schedulers": list(COMFY_DEFAULT_SCHEDULERS),
     }
 
-    # Optional: live ResolutionSelector aspect_ratio dropdown list
+    # Optional: live ResolutionSelector aspect_ratio dropdown list (supports V1 & V3 COMBO schemas)
     try:
         r_req = request.Request(f"{base}/object_info/ResolutionSelector", headers={"Accept": "application/json"})
         with request.urlopen(r_req, timeout=5) as resp:
             oinfo = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
         req_in = ((oinfo.get("ResolutionSelector") or {}).get("input") or {}).get("required") or {}
-        ar_spec = req_in.get("aspect_ratio")
-        if isinstance(ar_spec, list) and ar_spec and isinstance(ar_spec[0], list) and ar_spec[0]:
-            out["aspect_ratios"] = [str(x) for x in ar_spec[0]]
+        ar_opts = _extract_comfy_combo_options(req_in.get("aspect_ratio"))
+        if ar_opts:
+            out["aspect_ratios"] = ar_opts
     except Exception:
         pass
 
-    # Optional: live KSampler samplers & schedulers
+    # Optional: live KSampler samplers & schedulers (supports V1 & V3 COMBO schemas)
     try:
         k_req = request.Request(f"{base}/object_info/KSampler", headers={"Accept": "application/json"})
         with request.urlopen(k_req, timeout=5) as resp:
             kinfo = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
         k_in = ((kinfo.get("KSampler") or {}).get("input") or {}).get("required") or {}
-        s_spec = k_in.get("sampler_name")
-        if isinstance(s_spec, list) and s_spec and isinstance(s_spec[0], list) and s_spec[0]:
-            out["samplers"] = [str(x) for x in s_spec[0]]
-        sc_spec = k_in.get("scheduler")
-        if isinstance(sc_spec, list) and sc_spec and isinstance(sc_spec[0], list) and sc_spec[0]:
-            out["schedulers"] = [str(x) for x in sc_spec[0]]
+        s_opts = _extract_comfy_combo_options(k_in.get("sampler_name"))
+        if s_opts:
+            out["samplers"] = s_opts
+        sc_opts = _extract_comfy_combo_options(k_in.get("scheduler"))
+        if sc_opts:
+            out["schedulers"] = sc_opts
     except Exception:
         pass
 
     return out
+
+
+def _format_comfy_error_payload(raw_body: str) -> str:
+    """Turn ComfyUI's JSON validation error into a concise human-readable reason."""
+    try:
+        obj = json.loads(raw_body)
+    except Exception:
+        return raw_body.strip()[:180]
+    if not isinstance(obj, dict):
+        return raw_body.strip()[:180]
+    parts: list[str] = []
+    node_errs = obj.get("node_errors")
+    if isinstance(node_errs, dict):
+        for nid, nobj in node_errs.items():
+            if not isinstance(nobj, dict):
+                continue
+            ct = nobj.get("class_type") or f"node {nid}"
+            for e in (nobj.get("errors") or []):
+                if isinstance(e, dict):
+                    msg = str(e.get("message") or "").strip()
+                    det = str(e.get("details") or "").strip()
+                    parts.append(f"{ct}: {msg}" + (f" ({det})" if det else ""))
+    if parts:
+        return "; ".join(parts)[:240]
+    err = obj.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or "").strip()
+        det = str(err.get("details") or "").strip()
+        return (msg + (f": {det}" if det else ""))[:240]
+    return str(err or raw_body)[:200]
 
 
 def _comfy_interrupt(base_url: str) -> None:
@@ -1571,14 +1653,15 @@ def _comfy_run_workflow(
     except error.HTTPError as exc:
         err_body = ""
         try:
-            err_body = exc.read(4096).decode("utf-8", errors="replace")
+            err_body = exc.read(16384).decode("utf-8", errors="replace")
         except Exception:
             pass
-        raise RuntimeError(f"ComfyUI rejected workflow (HTTP {exc.code}): {err_body[:180]}") from exc
+        reason = _format_comfy_error_payload(err_body)
+        raise RuntimeError(f"ComfyUI rejected workflow (HTTP {exc.code}): {reason}") from exc
 
     if isinstance(res, dict) and (res.get("error") or res.get("node_errors")):
-        err_detail = res.get("error") or res.get("node_errors")
-        raise RuntimeError(f"ComfyUI workflow error: {str(err_detail)[:180]}")
+        reason = _format_comfy_error_payload(json.dumps(res))
+        raise RuntimeError(f"ComfyUI workflow error: {reason}")
 
     prompt_id = str((res or {}).get("prompt_id") or "").strip()
     if not prompt_id:
@@ -2717,6 +2800,7 @@ class OllamaGUI(Window):
         self._comfy_live_aspect_ratios: list[str] = list(COMFY_DEFAULT_ASPECT_RATIOS)
         self._comfy_live_samplers: list[str] = list(COMFY_DEFAULT_SAMPLERS)
         self._comfy_live_schedulers: list[str] = list(COMFY_DEFAULT_SCHEDULERS)
+        self._comfy_probed_urls: set[str] = set()
         self.session_models: dict[str, str] = {}
         self.session_apis: dict[str, str] = {}
         self.session_model_settings: dict[str, dict[str, dict[str, object]]] = {}
@@ -5846,6 +5930,23 @@ class OllamaGUI(Window):
                 return "Error: empty image prompt.", ""
             cfg = _sanitize_comfy_settings(comfy_cfg or {})
             base_url = str(cfg.get("url") or self._comfy_default_url or DEFAULT_COMFY_URL).strip().rstrip("/")
+            # Ensure live ResolutionSelector aspect ratios are loaded once per server URL
+            probed = getattr(self, "_comfy_probed_urls", None)
+            if isinstance(probed, set) and base_url and base_url not in probed:
+                probed.add(base_url)
+                try:
+                    sinfo = _comfy_fetch_server_info(base_url)
+                    ars = sinfo.get("aspect_ratios")
+                    if isinstance(ars, list) and ars:
+                        self._comfy_live_aspect_ratios = list(ars)
+                    samps = sinfo.get("samplers")
+                    if isinstance(samps, list) and samps:
+                        self._comfy_live_samplers = list(samps)
+                    scheds = sinfo.get("schedulers")
+                    if isinstance(scheds, list) and scheds:
+                        self._comfy_live_schedulers = list(scheds)
+                except Exception:
+                    pass
             req_wf = str(args.get("workflow") or cfg.get("workflow") or "").strip()
             wf_path = _resolve_comfy_workflow_path(req_wf)
             if wf_path is None:
@@ -6294,7 +6395,13 @@ class OllamaGUI(Window):
         comfy_wf_names = [p.stem for p in _discover_comfy_workflows()] if use_comfy_tool else []
         comfy_default_wf = Path(str((comfy_cfg or {}).get("workflow") or "")).stem if comfy_cfg else ""
         if use_comfy_tool:
-            active_tool_schemas.append(_build_comfy_tool_schema(comfy_wf_names, comfy_default_wf))
+            active_tool_schemas.append(
+                _build_comfy_tool_schema(
+                    comfy_wf_names,
+                    comfy_default_wf,
+                    self._comfy_live_aspect_ratios or COMFY_DEFAULT_ASPECT_RATIOS,
+                )
+            )
 
         messages: list[dict[str, object]] = []
         sys_parts: list[str] = []
@@ -6317,10 +6424,12 @@ class OllamaGUI(Window):
         if use_comfy_tool:
             wf_summary = ", ".join(comfy_wf_names) if comfy_wf_names else (comfy_default_wf or "default")
             sys_parts.append(
-                f"[ComfyUI image generation enabled — default workflow: {comfy_default_wf or (comfy_wf_names[0] if comfy_wf_names else 'default')}; "
+                f"[ComfyUI image generation enabled — user's configured default workflow: {comfy_default_wf or (comfy_wf_names[0] if comfy_wf_names else 'default')}; "
                 f"available workflows: {wf_summary}]\n"
-                "You can call `generate_image` when the user asks to generate, create, draw, render, or resize an image. "
-                "Follow any active prompt-crafting and comfyui skill instructions above, and never mention internal tool names in your reply."
+                "ONLY call `generate_image` when the user explicitly asks to generate, create, draw, render, or resize an image — "
+                "NEVER call it for ordinary conversation or questions. Call it AT MOST ONCE per turn, and OMIT `workflow`, `aspect_ratio`, "
+                "`megapixels`, and `batch_count` unless the user explicitly asked to change them (even if a prompt-crafting skill suggests a ratio). "
+                "Never mention internal tool names in your reply."
             )
         elif comfy_enabled and not model_supports_tools:
             self._send_to_queue("status", f"{model} does not support tool calling — ComfyUI tool unavailable")
@@ -6507,6 +6616,7 @@ class OllamaGUI(Window):
                             "tool_calls": round_tool_calls,
                         }
                     )
+                    comfy_invoked_this_turn = False
                     for tc in round_tool_calls:
                         if self._cancel_event.is_set():
                             stopped_reason = "cancelled"
@@ -6514,6 +6624,27 @@ class OllamaGUI(Window):
                         fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                         fn_name = str(fn_obj.get("name") or "")
                         fn_args = fn_obj.get("arguments")
+                        norm_tc = fn_name.strip().lower().replace("-", "_")
+                        is_comfy_tc = norm_tc in (
+                            "generate_image",
+                            "comfy_generate",
+                            "comfyui_generate",
+                            "create_image",
+                            "render_image",
+                            "text_to_image",
+                            "txt2img",
+                        )
+                        if is_comfy_tc and comfy_invoked_this_turn:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_name": fn_name,
+                                    "content": "Skipped duplicate generate_image call in the same turn — image already handled above.",
+                                }
+                            )
+                            continue
+                        if is_comfy_tc:
+                            comfy_invoked_this_turn = True
                         tool_text, callout = self._execute_web_tool_call(
                             fn_name,
                             fn_args,
@@ -6531,6 +6662,13 @@ class OllamaGUI(Window):
                                 "content": tool_text,
                             }
                         )
+                    if comfy_invoked_this_turn:
+                        # Remove generate_image for subsequent rounds in this turn so the model confirms cleanly instead of looping renders
+                        active_tool_schemas = [
+                            sch
+                            for sch in active_tool_schemas
+                            if (sch.get("function") or {}).get("name") != "generate_image"  # type: ignore[union-attr]
+                        ]
                     if stopped_reason is not None:
                         break
                     self._send_to_queue("status", f"\uf0ac  Synthesizing answer with {model}...")
@@ -10002,6 +10140,7 @@ class OllamaGUI(Window):
                         self._comfy_live_samplers = list(samps)
                     if isinstance(scheds, list) and scheds:
                         self._comfy_live_schedulers = list(scheds)
+                    self._comfy_probed_urls.add(target)
                     if win.winfo_exists():
                         ar_dd.set_values([AUTO_SYMBOL, *self._comfy_live_aspect_ratios])
                         sampler_dd.set_values([AUTO_SYMBOL, *self._comfy_live_samplers])
