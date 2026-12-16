@@ -4002,6 +4002,7 @@ class OllamaGUI(Window):
         self._vim_op_count: str = ""
         self._vim_last_find: tuple[str, str] | None = None
         self._vim_last_edit: dict[str, object] | None = None
+        self._vim_help_win: tk.Toplevel | None = None
         self._vim_visual_anchor: str = "1.0"
         self._vim_linewise: bool = False
         self._session_drafts: dict[str, str] = {}
@@ -5447,6 +5448,21 @@ class OllamaGUI(Window):
         self.vim_cmd_entry.bind("<KP_Enter>", self._on_vim_cmd_submit)
         self.vim_cmd_entry.bind("<Escape>", self._on_vim_cmd_cancel)
         self.vim_cmd_entry.bind("<FocusOut>", lambda _e: self._vim_close_cmdline(refocus=False))
+        self.vim_help_btn = tk.Label(
+            self.vim_bar,
+            text="\uf059",
+            bg=self._computed_colors["code_bg"],
+            fg=self._theme["muted"],
+            font=vim_font,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+        )
+        self.vim_help_btn.pack(side="right", pady=1)
+        self.vim_help_btn.bind("<ButtonRelease-1>", lambda _e: self._open_vim_help_dialog())
+        self.vim_help_btn.bind("<Enter>", lambda _e: self.vim_help_btn.configure(fg=self._theme["accent"]))
+        self.vim_help_btn.bind("<Leave>", lambda _e: self.vim_help_btn.configure(fg=self._theme["muted"]))
+        self._attach_tooltip(self.vim_help_btn, "Prompt Vim Help (? in Normal mode or :help)")
         self.vim_pos_label = tk.Label(
             self.vim_bar,
             text="Ln 1, Col 1",
@@ -6301,9 +6317,9 @@ class OllamaGUI(Window):
 
     def _vim_rail_tooltip(self) -> str:
         if not self.vim_mode_var.get():
-            return "Vim mode: OFF — click or type /vim to enable (Esc=Normal, i=Insert)"
+            return "Vim mode: OFF — click or type /vim to enable (Esc=Normal, i=Insert, ?=Help)"
         mode_lbl = self._vim_mode.upper().replace("_", " ")
-        return f"Vim mode: {mode_lbl} (Esc=Normal, i=Insert, U/Ctrl+Shift+Z=Redo, Ctrl+R=History) — click or /vim to disable"
+        return f"Vim mode: {mode_lbl} (Esc=Normal, i=Insert, ?/:help=Vim Help, U=Redo) — click or /vim to disable"
 
     def _spell_rail_tooltip(self) -> str:
         if not self._spell_checker.available:
@@ -6415,6 +6431,8 @@ class OllamaGUI(Window):
                 font=vim_font,
             )
             self.vim_pos_label.configure(bg=code_bg, fg=muted, font=vim_font)
+            if hasattr(self, "vim_help_btn"):
+                self.vim_help_btn.configure(bg=code_bg, fg=muted, font=vim_font)
             self._last_vim_bar_mode = ""
             self._last_vim_bar_msg = "\x00"
             self._last_vim_bar_pos = "\x00"
@@ -7758,6 +7776,13 @@ class OllamaGUI(Window):
             self._update_vim_bar()
             return
 
+        # Vim Help reference: :help, :h
+        if low in ("help", "h"):
+            self._vim_msg = ""
+            self._update_vim_bar()
+            self._open_vim_help_dialog()
+            return
+
         # Clear selection / transient message
         if low in ("noh", "nohl", "nohlsearch"):
             t.tag_remove("sel", "1.0", "end")
@@ -8836,6 +8861,10 @@ class OllamaGUI(Window):
         # Motions & prefixes
         if ch == ":":
             self._vim_open_cmdline()
+            return "break"
+        if ch == "?":
+            self._vim_consume_count()
+            self._open_vim_help_dialog()
             return "break"
         if ch in basic_motions:
             cnt, has_c = self._vim_consume_count()
@@ -16845,9 +16874,7 @@ class OllamaGUI(Window):
                     ("Tab / → (or Ctrl+Space)", "Accept Fish ghost / history hint; Ctrl+Space menu"),
                     ("Right-click (in Prompt)", "Spell suggestions, dictionary & edit menu"),
                     ("Prompt rail ( /  /  / )", "Toggle Vim (/vim), Spell (/spell), History, Cursor blink"),
-                    ("Vim motions & counts", "[N] hjkl w/W/b/B/e/E ge/gE 0/^/$/_ {/} % f/t/F/T ;/, gg/G"),
-                    ("Vim edits & text objs", "[N]dd/yy/cc/>>/<< d2w cW ~ J . iw/aW i\"/i(/i[/i{/ip v/V/o"),
-                    ("Vim : commands", ":w/:wq :q/:clear :s/a/b/g :%s/a/b/g :<ln> :render"),
+                    ("Vim Help (? or :help)", "Open dedicated Prompt Vim reference sheet"),
                 ],
             ),
         ]
@@ -16903,6 +16930,12 @@ class OllamaGUI(Window):
             style="Secondary.TButton",
         )
         close_btn.pack(side="left")
+        ttk.Button(
+            footer,
+            text="\ue62b  Vim Help",
+            command=lambda: (_close(), self._open_vim_help_dialog()),
+            style="TButton",
+        ).pack(side="left", padx=(8, 0))
         tk.Label(
             footer,
             text="Double-click the horizontal sash to reset Prompt height to 6 lines",
@@ -16919,6 +16952,236 @@ class OllamaGUI(Window):
         px = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_reqwidth()) // 2)
         py = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_reqheight()) // 2)
         win.geometry(f"+{px}+{py}")
+        close_btn.focus_set()
+        win.after_idle(close_btn.focus_set)
+
+    def _open_vim_help_dialog(self) -> None:
+        """Open a dedicated themed reference modal for Prompt Vim mode (? in Normal, :help, or Ctrl+/ button)."""
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
+        if self._vim_help_win is not None:
+            try:
+                if self._vim_help_win.winfo_exists():
+                    self._vim_help_win.destroy()
+                    self._vim_help_win = None
+                    return
+            except Exception:
+                self._vim_help_win = None
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        border = self._computed_colors["border_subtle"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+        key_font = ("monospace", small_sz, "bold")
+
+        win = tk.Toplevel(self)
+        self._vim_help_win = win
+        win.title("Prompt Vim Reference")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        def _close() -> None:
+            self._vim_help_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            try:
+                self.prompt_text.focus_set()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+
+        hdr = tk.Frame(win, bg=bg)
+        hdr.pack(fill="x", padx=18, pady=(14, 8))
+        tk.Label(
+            hdr,
+            text="\ue62b",
+            bg=bg,
+            fg=accent,
+            font=("monospace", ui_sz + 8, "bold"),
+        ).pack(side="left", padx=(0, 10))
+        hdr_text = tk.Frame(hdr, bg=bg)
+        hdr_text.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            hdr_text,
+            text="Prompt Vim Mode Reference",
+            bg=bg,
+            fg=accent,
+            font=("sans-serif", ui_sz + 2, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            hdr_text,
+            text="Toggle via rail icon (\ue62b) or /vim  •  Open anytime with ? in Normal mode or :help",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", small_sz),
+        ).pack(anchor="w", pady=(2, 0))
+
+        sections_left = [
+            (
+                "Modes & Entry",
+                [
+                    ("Esc", "Return to Normal mode (or cancel pending count/op)"),
+                    ("i / a", "Insert before / append after cursor"),
+                    ("I / A", "Insert at first non-blank / append at end of line"),
+                    ("o / O", "Open new line below / above and enter Insert"),
+                    ("s / S", "Substitute char(s) / change whole line(s)"),
+                    ("v / V", "Visual (character) / Visual Line selection"),
+                    (":", "Open Vim Ex command bar inside Prompt"),
+                    ("?  or  :help", "Toggle this Prompt Vim reference"),
+                ],
+            ),
+            (
+                "Motions & Jumping  (all support [N] count)",
+                [
+                    ("h / j / k / l", "Left / down / up / right (arrows also work)"),
+                    ("w / b / e", "Next word / prev word / end of word"),
+                    ("W / B / E", "Next / prev / end of WORD (skips punctuation & URLs)"),
+                    ("ge / gE", "Backward to end of previous word / WORD"),
+                    ("0 / ^ / $", "Line start / first non-blank / line end"),
+                    ("_ / + / -", "First non-blank (current / next / prev line)"),
+                    ("gg / G", "Top / bottom of prompt  (5gg or 5G → jump to line 5)"),
+                    ("{ / }", "Jump backward / forward by paragraph"),
+                    ("%", "Jump to matching bracket  ( )  [ ]  { }"),
+                    ("f / t / F / T + ch", "Find / till char forward or backward on line"),
+                    ("; / ,", "Repeat last f/t/F/T forward / in reverse"),
+                ],
+            ),
+            (
+                "Counts, Repeat & Undo",
+                [
+                    ("[N]<cmd>", "Repeat motion or edit N times (2dd, 5j, 2W, 3x, 2p)"),
+                    ("<op>[N]<mot>", "Operator + count + motion (d2w, d2W, c2B, 2d2w)"),
+                    (".  /  [N].", "Dot-repeat last edit (optionally with new count N)"),
+                    ("u / U", "Undo / Redo (also Ctrl+Z / Ctrl+Shift+Z)"),
+                ],
+            ),
+        ]
+        sections_right = [
+            (
+                "Operators & Edits  (clipboard-synced)",
+                [
+                    ("dd / yy / cc", "Delete / yank / change line (2dd = 2 lines, 3yy = 3)"),
+                    ("D / C / Y", "Delete / change to line end; yank full line(s)"),
+                    ("d / c / y + mot", "Operate over motion (dw, dW, cw, cW, df,, d%, dG, d})"),
+                    ("x / X", "Delete char under / left of cursor (3x = 3 chars)"),
+                    ("r<ch>", "Replace char(s) under cursor (3r- = ---)"),
+                    ("~", "Toggle case of char(s) (5~ = 5 chars)"),
+                    (">> / <<", "Indent / dedent line(s) by 2 spaces (2>> = 2 lines)"),
+                    ("J", "Join line with next (3J joins 3 lines cleanly)"),
+                    ("p / P", "Paste clipboard after / before cursor (2p pastes 2×)"),
+                ],
+            ),
+            (
+                "Text Objects  (d / c / y  or  Visual v)",
+                [
+                    ("iw / aw", "Inner / around word  (ciw, daw, viw)"),
+                    ("iW / aW", "Inner / around WORD  (diW skips flags/paths/URLs)"),
+                    ("ip / ap", "Inner / around paragraph  (dip, yip, cip)"),
+                    ("i\" / a\"  i' / a'  i` / a`", "Inner / around quotes  (ci\", da')"),
+                    ("i( / a(  ib / ab", "Inner / around parentheses  (da(, ci))"),
+                    ("i[ / a[   i{ / a{   i< / a<", "Inner / around [ ], { } (iB/aB), < >"),
+                ],
+            ),
+            (
+                "Visual Mode Extras",
+                [
+                    ("y / d / x / c / p", "Yank / delete / change / replace selection"),
+                    ("> / <", "Indent / dedent selected lines"),
+                    ("~ / u / U", "Swap case / lowercase / UPPERCASE selection"),
+                    ("o", "Swap selection anchor and cursor"),
+                ],
+            ),
+            (
+                "Ex Commands  (:)",
+                [
+                    (":w / :wq / :send", "Send prompt to Ollama"),
+                    (":q / :clear", "Clear prompt (saves to session history)"),
+                    (":s/a/b/[gi]  :%s/a/b/[gi]", "Regex substitute on current line / whole prompt"),
+                    (":<N>  /  :noh", "Jump to line N / clear selection highlight"),
+                    (":set spell|nospell|novim", "Toggle spellcheck or disable Vim mode"),
+                    (":render :copy :compact", "Delegates slash commands directly from : bar"),
+                ],
+            ),
+        ]
+
+        cols = tk.Frame(win, bg=bg)
+        cols.pack(fill="both", expand=True, padx=18, pady=(2, 10))
+
+        def _build_col(parent: tk.Widget, secs: list[tuple[str, list[tuple[str, str]]]], side_pad: tuple[int, int]) -> None:
+            col = tk.Frame(parent, bg=bg)
+            col.pack(side="left", fill="both", expand=True, padx=side_pad)
+            for idx, (title, rows) in enumerate(secs):
+                card = tk.Frame(col, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
+                card.pack(fill="x", pady=(0 if idx == 0 else 8, 0))
+                tk.Label(
+                    card,
+                    text=title,
+                    bg=panel,
+                    fg=accent,
+                    font=("sans-serif", small_sz, "bold"),
+                    anchor="w",
+                ).pack(fill="x", padx=12, pady=(7, 3))
+                grid = tk.Frame(card, bg=panel)
+                grid.pack(fill="x", padx=12, pady=(0, 7))
+                for r_i, (combo, desc) in enumerate(rows):
+                    tk.Label(
+                        grid,
+                        text=combo,
+                        bg=bg,
+                        fg=text,
+                        font=key_font,
+                        padx=6,
+                        pady=1,
+                        anchor="w",
+                    ).grid(row=r_i, column=0, sticky="w", pady=1, padx=(0, 10))
+                    tk.Label(
+                        grid,
+                        text=desc,
+                        bg=panel,
+                        fg=text,
+                        font=("sans-serif", small_sz),
+                        anchor="w",
+                    ).grid(row=r_i, column=1, sticky="w", pady=1)
+
+        _build_col(cols, sections_left, (0, 8))
+        _build_col(cols, sections_right, (8, 0))
+
+        footer = tk.Frame(win, bg=bg)
+        footer.pack(fill="x", padx=18, pady=(2, 14))
+        close_btn = ttk.Button(
+            footer,
+            text="\uf00d  Close",
+            command=_close,
+            style="Secondary.TButton",
+        )
+        close_btn.pack(side="left")
+        ttk.Button(
+            footer,
+            text="\uf11c  UI Shortcuts (Ctrl+/)",
+            command=lambda: (_close(), self._open_shortcuts_dialog()),
+            style="TButton",
+        ).pack(side="left", padx=(8, 0))
+        tk.Label(
+            footer,
+            text="Clipboard & app chords (Ctrl+C/V/X/A/Z/R/L/F/M/Enter) stay active in all Vim modes",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", max(MIN_FONT_SIZE, small_sz - 1)),
+        ).pack(side="right")
+
+        win.bind("<Escape>", lambda _e: (_close(), "break")[1])
+        win.bind("q", lambda _e: (_close(), "break")[1])
+        win.bind("?", lambda _e: (_close(), "break")[1])
+
+        self._center_dialog(win)
         close_btn.focus_set()
         win.after_idle(close_btn.focus_set)
 
