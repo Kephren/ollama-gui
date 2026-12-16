@@ -1328,6 +1328,53 @@ _SPELL_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _SPELL_TOKEN_RE = re.compile(r"[A-Za-z0-9_'/:-]+")
 
 
+def _damerau_levenshtein(a: str, b: str) -> int:
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 6:
+        return abs(la - lb) + 6
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        ai = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ai == b[j - 1] else 1
+            val = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and ai == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, d[i - 2][j - 2] + cost)
+            d[i][j] = val
+    return d[la][lb]
+
+
+def _rank_spell_suggestions(word: str, sug_lists: list[tuple[str, ...]], limit: int = 6) -> tuple[str, ...]:
+    """Re-rank Hunspell suggestions so real single-word fixes (e.g. Helo -> Hello) beat split-word noise."""
+    is_title = len(word) >= 2 and word[0].isupper() and word[1:].islower()
+    seen: dict[str, tuple[str, int]] = {}
+    for sugs in sug_lists:
+        for rank, s in enumerate(sugs):
+            cand = s.capitalize() if (is_title and s.islower()) else s
+            key = cand.lower()
+            if key not in seen or rank < seen[key][1]:
+                seen[key] = (cand, rank)
+    wl = word.lower()
+
+    def _dedup(s: str) -> str:
+        return "".join(ch for i, ch in enumerate(s) if i == 0 or s[i - 1] != ch)
+
+    wl_dedup = _dedup(wl)
+    scored: list[tuple[int, int, int, int, int, str]] = []
+    for key, (cand, h_rank) in seen.items():
+        has_split = 1 if (" " in cand or "-" in cand) else 0
+        dbl_bonus = 0 if (not has_split and _dedup(key) == wl_dedup) else 1
+        dist = _damerau_levenshtein(wl, key)
+        same_prefix = 0 if (key and wl and key[0] == wl[0]) else 1
+        scored.append((has_split, dbl_bonus, dist, same_prefix, h_rank, cand))
+    scored.sort()
+    return tuple(item[-1] for item in scored[:limit])
+
+
 class _HunspellChecker:
     """Lightweight persistent `hunspell -a` pipe spellchecker with caching & personal dictionary."""
 
@@ -1520,14 +1567,24 @@ class _HunspellChecker:
                 return result
 
             # Query in safe batches with '^' prefix so hunspell never interprets control chars
+            # For capitalized words (e.g. "Helo"), also query lowercase so Hunspell's lowercase suggestions (e.g. "hello") merge in!
+            query_terms: list[str] = []
+            for w in to_query:
+                if w not in query_terms:
+                    query_terms.append(w)
+                if len(w) >= 2 and w[0].isupper() and w[1:].islower():
+                    wl = w.lower()
+                    if wl not in query_terms:
+                        query_terms.append(wl)
+
+            found_bad: dict[str, tuple[str, ...]] = {}
             batch_size = 64
-            for idx in range(0, len(to_query), batch_size):
-                batch = to_query[idx : idx + batch_size]
+            for idx in range(0, len(query_terms), batch_size):
+                batch = query_terms[idx : idx + batch_size]
                 line = " ".join(batch)
                 try:
                     proc.stdin.write("^" + line + "\n")
                     proc.stdin.flush()
-                    found_bad: dict[str, tuple[str, ...]] = {}
                     while True:
                         out = proc.stdout.readline()
                         if not out:
@@ -1542,7 +1599,7 @@ class _HunspellChecker:
                             parts = out_s.split(":", 1)
                             head = parts[0].split()
                             orig = head[1] if len(head) >= 2 else ""
-                            sugs = tuple(s.strip() for s in parts[1].split(",") if s.strip())[:8] if len(parts) > 1 else ()
+                            sugs = tuple(s.strip() for s in parts[1].split(",") if s.strip()) if len(parts) > 1 else ()
                             if orig:
                                 found_bad[orig] = sugs
                         elif out_s.startswith("# "):
@@ -1550,15 +1607,23 @@ class _HunspellChecker:
                             orig = head[1] if len(head) >= 2 else ""
                             if orig:
                                 found_bad[orig] = ()
-                    for w in batch:
-                        val: tuple[str, ...] | None = found_bad.get(w, None)
-                        self._cache[w] = val
-                        if val is None:
-                            self._cache[w.lower()] = None
-                        result[w] = val
                 except Exception:
                     self._proc = None
                     break
+
+            for w in to_query:
+                if w not in found_bad:
+                    val: tuple[str, ...] | None = None
+                else:
+                    lists = [found_bad[w]]
+                    wl = w.lower()
+                    if wl != w and wl in found_bad:
+                        lists.append(found_bad[wl])
+                    val = _rank_spell_suggestions(w, lists, limit=6)
+                self._cache[w] = val
+                if val is None:
+                    self._cache[w.lower()] = None
+                result[w] = val
         return result
 
 
@@ -3454,7 +3519,12 @@ class OllamaGUI(Window):
         self._hist_entry: tk.Entry | None = None
         self._hist_listbox: tk.Listbox | None = None
         self._hist_matches: list[str] = []
-        self._prompt_context_menu: tk.Menu | None = None
+        self._prompt_context_menu: tk.Frame | None = None
+        self._prompt_ctx_outside_b1: str | None = None
+        self._prompt_ctx_outside_b3: str | None = None
+        self._prompt_ctx_focusout_id: str | None = None
+        self._vim_msg: str = ""
+        self._vim_cmd_active: bool = False
         self._thinking_block_overrides: dict[str, set[int]] = {}
         self._brief_callout_overrides: dict[str, set[int]] = {}
         self._callout_block_counter: int = 0
@@ -4656,6 +4726,71 @@ class OllamaGUI(Window):
         for rbtn in (self.rail_vim_btn, self.rail_spell_btn, self.rail_hist_btn):
             rbtn.bind("<Enter>", lambda _e, b=rbtn: self._on_rail_btn_hover(b, True))
             rbtn.bind("<Leave>", lambda _e, b=rbtn: self._on_rail_btn_hover(b, False))
+
+        # Dedicated slim Vim status & `:` Ex command bar tucked at bottom of Prompt (visible only when Vim is ON)
+        vim_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        vim_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        self.vim_bar = tk.Frame(
+            self.body_host,
+            bg=self._computed_colors["code_bg"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+        )
+        self.vim_mode_pill = tk.Label(
+            self.vim_bar,
+            text=" INSERT ",
+            bg=panel,
+            fg=accent,
+            font=vim_bold,
+            padx=4,
+            pady=1,
+        )
+        self.vim_mode_pill.pack(side="left", padx=(2, 6), pady=1)
+        self.vim_msg_label = tk.Label(
+            self.vim_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=self._theme["muted"],
+            font=vim_font,
+            anchor="w",
+        )
+        self.vim_msg_label.pack(side="left", fill="x", expand=True, pady=1)
+        self.vim_cmd_var = tk.StringVar(value="")
+        self.vim_cmd_prefix = tk.Label(
+            self.vim_bar,
+            text=":",
+            bg=self._computed_colors["code_bg"],
+            fg=accent,
+            font=vim_bold,
+        )
+        self.vim_cmd_entry = tk.Entry(
+            self.vim_bar,
+            textvariable=self.vim_cmd_var,
+            bg=self._computed_colors["code_bg"],
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=accent_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=vim_font,
+        )
+        self.vim_cmd_entry.bind("<Return>", self._on_vim_cmd_submit)
+        self.vim_cmd_entry.bind("<KP_Enter>", self._on_vim_cmd_submit)
+        self.vim_cmd_entry.bind("<Escape>", self._on_vim_cmd_cancel)
+        self.vim_cmd_entry.bind("<FocusOut>", lambda _e: self._vim_close_cmdline(refocus=False))
+        self.vim_pos_label = tk.Label(
+            self.vim_bar,
+            text="Ln 1, Col 1",
+            bg=self._computed_colors["code_bg"],
+            fg=self._theme["muted"],
+            font=vim_font,
+            padx=6,
+            pady=1,
+        )
+        self.vim_pos_label.pack(side="right", pady=1)
         self._update_prompt_rail_styles()
 
         self.prompt_text.bind("<Control-Return>", self._on_submit_shortcut)
@@ -4684,6 +4819,7 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-x>", self._on_prompt_cut)
         self.prompt_text.bind("<Control-a>", self._on_prompt_select_all)
         self.prompt_text.bind("<Button-3>", self._on_prompt_context_menu)
+        self.prompt_text.bind("<ButtonRelease-1>", lambda _e: self._update_vim_bar(), add="+")
         self.prompt_text.bind("<KeyPress>", self._on_prompt_key_press)
         self.prompt_text.bind("<KeyRelease>", self._on_prompt_key_release, add="+")
         self.prompt_text.bind("<Up>", self._on_prompt_up_key)
@@ -5085,6 +5221,11 @@ class OllamaGUI(Window):
         return "break"
 
     def _on_global_escape(self, _event: object = None) -> str:
+        if self._close_prompt_context_menu():
+            return "break"
+        if self._vim_cmd_active:
+            self._vim_close_cmdline(refocus=True)
+            return "break"
         if self._close_history_popup():
             self.prompt_text.focus_set()
             return "break"
@@ -5103,9 +5244,12 @@ class OllamaGUI(Window):
                             self.prompt_text.mark_set("insert", f"{line_s}.{int(col_s) - 1}")
                     except Exception:
                         pass
+                self._update_vim_bar()
                 return "break"
-            if self._vim_pending:
+            if self._vim_pending or self._vim_msg:
                 self._vim_pending = ""
+                self._vim_msg = ""
+                self._update_vim_bar()
                 return "break"
         self.prompt_text.focus_set()
         return "break"
@@ -5216,6 +5360,8 @@ class OllamaGUI(Window):
         # Any editing key exits history-browse cursor tracking
         if ks not in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Escape"):
             self._hist_idx = None
+        if self.vim_mode_var.get():
+            self._update_vim_bar()
         if self.spellcheck_var.get():
             self._schedule_spellcheck()
         if ks in ("Up", "Down", "Return", "KP_Enter", "Escape", "Tab"):
@@ -5424,12 +5570,58 @@ class OllamaGUI(Window):
         for btn in (self.rail_vim_btn, self.rail_spell_btn, self.rail_hist_btn):
             bg, fg = self._rail_btn_base_colors(btn)
             btn.configure(bg=bg, fg=fg, font=rail_font)
-        # Sync block cursor cleanly with Vim mode
+        # Sync block cursor cleanly with Vim mode & dedicated Vim bar
         try:
             use_block = bool(self.vim_mode_var.get() and self._vim_mode != "insert")
             self.prompt_text.configure(blockcursor=use_block)
         except tk.TclError:
             pass
+        self._update_vim_bar()
+
+    def _update_vim_bar(self) -> None:
+        if not hasattr(self, "vim_bar"):
+            return
+        code_bg = self._computed_colors["code_bg"]
+        border = self._computed_colors["border_subtle"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        muted = self._theme["muted"]
+        accent = self._theme["accent"]
+        dark_fg = self._computed_colors["dark_fg"]
+        warn = self._computed_colors["warn"]
+        vim_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        vim_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+
+        self.vim_bar.configure(bg=code_bg, highlightbackground=border)
+        self.vim_msg_label.configure(bg=code_bg, fg=muted, font=vim_font, text=self._vim_msg)
+        self.vim_cmd_prefix.configure(bg=code_bg, fg=accent, font=vim_bold)
+        self.vim_cmd_entry.configure(
+            bg=code_bg,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=self._computed_colors["accent_fg"],
+            font=vim_font,
+        )
+
+        if self._vim_mode == "normal":
+            pill_txt, pill_bg, pill_fg = " NORMAL ", accent, dark_fg
+        elif self._vim_mode == "visual":
+            pill_txt, pill_bg, pill_fg = " VISUAL ", warn, dark_fg
+        elif self._vim_mode == "visual_line":
+            pill_txt, pill_bg, pill_fg = " V-LINE ", warn, dark_fg
+        else:
+            pill_txt, pill_bg, pill_fg = " INSERT ", panel, accent
+        self.vim_mode_pill.configure(text=pill_txt, bg=pill_bg, fg=pill_fg, font=vim_bold)
+
+        try:
+            line_s, col_s = self.prompt_text.index("insert").split(".")
+            pos_txt = f"Ln {int(line_s)}, Col {int(col_s) + 1}"
+        except Exception:
+            pos_txt = ""
+        if self._vim_pending:
+            pos_txt = f"{self._vim_pending}   {pos_txt}" if pos_txt else self._vim_pending
+        self.vim_pos_label.configure(bg=code_bg, fg=muted, font=vim_font, text=pos_txt)
 
     def _toggle_spellcheck(self) -> None:
         if not self._spell_checker.available:
@@ -5968,33 +6160,85 @@ class OllamaGUI(Window):
             pass
         return "break"
 
-    def _on_prompt_context_menu(self, event: tk.Event) -> str:
-        self._close_slash_popup()
-        self._close_history_popup()
+    def _close_prompt_context_menu(self) -> bool:
+        was_open = self._prompt_context_menu is not None
+        if self._prompt_ctx_outside_b1 is not None:
+            try:
+                self.unbind("<ButtonPress-1>", self._prompt_ctx_outside_b1)
+            except Exception:
+                pass
+            self._prompt_ctx_outside_b1 = None
+        if self._prompt_ctx_outside_b3 is not None:
+            try:
+                self.unbind("<ButtonPress-3>", self._prompt_ctx_outside_b3)
+            except Exception:
+                pass
+            self._prompt_ctx_outside_b3 = None
+        if self._prompt_ctx_focusout_id is not None:
+            try:
+                self.unbind("<FocusOut>", self._prompt_ctx_focusout_id)
+            except Exception:
+                pass
+            self._prompt_ctx_focusout_id = None
         if self._prompt_context_menu is not None:
             try:
                 self._prompt_context_menu.destroy()
             except Exception:
                 pass
+            self._prompt_context_menu = None
+        return was_open
+
+    def _on_prompt_context_menu(self, event: tk.Event) -> str:
+        self._close_slash_popup()
+        self._close_history_popup()
+        self._close_prompt_context_menu()
+        ThemedDropdown.close_any()
+
         panel = self._theme["panel"]
         text = self._theme["text"]
         accent = self._theme["accent"]
         dark_fg = self._computed_colors["dark_fg"]
         muted = self._theme["muted"]
+        border = self._computed_colors["border_subtle"]
         menu_font = ("sans-serif", max(MIN_FONT_SIZE, self._font_size - 1))
-        menu = tk.Menu(
+        menu_bold = ("sans-serif", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+
+        popup = tk.Frame(
             self,
-            tearoff=0,
             bg=panel,
-            fg=text,
-            activebackground=accent,
-            activeforeground=dark_fg,
-            disabledforeground=muted,
-            bd=1,
-            relief="solid",
-            font=menu_font,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=accent,
         )
-        self._prompt_context_menu = menu
+        self._prompt_context_menu = popup
+
+        def _add_sep() -> None:
+            tk.Frame(popup, bg=border, height=1).pack(fill="x", padx=6, pady=3)
+
+        def _add_item(label: str, cmd: object | None, *, enabled: bool = True, bold: bool = False) -> None:
+            fg_col = (accent if bold else text) if enabled else muted
+            row = tk.Label(
+                popup,
+                text=label,
+                bg=panel,
+                fg=fg_col,
+                anchor="w",
+                padx=12,
+                pady=4,
+                font=menu_bold if bold else menu_font,
+                cursor="hand2" if enabled else "",
+            )
+            row.pack(fill="x")
+            if enabled and callable(cmd):
+                row.bind("<Enter>", lambda _e, r=row: r.configure(bg=accent, fg=dark_fg))
+                row.bind("<Leave>", lambda _e, r=row, c=fg_col: r.configure(bg=panel, fg=c))
+
+                def _fire(_e: tk.Event, fn=cmd) -> str:
+                    self._close_prompt_context_menu()
+                    fn()
+                    return "break"
+
+                row.bind("<ButtonRelease-1>", _fire)
 
         # Spellcheck suggestions if right-clicked on a misspelled word
         try:
@@ -6007,88 +6251,97 @@ class OllamaGUI(Window):
             sugs = self._spell_checker.check_words([word]).get(word) or ()
             if sugs:
                 for sug in sugs[:6]:
-                    menu.add_command(
-                        label=f"✓  {sug}",
-                        command=lambda s=st, e=en, r=sug: self._replace_spell_word(s, e, r),
+                    _add_item(
+                        f"✓  {sug}",
+                        lambda s=st, e=en, r=sug: self._replace_spell_word(s, e, r),
+                        bold=True,
                     )
             else:
-                menu.add_command(label="(No spelling suggestions)", state="disabled")
-            menu.add_command(
-                label=f'Add "{word}" to dictionary',
-                command=lambda w=word: (
+                _add_item("(No spelling suggestions)", None, enabled=False)
+            _add_item(
+                f'Add "{word}" to dictionary',
+                lambda w=word: (
                     self._spell_checker.add_personal_word(w),
                     self._run_spellcheck(),
                     self.status_var.set(f'\ueb7e  Added "{w}" to personal dictionary'),
                 ),
             )
-            menu.add_command(
-                label=f'Ignore "{word}" (session)',
-                command=lambda w=word: (
+            _add_item(
+                f'Ignore "{word}"',
+                lambda w=word: (
                     self._spell_checker.ignore_word(w),
                     self._run_spellcheck(),
                 ),
             )
-            menu.add_separator()
+            _add_sep()
 
         has_sel = bool(self.prompt_text.tag_ranges("sel"))
         has_text = bool(self.prompt_text.get("1.0", "end-1c"))
-        menu.add_command(label="Undo (Ctrl+Z)", command=self._on_prompt_undo)
-        menu.add_command(label="Redo (Ctrl+Shift+Z)", command=self._on_prompt_redo)
-        menu.add_separator()
-        menu.add_command(label="Cut (Ctrl+X)", state="normal" if has_sel else "disabled", command=self._on_prompt_cut)
-        menu.add_command(label="Copy (Ctrl+C)", state="normal" if has_sel else "disabled", command=self._on_prompt_copy)
-        menu.add_command(label="Paste (Ctrl+V / Ctrl+Shift+V)", command=self._on_prompt_paste)
-        menu.add_command(label="Select All (Ctrl+A)", state="normal" if has_text else "disabled", command=self._on_prompt_select_all)
-        menu.add_command(
-            label="Clear Prompt",
-            state="normal" if has_text else "disabled",
-            command=lambda: (self._set_prompt_content(""), self.prompt_text.focus_set()),
+        _add_item("Undo", self._on_prompt_undo)
+        _add_item("Redo", self._on_prompt_redo)
+        _add_sep()
+        _add_item("Cut", self._on_prompt_cut, enabled=has_sel)
+        _add_item("Copy", self._on_prompt_copy, enabled=has_sel)
+        _add_item("Paste", self._on_prompt_paste)
+        _add_item("Select All", self._on_prompt_select_all, enabled=has_text)
+        _add_item(
+            "Clear Prompt",
+            lambda: (self._set_prompt_content(""), self.prompt_text.focus_set()),
+            enabled=has_text,
         )
-        menu.add_separator()
-        menu.add_command(label="\uf1da  Prompt History… (Ctrl+R)", command=self._open_history_popup)
-        menu.add_checkbutton(
-            label="\ueb7e  Spellcheck (hunspell)",
-            variable=self.spellcheck_var,
-            state="normal" if self._spell_checker.available else "disabled",
-            command=self._on_spell_menu_toggled,
-        )
-        menu.add_checkbutton(
-            label="\ue62b  Vim Mode",
-            variable=self.vim_mode_var,
-            command=self._on_vim_menu_toggled,
-        )
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            try:
-                menu.grab_release()
-            except Exception:
-                pass
+
+        popup.update_idletasks()
+        pw = max(165, popup.winfo_reqwidth() + 8)
+        ph = popup.winfo_reqheight() + 4
+        win_w = max(self.winfo_width(), 200)
+        win_h = max(self.winfo_height(), 200)
+        rel_x = event.x_root - self.winfo_rootx()
+        rel_y = event.y_root - self.winfo_rooty()
+        x = max(6, min(rel_x, win_w - pw - 6))
+        y = rel_y if (rel_y + ph <= win_h - 6) else max(6, rel_y - ph)
+        popup.place(x=x, y=y, width=pw, height=ph)
+        popup.lift()
+
+        def _is_inside_menu(w: tk.Misc | None) -> bool:
+            cur = w
+            while cur is not None:
+                if cur is popup:
+                    return True
+                cur = getattr(cur, "master", None)
+            return False
+
+        def _on_outside_click(ev: tk.Event) -> None:
+            if not _is_inside_menu(ev.widget):
+                self._close_prompt_context_menu()
+
+        def _on_win_focusout(ev: tk.Event) -> None:
+            if ev.widget is self:
+                self._close_prompt_context_menu()
+
+        self._prompt_ctx_outside_b1 = self.bind("<ButtonPress-1>", _on_outside_click, add="+")
+        self._prompt_ctx_outside_b3 = self.bind("<ButtonPress-3>", _on_outside_click, add="+")
+        self._prompt_ctx_focusout_id = self.bind("<FocusOut>", _on_win_focusout, add="+")
         return "break"
 
-    def _on_spell_menu_toggled(self) -> None:
-        # Checkbutton already flipped spellcheck_var; flip back so _toggle_spellcheck applies cleanly
-        self.spellcheck_var.set(not self.spellcheck_var.get())
-        self._toggle_spellcheck()
-
-    def _on_vim_menu_toggled(self) -> None:
-        self.vim_mode_var.set(not self.vim_mode_var.get())
-        self._toggle_vim_mode()
-
-    # --- Lightweight Vim Mode (INSERT / NORMAL / VISUAL / VISUAL_LINE, clipboard-synced) ---
+    # --- Lightweight Vim Mode (INSERT / NORMAL / VISUAL / VISUAL_LINE + `:` Ex commands) ---
 
     def _toggle_vim_mode(self) -> None:
         new_val = not self.vim_mode_var.get()
         self.vim_mode_var.set(new_val)
         self._vim_pending = ""
+        self._vim_msg = ""
+        if self._vim_cmd_active:
+            self._vim_close_cmdline(refocus=False)
         if new_val:
             has_txt = bool(self.prompt_text.get("1.0", "end-1c").strip())
             self._set_vim_mode("normal" if has_txt else "insert", announce=False)
-            self.status_var.set(f"\ue62b  Vim mode ON ({self._vim_mode.upper()}) — saved")
+            self._vim_msg = "Esc=Normal • i=Insert • :=commands • U=Redo"
+            self.status_var.set("\ue62b  Vim mode ON — saved")
         else:
             self._set_vim_mode("insert", announce=False)
             self.status_var.set("\ue62b  Vim mode OFF — saved")
         self._update_prompt_rail_styles()
+        self._layout_body(force=True)
         self._schedule_save_config()
         self.prompt_text.focus_set()
 
@@ -6106,9 +6359,177 @@ class OllamaGUI(Window):
                 self._vim_update_visual_selection()
             except Exception:
                 pass
+        if announce and self.vim_mode_var.get():
+            self._vim_msg = ""
         self._update_prompt_rail_styles()
-        if announce and self.vim_mode_var.get() and not self._busy:
-            self.status_var.set(f"\ue62b  -- {mode.upper().replace('_', ' ')} --")
+
+    def _vim_open_cmdline(self, initial: str = "") -> None:
+        if not hasattr(self, "vim_cmd_entry"):
+            return
+        self._vim_cmd_active = True
+        self._vim_pending = ""
+        self._vim_msg = ""
+        self.vim_mode_pill.pack_forget()
+        self.vim_msg_label.pack_forget()
+        self.vim_cmd_prefix.pack(side="left", padx=(6, 1), pady=1)
+        self.vim_cmd_entry.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=1)
+        self.vim_cmd_var.set(initial)
+        self.vim_cmd_entry.focus_set()
+        self.vim_cmd_entry.icursor("end")
+
+    def _vim_close_cmdline(self, refocus: bool = True) -> None:
+        if not self._vim_cmd_active:
+            return
+        self._vim_cmd_active = False
+        try:
+            self.vim_cmd_prefix.pack_forget()
+            self.vim_cmd_entry.pack_forget()
+            self.vim_mode_pill.pack(side="left", padx=(2, 6), pady=1)
+            self.vim_msg_label.pack(side="left", fill="x", expand=True, pady=1)
+        except Exception:
+            pass
+        self._update_vim_bar()
+        if refocus:
+            self.prompt_text.focus_set()
+
+    def _on_vim_cmd_cancel(self, _e: tk.Event | None = None) -> str:
+        self._vim_msg = ""
+        self._vim_close_cmdline(refocus=True)
+        return "break"
+
+    def _on_vim_cmd_submit(self, _e: tk.Event | None = None) -> str:
+        raw_cmd = self.vim_cmd_var.get().strip()
+        self._vim_close_cmdline(refocus=True)
+        if raw_cmd:
+            self._vim_execute_ex(raw_cmd)
+        return "break"
+
+    def _vim_execute_ex(self, cmd: str) -> None:
+        """Execute Vim `:` Ex commands inside the Prompt editor."""
+        s = cmd.strip()
+        low = s.lower()
+        t = self.prompt_text
+
+        # Jump to line number: :3
+        if s.isdigit():
+            end_line = int(t.index("end-1c").split(".")[0])
+            target_line = max(1, min(end_line, int(s)))
+            t.mark_set("insert", f"{target_line}.0")
+            t.see("insert")
+            self._vim_msg = f"Line {target_line}"
+            self._update_vim_bar()
+            return
+
+        # Send prompt: :w, :wq, :x, :send
+        if low in ("w", "wq", "x", "send"):
+            self._vim_msg = ""
+            self._update_vim_bar()
+            self._on_generate(direct_web_search=False)
+            return
+
+        # Clear prompt: :q, :q!, :clear
+        if low in ("q", "q!", "clear"):
+            self._set_prompt_content("")
+            self._vim_msg = "Cleared prompt"
+            self._update_vim_bar()
+            return
+
+        # Clear selection / transient message
+        if low in ("noh", "nohl", "nohlsearch"):
+            t.tag_remove("sel", "1.0", "end")
+            self._vim_msg = ""
+            self._update_vim_bar()
+            return
+
+        # :set spell / nospell / novim
+        if low in ("set spell", "set spell!"):
+            if not self.spellcheck_var.get() or low.endswith("!"):
+                self._toggle_spellcheck()
+            self._vim_msg = f"spell={'on' if self.spellcheck_var.get() else 'off'}"
+            self._update_vim_bar()
+            return
+        if low == "set nospell":
+            if self.spellcheck_var.get():
+                self._toggle_spellcheck()
+            self._vim_msg = "spell=off"
+            self._update_vim_bar()
+            return
+        if low in ("set novim", "novim"):
+            self._toggle_vim_mode()
+            return
+
+        # Regex substitute: :s/old/new/[gi] or :%s/old/new/[gi] (also supports # or | delimiter)
+        m_sub = re.match(r"^(%?)s([/#|])(.*)\2(.*)\2([gi]*)$", s)
+        if m_sub:
+            all_lines = bool(m_sub.group(1))
+            pat_str, repl_str, flags_str = m_sub.group(3), m_sub.group(4), m_sub.group(5)
+            re_flags = re.IGNORECASE if "i" in flags_str else 0
+            count = 0 if "g" in flags_str else 1
+            try:
+                rx = re.compile(pat_str, re_flags)
+            except re.error as exc:
+                self._vim_msg = f"Invalid regex: {exc}"
+                self._update_vim_bar()
+                return
+            if all_lines:
+                orig = t.get("1.0", "end-1c")
+                lines = orig.splitlines(keepends=True)
+                total = 0
+                new_lines: list[str] = []
+                for ln in lines:
+                    new_ln, n_sub = rx.subn(repl_str, ln, count=count)
+                    total += n_sub
+                    new_lines.append(new_ln)
+                if total > 0:
+                    t.edit_separator()
+                    t.delete("1.0", "end")
+                    t.insert("1.0", "".join(new_lines))
+                    t.edit_separator()
+                    self._schedule_spellcheck()
+                self._vim_msg = f"Substituted {total} {'match' if total == 1 else 'matches'}" if total else f"Pattern not found: {pat_str}"
+            else:
+                ls, le = t.index("insert linestart"), t.index("insert lineend")
+                orig_ln = t.get(ls, le)
+                new_ln, total = rx.subn(repl_str, orig_ln, count=count)
+                if total > 0:
+                    t.edit_separator()
+                    t.delete(ls, le)
+                    t.insert(ls, new_ln)
+                    t.edit_separator()
+                    self._schedule_spellcheck()
+                self._vim_msg = f"Substituted {total} {'match' if total == 1 else 'matches'}" if total else f"Pattern not found: {pat_str}"
+            self._update_vim_bar()
+            return
+
+        # Delegate known slash commands seamlessly (e.g. :render, :copy, :compact, :workflow moss-turbo)
+        parts = s.split(None, 1)
+        slash_equiv = "/" + parts[0].lower()
+        known_slash = {c for c, _d, _a in SLASH_COMMANDS}
+        if slash_equiv in known_slash:
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if slash_equiv == "/copy":
+                self._on_copy_latest_prompt_shortcut()
+                self._vim_msg = "Copied"
+                self._update_vim_bar()
+                return
+            if slash_equiv == "/compact":
+                self._on_compact_now()
+                return
+            if slash_equiv == "/vim":
+                self._toggle_vim_mode()
+                return
+            if slash_equiv == "/spell":
+                self._toggle_spellcheck()
+                return
+            if slash_equiv == "/render" and not rest:
+                self._on_render_latest_prompt_shortcut()
+                return
+            self._set_prompt_content(f"{slash_equiv} {rest}".strip())
+            self._on_generate(direct_web_search=False)
+            return
+
+        self._vim_msg = f"Unknown command: :{s}"
+        self._update_vim_bar()
 
     def _vim_update_visual_selection(self) -> None:
         if self._vim_mode not in ("visual", "visual_line"):
@@ -6224,6 +6645,7 @@ class OllamaGUI(Window):
             elif self._vim_mode in ("visual", "visual_line"):
                 self._vim_update_visual_selection()
             self.prompt_text.see("insert")
+            self._update_vim_bar()
         return "break"
 
     def _vim_apply_operator(self, op: str, start: str, end: str, *, linewise: bool = False) -> None:
@@ -6235,7 +6657,8 @@ class OllamaGUI(Window):
             self._write_clipboard(txt)
             self._vim_linewise = linewise
         if op == "y":
-            self.status_var.set(f"\ue62b  Yanked ({len(txt)} chars)")
+            self._vim_msg = f"Yanked {len(txt)} chars"
+            self._update_vim_bar()
             return
         t.edit_separator()
         if linewise and op == "d":
@@ -6368,6 +6791,9 @@ class OllamaGUI(Window):
             if ch == "V":
                 self._set_vim_mode("normal" if self._vim_mode == "visual_line" else "visual_line")
                 return "break"
+            if ch == ":":
+                self._vim_open_cmdline()
+                return "break"
             if ch in ("y", "d", "x", "c", "p"):
                 if t.tag_ranges("sel"):
                     st, en = t.index("sel.first"), t.index("sel.last")
@@ -6441,10 +6867,14 @@ class OllamaGUI(Window):
                 return "break"
 
         # Motions
+        if ch == ":":
+            self._vim_open_cmdline()
+            return "break"
         if ch in ("h", "j", "k", "l", "w", "b", "e", "0", "^", "$", "G"):
             return self._vim_move_cursor(ch)
         if ch in ("g", "f", "t", "F", "T", "d", "c", "y", "r"):
             self._vim_pending = ch
+            self._update_vim_bar()
             return "break"
 
         # Enter Insert mode
@@ -6950,7 +7380,16 @@ class OllamaGUI(Window):
         rail_w = max(26, int(round(24 * self._ui_scaling)))
         rail_x = scroll_x - rail_w
         p_text_w = max(80, rail_x - text_left - 2)
-        self._place_if_changed(self.prompt_text, text_left, p_text_y, p_text_w, p_text_h)
+        if self.vim_mode_var.get() and hasattr(self, "vim_bar"):
+            vim_h = max(22, int(round(20 * self._ui_scaling)))
+            pt_h = max(20, p_text_h - vim_h - 1)
+            self._place_if_changed(self.prompt_text, text_left, p_text_y, p_text_w, pt_h)
+            self._place_if_changed(self.vim_bar, text_left, p_text_y + pt_h + 1, p_text_w, vim_h)
+        else:
+            if hasattr(self, "vim_bar"):
+                self.vim_bar.place_forget()
+                self._place_cache.pop(self.vim_bar, None)
+            self._place_if_changed(self.prompt_text, text_left, p_text_y, p_text_w, p_text_h)
         self._place_if_changed(self.prompt_rail, rail_x, p_text_y, rail_w, p_text_h)
         self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
 
@@ -7040,6 +7479,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
         self._layout_body()
 
@@ -7064,6 +7504,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
         if self._sidebar_collapsed:
             self._sidebar_collapsed = False
@@ -11419,6 +11860,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
 
         self._sync_sessions_from_disk_if_changed()
@@ -11678,6 +12120,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
         source = self._selected_session_name()
         if not source or source not in self.sessions:
@@ -11889,6 +12332,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
         if len(self.sessions) <= 1:
             messagebox.showinfo("Keep at least one", "You must have at least one session.")
@@ -12538,6 +12982,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
         session = self.session_var.get()
         if not session:
@@ -13055,6 +13500,7 @@ class OllamaGUI(Window):
         ThemedDropdown.close_any()
         self._close_slash_popup()
         self._close_history_popup()
+        self._close_prompt_context_menu()
         self._hide_tooltip()
         if self._shortcuts_win is not None:
             try:
@@ -13178,9 +13624,10 @@ class OllamaGUI(Window):
                     ("Ctrl + Z / Ctrl+Shift+Z", "Undo / Redo in Prompt (Vim: u / U)"),
                     ("Ctrl + BkSp / Del", "Delete word left / right"),
                     ("Ctrl+C/V/X & Ctrl+Shift+V", "Copy / Paste / Cut (works in all Vim modes)"),
-                    ("Right-click (in Prompt)", "Spell suggestions, dictionary, edit & toggles"),
+                    ("Right-click (in Prompt)", "Spell suggestions, dictionary & edit menu"),
                     ("Prompt rail ( /  / )", "Toggle Vim mode (/vim), Spellcheck (/spell), History"),
                     ("Vim Normal / Visual", "hjkl w/b/e 0/^/$ gg/G f/t i/a/o dd/yy/p diw/ciw v/V"),
+                    ("Vim : commands", ":w/:wq :q/:clear :s/a/b/g :%s/a/b/g :<ln> :render"),
                 ],
             ),
         ]
