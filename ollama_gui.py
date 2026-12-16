@@ -8562,7 +8562,7 @@ class OllamaGUI(Window):
             if turns:
                 for t in turns:
                     t_num = int(t["index"]) + 1
-                    where = f"ComfyUI #{t_num}" if t.get("is_comfy_direct") else f"Turn #{t_num}"
+                    where = f"ComfyUI #{t_num}" if t.get("is_comfy_direct") else f"Entry #{t_num}"
                     body = str(t.get("body") or "")
                     for ln in body.splitlines():
                         s_ln = ln.strip()
@@ -9217,7 +9217,7 @@ class OllamaGUI(Window):
             return "break"
         turns = _parse_transcript_turns(self.sessions.get(sess, ""))
         if not turns:
-            self.status_var.set("No turns to edit yet in this session")
+            self.status_var.set("No entries to edit yet in this session")
             return "break"
         self._begin_edit_turn(len(turns) - 1)
         return "break"
@@ -9225,7 +9225,7 @@ class OllamaGUI(Window):
     def _begin_edit_turn(self, turn_idx: int) -> None:
         """Load Turn #turn_idx into Prompt for true in-place edit & re-run."""
         if self._busy:
-            self.status_var.set("Wait for current generation to finish before editing a turn")
+            self.status_var.set("Wait for current generation to finish before editing an entry")
             return
         sess = self.session_var.get()
         if not sess or sess not in self.sessions:
@@ -9256,7 +9256,7 @@ class OllamaGUI(Window):
         if self.vim_mode_var.get():
             self._set_vim_mode("insert", announce=False)
         self._set_busy_ui(False)
-        kind_lbl = "ComfyUI turn" if is_comfy else f"Turn #{turn_idx + 1}"
+        kind_lbl = "ComfyUI entry" if is_comfy else f"Entry #{turn_idx + 1}"
         self.status_var.set(f"\uf040  Editing {kind_lbl} in place — Ctrl+Enter to update (Esc to cancel)")
         self.prompt_text.focus_set()
 
@@ -9269,7 +9269,7 @@ class OllamaGUI(Window):
         if restore_draft:
             self._set_prompt_content(str(pending.get("saved_draft", "")))
         if announce:
-            self.status_var.set("Cancelled turn edit")
+            self.status_var.set("Cancelled entry edit")
         self.prompt_text.focus_set()
 
     def _activate_edit_splice(self, session_name: str) -> tuple[list[dict[str, str]] | None, dict[str, object] | None]:
@@ -9311,7 +9311,7 @@ class OllamaGUI(Window):
     def _open_delete_turn_dialog(self, turn_idx: int) -> None:
         """Open a themed confirmation modal to delete an individual turn from Results & live LLM context."""
         if self._busy:
-            self.status_var.set("Wait for current generation to finish before deleting a turn")
+            self.status_var.set("Wait for current generation to finish before deleting an entry")
             return
         sess = self.session_var.get()
         if not sess or sess not in self.sessions:
@@ -9346,7 +9346,7 @@ class OllamaGUI(Window):
         small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
 
         win = tk.Toplevel(self)
-        win.title("Delete Turn")
+        win.title("Delete Entry")
         win.configure(bg=bg)
         win.resizable(False, False)
         win.transient(self)
@@ -9365,7 +9365,7 @@ class OllamaGUI(Window):
         ).pack(side="left", padx=(0, 8))
         tk.Label(
             hdr,
-            text="Delete this turn?",
+            text="Delete this entry?",
             bg=bg,
             fg=text,
             font=("sans-serif", ui_sz + 1, "bold"),
@@ -9401,10 +9401,10 @@ class OllamaGUI(Window):
             ctx_note = f"Removes from Results + active LLM context (~{est_tok:,} tok)"
             ctx_col = accent
         elif is_comfy:
-            ctx_note = "Removes Direct ComfyUI turn from Results (not in LLM context)"
+            ctx_note = "Removes Direct ComfyUI entry from Results (not in LLM context)"
             ctx_col = muted
         else:
-            ctx_note = "Removes from Results only (older turn already compressed or not in active context)"
+            ctx_note = "Removes from Results only (older entry already compressed or not in active context)"
             ctx_col = muted
         tk.Label(
             outer,
@@ -9457,7 +9457,7 @@ class OllamaGUI(Window):
         ttk.Button(btn_row, text="Cancel", command=win.destroy, style="TButton").pack(side="right", padx=(8, 0))
         ttk.Button(
             btn_row,
-            text="\uf1f8  Delete Turn",
+            text="\uf1f8  Delete Entry",
             command=_confirm,
             style="DangerOutline.TButton",
         ).pack(side="right")
@@ -9542,13 +9542,13 @@ class OllamaGUI(Window):
             self._render_markdown(new_tr, scroll_to_end=False)
             self._update_ctx_display()
 
-        parts: list[str] = ["Turn deleted"]
+        parts: list[str] = ["Entry deleted"]
         if removed_from_ctx:
             parts.append("removed from LLM context")
         elif turn.get("is_comfy_direct"):
             parts.append("Direct ComfyUI")
         else:
-            parts.append("view only — older turn compressed")
+            parts.append("view only — older entry compressed")
         if deleted_files_count:
             parts.append(f"{deleted_files_count} ComfyUI {'file' if deleted_files_count == 1 else 'files'} removed")
         self.status_var.set(" • ".join(parts) + " — saved")
@@ -10733,7 +10733,7 @@ class OllamaGUI(Window):
         elif error_obj:
             self.status_var.set("ComfyUI generation failed")
         elif splice is not None:
-            self.status_var.set("\uf040  Updated ComfyUI turn in place — saved")
+            self.status_var.set("\uf040  Updated ComfyUI entry in place — saved")
         self._save_config()
 
     def _on_generate(self, direct_web_search: bool = False) -> None:
@@ -10893,7 +10893,7 @@ class OllamaGUI(Window):
         self._last_turn_had_metrics = False
         self.tps_var.set("… tk/s")
         if is_editing:
-            self.status_var.set(f"\uf040  Updating turn in place with {model}...")
+            self.status_var.set(f"\uf040  Updating entry in place with {model}...")
         elif search_mode == "direct":
             self.status_var.set(f"\uf002  Searching web for {model}...")
         elif search_mode == "online":
@@ -13331,7 +13331,7 @@ class OllamaGUI(Window):
             self.status_var.set("Generation failed")
             return
         if splice is not None:
-            self.status_var.set("\uf040  Updated turn in place — saved")
+            self.status_var.set("\uf040  Updated entry in place — saved")
         elif not self._last_turn_had_metrics:
             self.status_var.set("Generation complete")
 
@@ -16166,7 +16166,7 @@ class OllamaGUI(Window):
                     ("Alt + S", "Open Session switcher dropdown"),
                     ("Alt + K", "Open Skills picker"),
                     ("Alt + G", "Open ComfyUI settings modal"),
-                    ("Alt + E", "Edit last turn in place (Esc cancels)"),
+                    ("Alt + E", "Edit last entry in place (Esc cancels)"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],
             ),
