@@ -15,7 +15,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 - **Deep, granular configuration & persistence:** Every session owns its own Ollama API endpoint, chat history, skills, and nested `(session → API URL → model)` tuning (`num_ctx`, `temperature`, `repeat_penalty`, `Thinking`) with automatic `/api/show` default detection (`✦`) and explicit `— saved` status confirmation on every UI change.
 - **True multi-window concurrency:** Run as many windows side by side as you like — live PID presence tracking flags remotely open sessions in amber (``), `fcntl.flock` atomic merge-saves prevent cross-window data loss, and an interactive **`Session Already Open`** modal lets you switch, **`Fork`**, start **`Fresh`**, or **`Force`** open cleanly.
 - **Long-context & GPU mastery:** Real background auto-compression at 85% `num_ctx` (plus on-demand compaction and auto-compressed session forking), one-click VRAM preloading, live `Ctx:` / `GPU %` / `tk/s` telemetry, instant stream cancellation, and an automatic repetition-loop circuit breaker.
-- **Full AST Markdown, LaTeX & Thinking output:** Powered by `markdown-it-py` for exact-width GFM tables, nested blockquotes & GitHub alerts, Unicode LaTeX math, formatted `[thinking]` cards, instant `Formatted`/`Raw` toggling, and drag-to-copy selection in Response.
+- **Full AST Markdown, LaTeX, Search & Entry Controls:** Powered by `markdown-it-py` for exact-width GFM tables, nested blockquotes & GitHub alerts, Unicode LaTeX math, formatted `[thinking]` cards, instant **` Markdown`** (`Ctrl+M`) / Raw toggling, in-session Results Search (`Ctrl+F`), Global Search across all sessions (`Ctrl+Shift+F`), per-entry in-place **Edit (`✎` / `Alt+E`) & Delete (``)**, and drag-to-copy selection in Response.
 - **Private-first Hybrid Online Mode, Inline Images & LAN ComfyUI (zero API keys, zero Docker):** Local/offline by default (`  Send`). Flip **` Diffusion`** (`Ctrl+Shift+G`, completely independent of `Online`) to draft ```` ```prompt ```` cards and generate images on your own local/remote ComfyUI server using exported API workflows (`~/.config/ollama-gui/comfy-workflows/`), with full-res PNGs saved to `~/Pictures/ollama-gui/` and rendered inline automatically. Flip **` Online`** (saved per session) for AI-first native tool-calling (web search, webpage reading with `og:image`, and Wikipedia/Wikimedia photo lookup) plus **`[]`** direct web search + AI summaries. Toggle **` Images`** in the Response header anytime to show inline thumbnails or collapse all images to compact clickable links.
 - **Reusable per-session Skills & desktop-native polish:** Pin live-reloaded `SKILL.md` prompts at index `0` for KV-cache reuse, enjoy flicker-free single-pass resizing with a collapsible sidebar, inline Session switcher, sticky Response auto-scroll (`` jump-to-bottom), Hyprland-safe dropdowns/tooltips, 3-plane keyboard shortcuts (`Ctrl+/`), custom SVG app icon, and live Omarchy theme syncing.
 
@@ -42,7 +42,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 │ [»] API: [http://192.168.1.50:11434] [  Save API] [  Theme] [  Skills (1)] [  ComfyUI]      │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ [] [gemma4:26b                            ▾] [][65,536 ✦ ▾] [][1 ✦ ▾] [][1.15 ▾] [↻]        │
-│ [●]   Formatted   [○]   Brief   [●]   Images  [] Ctx: 9.8k/65.5k [██░] GPU 100% 39.8 tk/s   │
+│ [●]   Markdown   [○]   Brief   [●]   Images  []  [] Ctx: 9.8k/65.5k [██░] GPU 100% 39.8 tk/s │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
 │ │                                                                                           │ │ │
@@ -168,8 +168,8 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 ### Prompt Composer (Vim Mode, Spellcheck & History)
 - **Compact vertical icon rail** tucked inside the Prompt area immediately left of the scrollbar:
   - **`` Lightweight Vim mode (`/vim`, default OFF, persisted):** `INSERT`, `NORMAL` (block cursor + accent badge), and `VISUAL` / `VISUAL LINE` (`v` / `V`, amber badge) with its own slim status & `:` command bar tucked along the bottom of Prompt (keeping the universal app status bar clean). Supports `hjkl`, `w/b/e`, `0/^/$`, `gg/G`, `f/t/F/T`, `i/a/I/A/o/O/s/S`, `x/X/r/D/C/Y/J`, `dd/yy/cc/dw/cw/yw`, `diw/ciw/yiw/daw/caw/yaw`, `p/P`, `u`/`U`, and **`:` Ex commands** (`:w`/`:wq`/`:send`, `:q`/`:clear`, `:s/old/new/[gi]`, `:%s/old/new/[gi]`, `:<line>`, `:noh`, `:set spell`/`nospell`/`novim`, plus `:render`/`:copy`/`:compact`/`:workflow`). Vim `y`/`d`/`p` sync with the system clipboard, and standard `Ctrl+C`/`V`/`X`/`A`, `Ctrl+Shift+V` paste, smart `Ctrl+Shift+C`, `Ctrl+Z`/`Ctrl+Shift+Z`, `Ctrl+R`, and `Ctrl+Enter` keep working in every mode.
-  - **`` Live Hunspell spellcheck & Fish-style inline autocomplete (`/spell`, persisted):** Zero-dependency persistent `hunspell -a` pipe + `bisect` prefix index over `en_US-large`/`en_US` (gracefully disables when `hunspell` is absent) with Damerau-Levenshtein suggestion re-ranking (so real single-word fixes like `Helo → Hello` rank #1 above split-word noise), skipping URLs, `/commands`, `snake_case`, `ALL_CAPS`, numbers, and common AI/tech terms. Right-click any underlined word for instant fix suggestions, **Add to dictionary** (`~/.config/ollama-gui/dictionary.txt`), or session ignore. While typing at the end of a line, Fish-shell style **muted italic ghost text** completes active-session terms (3+ chars) and English words (4+ chars) with zero popups or flicker—press **`Tab`** or **`Right`** to accept, or just keep typing to ignore; press **`Ctrl+Space`** anytime to open the compact multi-choice + typo-fix menu on demand.
-  - **`` Reverse prompt history search (`Ctrl+R`):** Terminal-style in-window lookup filtering the active session's sent prompts live (multi-token case-insensitive match, seeded from existing session history), plus **`Up`/`Down`** (at line 1 / empty) and **`Ctrl+Up`/`Ctrl+Down`** step recall.
+  - **`` Live Hunspell spellcheck & Fish-style inline autocomplete (`/spell`, persisted):** Zero-dependency persistent `hunspell -a` pipe + `bisect` prefix index over `en_US-large`/`en_US` (gracefully disables when `hunspell` is absent) with Damerau-Levenshtein suggestion re-ranking (so real single-word fixes like `Helo → Hello` rank #1 above split-word noise), skipping URLs, `/commands`, `snake_case`, `ALL_CAPS`, numbers, and common AI/tech terms. Right-click any underlined word for instant fix suggestions, **Add to dictionary** (`~/.config/ollama-gui/dictionary.txt`), or session ignore. While typing at the end of a line, Fish-shell style **inline ghost text** predicts whole-prompt continuations from the active session's history as well as active-session terms (3+ chars) and English words (4+ chars) with zero popups or flicker—press **`Tab`** or **`Right`** to accept, or keep typing to ignore; press **`Ctrl+Space`** anytime to open the compact multi-choice + typo-fix menu (`Tab`, `Right`, or `Enter` accepts).
+  - **`` Reverse prompt history search (`Ctrl+R`) & persisted history:** Terminal-style in-window lookup filtering the active session's sent prompts live (multi-token case-insensitive match), persisted per session across restarts in `~/.ollama_gui.json` (and backfilled from existing chat/ComfyUI transcripts), plus **`Up`/`Down`** (at line 1 / empty) and **`Ctrl+Up`/`Ctrl+Down`** step recall. Clearing Prompt via **`Ctrl+L`** (or Vim `:clear`/`:q`) automatically saves the cleared text into the session's prompt history so **`↑`** or **`Ctrl+Z`** restores it anytime.
   - **`` Steady / Blinking cursor toggle (default steady/OFF, persisted):** Keeps the text cursor steady by default (`insertofftime=0`) with one-click toggle in the vertical Prompt rail.
 - **Modern editor ergonomics:** Full `Undo`/`Redo` (`Ctrl+Z` / `Ctrl+Shift+Z`), word delete (`Ctrl+BackSpace` / `Ctrl+Delete`), **per-session draft preservation** across session switches, and a clean Hyprland-safe in-window **right-click context menu** (spell fixes, Undo/Redo, Cut/Copy/Paste/Select All/Clear — dismisses immediately on outside click, `Esc`, or focus loss).
 
@@ -211,7 +211,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Alt+Enter` | Send exact literal prompt directly to ComfyUI — skips LLM (when ` Diffusion` is enabled — keeps Prompt text for quick tweaks) |
 | `Alt+Shift+Enter` | Render latest ` ```prompt ` card directly in ComfyUI — skips LLM (`/render`) |
 | `/` (in Prompt box) | Open live slash-command autocomplete menu (`/render`, `/draw`, `/comfy`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow`, `/compact`, `/vim`, `/spell`) |
-| `Tab` / `Right` (`Ctrl+Space`) | Accept Fish-style inline ghost autocomplete / open multi-choice menu on demand |
+| `Tab` / `Right` (`Ctrl+Space`) | Accept Fish-style inline ghost / history suggestion; `Ctrl+Space` opens multi-choice menu (`Tab`/`Right`/`Enter` accepts) |
 | `Ctrl+R` | Open terminal-style reverse prompt history search (active session) |
 | `Ctrl+L` | Clear Prompt text (saved to prompt history; undoable with `Ctrl+Z` or `↑`) |
 | `Up` / `Down` (`Ctrl+Up`/`Down`) | Recall previous / next prompt in active session |
@@ -219,10 +219,10 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+BackSpace` / `Ctrl+Delete` | Delete word left / right in Prompt |
 | `Ctrl+C`/`V`/`X` & `Ctrl+Shift+V` | Copy / Paste / Cut in Prompt (works in all Vim modes) |
 | `Ctrl+M` | Toggle **` Markdown`** / Raw text view |
-| `Ctrl+F` | Find in Results — active session (optional `.*` Regex / `Aa` Match case) |
-| `Ctrl+Shift+F` | Global Search across all sessions (optional `.*` Regex / `All session data`) |
+| `Ctrl+F` | Find in Results — active session (`Enter`/`F3` next, `Shift+Enter`/`Shift+F3` prev, optional `.*` Regex / `Aa` Match case) |
+| `Ctrl+Shift+F` | Global Search across all sessions (optional `.*` Regex / `Aa` Match case / `All session data`) |
 | `Ctrl+.` | Stop active generation or preload |
-| `Esc` | Close open popup / enter Vim Normal mode / focus Prompt |
+| `Esc` | Close bar/popup / cancel in-place edit / enter Vim Normal mode / focus Prompt |
 | `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |
 | `Ctrl+,` | Open Theme & Font editor |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
@@ -268,6 +268,12 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 
 ```sh
 sudo pacman -S python tk python-ttkbootstrap python-markdown-it-py python-pillow wl-clipboard
+```
+
+Optional (for live Prompt spellcheck & dictionary word autocomplete):
+
+```sh
+sudo pacman -S hunspell hunspell-en_us
 ```
 
 Symlink into `~/.local/bin` and `~/.local/share/applications`:
@@ -317,4 +323,4 @@ Flip **` Diffusion`** ON next to `Thinking` (**`Ctrl+Shift+G`**, saved per se
 
 ---
 
-User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Diffusion` / `Online` / `Images` toggles and ComfyUI workflow/batch overrides, global ComfyUI server URL, thumbnail size & output directory, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`). Resized inline image thumbnails are cached in `~/.cache/ollama-gui/images/`, ComfyUI API workflows live in `~/.config/ollama-gui/comfy-workflows/`, and full-res ComfyUI outputs save to `~/Pictures/ollama-gui/<session>/`.
+User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session prompt history & unsent drafts, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Diffusion` / `Online` / `Images` toggles and ComfyUI workflow/batch overrides, global ComfyUI server URL, thumbnail size & output directory, per-session skills/compression badges, Vim/spellcheck/cursor-blink toggles, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`). Personal spellcheck words save to `~/.config/ollama-gui/dictionary.txt`, resized inline image thumbnails are cached in `~/.cache/ollama-gui/images/`, ComfyUI API workflows live in `~/.config/ollama-gui/comfy-workflows/`, and full-res ComfyUI outputs save to `~/Pictures/ollama-gui/<session>/`.
