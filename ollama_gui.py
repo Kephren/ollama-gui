@@ -3836,9 +3836,23 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-KP_Enter>", self._on_submit_shortcut)
         self.prompt_text.bind("<Control-Shift-Return>", self._on_direct_search_shortcut)
         self.prompt_text.bind("<Control-Shift-KP_Enter>", self._on_direct_search_shortcut)
+        self.prompt_text.bind("<Alt-Return>", self._on_direct_comfy_shortcut)
+        self.prompt_text.bind("<Alt-KP_Enter>", self._on_direct_comfy_shortcut)
         self.prompt_text.focus_set()
 
-        # Bottom row below Prompt: Universal status bar (left) + optional direct search [] + Send/Stop (right)
+        # Bottom row below Prompt: Universal status bar (left) + optional [] ComfyUI + [] Search + Send/Stop (right)
+        self.direct_comfy_btn = ttk.Button(
+            self.body_host,
+            text="\uf1fc",
+            command=self._on_direct_comfy,
+            style="SymbolOutline.TButton",
+            width=2,
+            cursor="hand2",
+        )
+        self._attach_tooltip(
+            self.direct_comfy_btn,
+            "Send exact prompt directly to ComfyUI — skips LLM (Alt+Enter)",
+        )
         self.direct_search_btn = ttk.Button(
             self.body_host,
             text="\uf002",
@@ -3984,6 +3998,7 @@ class OllamaGUI(Window):
         # Keep right-anchored controls stacked above left strips if the window gets very narrow
         self.telemetry_frame.lift()
         self.session_combo.lift()
+        self.direct_comfy_btn.lift()
         self.direct_search_btn.lift()
         self.submit_btn.lift()
         self.model_right.lift()
@@ -4294,7 +4309,11 @@ class OllamaGUI(Window):
                 self.comfy_btn.configure(text="\uf1fc  ComfyUI", style="AccentOutline.TButton")
             else:
                 self.comfy_btn.configure(text="\uf1fc  ComfyUI", style="TButton")
+        if hasattr(self, "direct_comfy_btn"):
+            self.direct_comfy_btn.configure(state="disabled" if self._busy else "normal")
         self._update_skills_button()
+        if hasattr(self, "body_host") and self._last_body_w > 0:
+            self._layout_body()
 
     def _comfy_tooltip_text(self) -> str:
         enabled = bool(self.comfy_var.get())
@@ -4454,6 +4473,7 @@ class OllamaGUI(Window):
             28,
             self.submit_btn.winfo_reqheight(),
             self.direct_search_btn.winfo_reqheight(),
+            self.direct_comfy_btn.winfo_reqheight(),
         )
         send_w = max(84, self.submit_btn.winfo_reqwidth())
         status_h = max(20, self.status_label.winfo_reqheight())
@@ -4504,15 +4524,26 @@ class OllamaGUI(Window):
 
         bot_row_y = h - bot_row_h
         status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
+        next_right_x = w - 15 - send_w
         if self.auto_search_var.get():
             ds_w = max(send_h, self.direct_search_btn.winfo_reqwidth() + 4)
-            status_w = max(60, (w - 15 - send_w - ds_w - 16) - text_left)
-            self._place_if_changed(self.direct_search_btn, w - 15 - send_w - 6, bot_row_y, ds_w, send_h, anchor="ne")
+            next_right_x -= 6
+            self._place_if_changed(self.direct_search_btn, next_right_x, bot_row_y, ds_w, send_h, anchor="ne")
             self.direct_search_btn.lift()
+            next_right_x -= ds_w
         else:
             self.direct_search_btn.place_forget()
             self._place_cache.pop(self.direct_search_btn, None)
-            status_w = max(60, (w - 15 - send_w - 10) - text_left)
+        if self.comfy_var.get():
+            dc_w = max(send_h, self.direct_comfy_btn.winfo_reqwidth() + 4)
+            next_right_x -= 6
+            self._place_if_changed(self.direct_comfy_btn, next_right_x, bot_row_y, dc_w, send_h, anchor="ne")
+            self.direct_comfy_btn.lift()
+            next_right_x -= dc_w
+        else:
+            self.direct_comfy_btn.place_forget()
+            self._place_cache.pop(self.direct_comfy_btn, None)
+        status_w = max(60, (next_right_x - 10) - text_left)
         self._place_if_changed(self.status_label, text_left, status_y, status_w, status_h)
         self._place_if_changed(self.submit_btn, w - 15, bot_row_y, send_w, send_h, anchor="ne")
 
@@ -4799,6 +4830,8 @@ class OllamaGUI(Window):
                 self.status_var.set(payload)
             elif message_type == "done":
                 self._on_generation_finished(payload)
+            elif message_type == "comfy_done":
+                self._on_direct_comfy_finished(payload)
             elif message_type == "compact_done":
                 self._on_compact_finished(payload)
             elif message_type == "preload_done":
@@ -5275,6 +5308,8 @@ class OllamaGUI(Window):
                 self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
         if hasattr(self, "direct_search_btn"):
             self.direct_search_btn.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "direct_comfy_btn"):
+            self.direct_comfy_btn.configure(state="disabled" if busy else "normal")
 
     def _on_stop_generation(self) -> str:
         if not self._busy:
@@ -5364,6 +5399,88 @@ class OllamaGUI(Window):
 
     def _on_direct_search(self) -> None:
         self._on_generate(direct_web_search=True)
+
+    def _on_direct_comfy_shortcut(self, _event: object) -> str:
+        if not self.comfy_var.get():
+            self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) to render directly in ComfyUI")
+            return "break"
+        self._on_direct_comfy()
+        return "break"
+
+    def _on_direct_comfy(self) -> None:
+        ThemedDropdown.close_any()
+        if self._busy:
+            self.status_var.set("Busy — click Stop (Ctrl+.) to cancel")
+            return
+        if not self.session_var.get():
+            self.status_var.set("Select or create a session first")
+            return
+        if not self.comfy_var.get():
+            self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first")
+            return
+        prompt = self.prompt_text.get("1.0", "end").strip()
+        if not prompt:
+            messagebox.showwarning("Prompt required", "Please enter an image prompt to send to ComfyUI.")
+            return
+
+        self.prompt_text.delete("1.0", "end")
+        self.prompt_text.mark_set("insert", "1.0")
+        self.prompt_text.see("1.0")
+
+        self._cancel_event.clear()
+        self._active_resp = None
+        self._output_autoscroll = True
+        self._update_scroll_bottom_btn(1.0)
+        self._set_busy_ui(True)
+        self._autoname_session_from_prompt(prompt)
+        session_name = self.session_var.get()
+        comfy_cfg = self._session_comfy_config(session_name)
+        wf_label = Path(str(comfy_cfg.get("workflow") or "")).stem or "ComfyUI"
+        self.status_var.set(f"\uf1fc  Sending exact prompt to ComfyUI ({wf_label})...")
+        self.prompt_text.focus_set()
+
+        threading.Thread(
+            target=self._direct_comfy_thread,
+            args=(prompt, comfy_cfg, session_name, wf_label),
+            daemon=True,
+        ).start()
+
+    def _direct_comfy_thread(
+        self,
+        prompt: str,
+        comfy_cfg: dict[str, object],
+        session_name: str,
+        wf_label: str,
+    ) -> None:
+        self._send_to_queue("append", f"\n\n[model: ComfyUI ({wf_label})]\n> {prompt}\n\n")
+        try:
+            _tool_res, callout = self._execute_web_tool_call(
+                "generate_image",
+                {"prompt": prompt},
+                images_enabled=False,
+                comfy_enabled=True,
+                comfy_cfg=comfy_cfg,
+                session_name=session_name,
+            )
+            if callout:
+                self._send_to_queue("append", callout)
+            if self._cancel_event.is_set():
+                self._send_to_queue("append", "[stopped] ComfyUI generation cancelled.\n")
+                self._send_to_queue("comfy_done", "cancelled")
+            else:
+                self._send_to_queue("comfy_done", None)
+        except Exception as exc:
+            self._send_to_queue("append", f"\n[error] ComfyUI request failed: {exc}\n")
+            self._send_to_queue("comfy_done", exc)
+
+    def _on_direct_comfy_finished(self, error_obj: object) -> None:
+        self._set_busy_ui(False)
+        self._schedule_render(immediate=True)
+        if error_obj == "cancelled":
+            self.status_var.set("Stopped ComfyUI generation")
+        elif error_obj:
+            self.status_var.set("ComfyUI generation failed")
+        self._save_config()
 
     def _on_generate(self, direct_web_search: bool = False) -> None:
         ThemedDropdown.close_any()
@@ -10071,6 +10188,7 @@ class OllamaGUI(Window):
                 [
                     ("Ctrl + Enter", "Send prompt"),
                     ("Ctrl + Shift + Enter", "Direct web search + AI summary (Online)"),
+                    ("Alt + Enter", "Direct ComfyUI render — exact prompt (Diffusion)"),
                     ("Ctrl + .", "Stop generation or preload"),
                     ("Esc", "Close popup / focus Prompt"),
                     ("Ctrl + /", "Toggle this shortcuts sheet"),
