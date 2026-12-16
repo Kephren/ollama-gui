@@ -12058,8 +12058,9 @@ class OllamaGUI(Window):
         online = bool(self.auto_search_var.get())
         formatted = bool(self.formatted_mode_var.get())
         if hasattr(self, "submit_btn") and not self._busy:
-            send_label = "\uf0ac  Send" if online else "\uf1d8  Send"
-            self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
+            if self._editing_workspace_file is None and self._pending_edit_turn is None:
+                send_label = "\uf0ac  Send" if online else "\uf1d8  Send"
+                self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
         if hasattr(self, "direct_search_btn"):
             self.direct_search_btn.configure(state="disabled" if self._busy else "normal")
         if hasattr(self, "images_cb"):
@@ -13548,7 +13549,7 @@ class OllamaGUI(Window):
                 self.submit_btn.configure(text="\uf04d  Stop", style="Danger.TButton", command=self._on_stop_generation)
             elif self._editing_workspace_file is not None:
                 self.submit_btn.configure(
-                    text="\uf0c7  Commit",
+                    text="\uf00c  Commit",
                     style="Accent.TButton",
                     command=lambda: self._save_workspace_file_from_prompt(close_after=True),
                 )
