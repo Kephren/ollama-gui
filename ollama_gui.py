@@ -5701,6 +5701,9 @@ class OllamaGUI(Window):
         return None
 
     def _on_prompt_right_key(self, _e: tk.Event) -> str | None:
+        if self._ac_popup is not None:
+            self._accept_ac_selection()
+            return "break"
         if self.vim_mode_var.get() and self._vim_mode != "insert":
             return self._vim_move_cursor("l")
         if self._ghost_suffix:
@@ -5713,7 +5716,8 @@ class OllamaGUI(Window):
             self._accept_slash_selection(execute_if_complete=True)
             return "break"
         if self._ac_popup is not None:
-            self._close_ac_popup()
+            self._accept_ac_selection()
+            return "break"
         self._clear_ghost_text()
         return None
 
@@ -5755,10 +5759,11 @@ class OllamaGUI(Window):
         except tk.TclError:
             self.prompt_text.tag_configure("spell_error", underline=True)
         mono_sz = self._font_size
+        ghost_fg = _blend_hex(_blend_hex(self._theme["text"], self._theme["accent"], 0.25), self._theme["panel"], 0.34)
         self.prompt_text.tag_configure(
             "ac_ghost",
-            foreground=self._theme["muted"],
-            font=("monospace", mono_sz, "italic"),
+            foreground=ghost_fg,
+            font=("monospace", mono_sz),
         )
         # Ensure high-contrast dark text on accent highlight inside Prompt (matches Sessions & dropdowns)
         self.prompt_text.tag_configure(
@@ -6357,12 +6362,51 @@ class OllamaGUI(Window):
         # Only render inline ghost text at end-of-line so existing text never shifts rightward!
         if char_after not in ("", "\n"):
             return
+
+        # 1. True Fish-shell history continuation: if current single-line input (3+ chars) prefixes a recent session prompt
+        raw_clean = self._get_prompt_text_clean()
+        if len(raw_clean) >= 3 and "\n" not in raw_clean and ins == t.index("end-1c"):
+            low_raw = raw_clean.lower()
+            hist = self._get_session_prompt_history()
+            for prev_p in reversed(hist[-60:]):
+                if "\n" in prev_p:
+                    first_ln = prev_p.splitlines()[0]
+                else:
+                    first_ln = prev_p
+                if len(first_ln) > len(raw_clean) and first_ln.lower().startswith(low_raw):
+                    suffix = first_ln[len(raw_clean) :]
+                    if suffix:
+                        try:
+                            prev_undo = bool(int(t.cget("undo")))
+                            if prev_undo:
+                                t.configure(undo=False)
+                            try:
+                                t.insert(ins, suffix, ("ac_ghost",))
+                                t.mark_set("insert", ins)
+                            finally:
+                                if prev_undo:
+                                    t.configure(undo=True)
+                            self._ghost_suffix = suffix
+                            self._ghost_word_start = "1.0"
+                            self._ghost_full_word = raw_clean + suffix
+                            return
+                        except Exception:
+                            self._clear_ghost_text()
+                            return
+
+        # 2. Inline word completion (2+ chars for active-session vocab, 3+ chars for Hunspell dict excluding tiny stop words)
         found = self._ac_prefix_at_cursor()
         if found is None:
             return
         prefix, start_idx, end_idx = found
-        if len(prefix) < 3:
+        if len(prefix) < 2:
             return
+        _tiny_stop = {
+            "the", "and", "for", "are", "but", "not", "you", "all", "can", "had",
+            "her", "was", "one", "our", "out", "has", "his", "how", "its", "may",
+            "new", "now", "old", "see", "two", "way", "who", "did", "get", "let",
+            "put", "say", "she", "too", "use", "with", "that", "this", "from",
+        }
         items = self._spell_checker.complete_prefix(
             prefix,
             session_words=self._active_session_vocab(),
@@ -6370,7 +6414,6 @@ class OllamaGUI(Window):
         )
         if not items:
             return
-        # Pick best prefix match: allow 3+ chars for active-session vocab (✦), require 4+ chars for general dictionary
         chosen: str | None = None
         low_p = prefix.lower()
         for word, kind in items:
@@ -6378,7 +6421,7 @@ class OllamaGUI(Window):
                 continue
             if not word.lower().startswith(low_p) or len(word) <= len(prefix):
                 continue
-            if kind == "session" or len(prefix) >= 4:
+            if kind == "session" or (len(prefix) >= 3 and low_p not in _tiny_stop):
                 chosen = word
                 break
         if not chosen:
