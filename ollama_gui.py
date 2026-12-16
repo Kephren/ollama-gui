@@ -940,10 +940,26 @@ _VISUAL_PROMPT_RE = re.compile(
 
 _LOOKUP_PHOTO_RE = re.compile(
     r"\b(?:look\s+up|lookup|find\s+(?:a\s+|me\s+)?(?:photo|photos|picture|pictures|image|images)|"
+    r"show\s+(?:me\s+)?(?:a\s+|some\s+)?(?:photo|photos|picture|pictures|pic|pics|image|images)\s+of|"
     r"real\s+(?:photo|photos|picture|pictures|image|images)|"
     r"what\s+(?:does|do|did)\b.{1,60}\blook\s+like|"
     r"who\s+is\b|search\s+(?:the\s+web|online|for)|wikipedia|wikimedia|"
     r"from\s+the\s+(?:web|internet)|on\s+the\s+(?:web|internet)|latest\s+news)\b",
+    re.IGNORECASE,
+)
+
+_PROMPT_DRAFTING_RE = re.compile(
+    r"\b(?:write|draft|craft|refine|tweak|adjust|improve|discuss|brainstorm|articulate|rewrite|edit)\b.{0,40}\bprompt\b",
+    re.IGNORECASE,
+)
+
+_META_RENDER_QUESTION_RE = re.compile(
+    r"^\s*(?:why|how|what|when|where|can\s+you\s+explain|explain|tell\s+me\s+about)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_RENDER_ACTION_RE = re.compile(
+    r"\b(?:and\s+(?:render|draw|generate)|then\s+(?:render|draw|generate)|send\s+(?:it|this|that)?\s*to\s+comfy(?:ui)?)\b",
     re.IGNORECASE,
 )
 
@@ -1047,13 +1063,18 @@ def _route_turn_tools(
             "allow_web": False,
             "allow_web_images": False,
             "allow_comfy": comfy_enabled,
-            "mode_hint": "The user explicitly invoked /draw: craft the image prompt (applying any active prompt skill) and call `generate_image` once.",
+            "require_comfy": comfy_enabled,
+            "mode_hint": (
+                "The user explicitly invoked /draw: craft the image prompt (applying any active prompt skill) "
+                "and invoke `generate_image` once in THIS turn. Never claim a render finished without calling `generate_image`."
+            ),
         }
     if slash_cmd == "/prompt":
         return {
             "allow_web": False,
             "allow_web_images": False,
             "allow_comfy": False,
+            "require_comfy": False,
             "mode_hint": (
                 "The user invoked /prompt (draft-only mode). Do NOT generate or render an image. "
                 "Articulate/refine the image prompt and place the exact ready-to-render prompt inside a fenced ```prompt block."
@@ -1064,6 +1085,7 @@ def _route_turn_tools(
             "allow_web": online_enabled,
             "allow_web_images": online_enabled and images_enabled,
             "allow_comfy": False,
+            "require_comfy": False,
             "mode_hint": "The user invoked /pic: call `image_search` to show real Wikipedia/Wikimedia photos. Do NOT draw an image.",
         }
     if slash_cmd == "/web":
@@ -1071,18 +1093,22 @@ def _route_turn_tools(
             "allow_web": online_enabled,
             "allow_web_images": online_enabled and images_enabled,
             "allow_comfy": False,
+            "require_comfy": False,
             "mode_hint": "The user invoked /web: call `web_search` (and `web_fetch` if needed) to answer with clickable citations.",
         }
 
     # Natural message gating (resets cleanly on every turn!)
     is_lookup = bool(_LOOKUP_PHOTO_RE.search(prompt))
-    is_render = bool(_RENDER_TRIGGER_RE.search(prompt))
+    is_drafting = bool(_PROMPT_DRAFTING_RE.search(prompt)) and not bool(_EXPLICIT_RENDER_ACTION_RE.search(prompt))
+    is_meta_q = bool(_META_RENDER_QUESTION_RE.search(prompt))
+    is_render = bool(_RENDER_TRIGGER_RE.search(prompt)) and not is_drafting and not is_meta_q
 
     if is_lookup and not is_render:
         return {
             "allow_web": online_enabled,
             "allow_web_images": online_enabled and images_enabled,
             "allow_comfy": False,
+            "require_comfy": False,
             "mode_hint": "",
         }
     if is_render and comfy_enabled:
@@ -1090,13 +1116,20 @@ def _route_turn_tools(
             "allow_web": False,
             "allow_web_images": False,
             "allow_comfy": True,
-            "mode_hint": "",
+            "require_comfy": True,
+            "mode_hint": (
+                "The user is explicitly asking you to render an image right now. "
+                "You MUST actually invoke the `generate_image` tool call in THIS turn — NEVER reply 'done', "
+                "'the render is complete', or claim an image was generated without first executing a real `generate_image` tool call. "
+                "If the user said 'render it' / 'try it' / 'test it' / 'reroll', pass the exact latest image prompt from the conversation to `generate_image`."
+            ),
         }
     # Default conversational / prompt-drafting turn: withhold generate_image so brainstorming never triggers ComfyUI!
     return {
         "allow_web": online_enabled,
         "allow_web_images": online_enabled and images_enabled,
         "allow_comfy": False,
+        "require_comfy": False,
         "mode_hint": "",
     }
 
@@ -7013,6 +7046,7 @@ class OllamaGUI(Window):
         allow_web = bool(route.get("allow_web", False)) and effective_mode == "online" and model_supports_tools
         allow_web_imgs = bool(route.get("allow_web_images", False)) and allow_web and images_enabled
         allow_comfy = bool(route.get("allow_comfy", False)) and comfy_enabled and model_supports_tools
+        require_comfy = bool(route.get("require_comfy", False)) and allow_comfy
         route_hint = str(route.get("mode_hint") or "").strip()
 
         use_any_tools = allow_web or allow_comfy
@@ -7094,6 +7128,7 @@ class OllamaGUI(Window):
         max_rounds = (MAX_TOOL_ROUNDS + 1) if use_any_tools else 1
         tools_active = use_any_tools
         comfy_ran_this_turn = False
+        retried_comfy_tool = False
 
         try:
             for round_idx in range(max_rounds):
@@ -7101,10 +7136,18 @@ class OllamaGUI(Window):
                     stopped_reason = "cancelled"
                     break
 
+                # When the user explicitly asked to render, buffer round-0 prose until we know
+                # whether the model actually emitted generate_image (prevents fake "Done!" text).
+                defer_round_content = bool(
+                    require_comfy and tools_active and round_idx == 0 and not comfy_ran_this_turn and not retried_comfy_tool
+                )
+                buffered_round_content: list[str] = []
+
                 payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
                 if think_mode is not None:
-                    # Skip verbose second thinking monologue on post-ComfyUI closing confirmation
-                    payload["think"] = False if (round_idx > 0 and comfy_ran_this_turn) else think_mode
+                    # Skip verbose thinking on post-ComfyUI closing confirmation OR fast corrective tool-call retry
+                    skip_think = (round_idx > 0 and comfy_ran_this_turn) or (retried_comfy_tool and not comfy_ran_this_turn)
+                    payload["think"] = False if skip_think else think_mode
                 if options:
                     payload["options"] = options
                 if tools_active and active_tool_schemas and round_idx < MAX_TOOL_ROUNDS:
@@ -7182,9 +7225,12 @@ class OllamaGUI(Window):
                                 in_thinking = False
                                 loop_tail = ""
                                 self._send_to_queue("append", "\n[/thinking]\n\n")
-                            self._send_to_queue("append", content)
+                            if defer_round_content:
+                                buffered_round_content.append(content)
+                            else:
+                                self._send_to_queue("append", content)
+                                assistant_chunks.append(content)
                             round_content_parts.append(content)
-                            assistant_chunks.append(content)
                             loop_tail = (loop_tail + content)[-2400:]
                             stream_chunks += 1
 
@@ -7246,8 +7292,13 @@ class OllamaGUI(Window):
                 if stopped_reason is not None:
                     break
 
-                # If the model requested web tools (and we have rounds left), execute them and continue!
+                # If the model requested web/ComfyUI tools (and we have rounds left), execute them and continue!
                 if round_tool_calls and tools_active and round_idx < MAX_TOOL_ROUNDS:
+                    if buffered_round_content:
+                        flushed = "".join(buffered_round_content)
+                        self._send_to_queue("append", flushed)
+                        assistant_chunks.append(flushed)
+                        buffered_round_content.clear()
                     messages.append(
                         {
                             "role": "assistant",
@@ -7314,6 +7365,38 @@ class OllamaGUI(Window):
                     self._send_to_queue("status", f"\uf0ac  Synthesizing answer with {model}...")
                     continue
 
+                # Guard against long-history imitation where the model says "The render is complete" without calling generate_image!
+                if (
+                    defer_round_content
+                    and not round_tool_calls
+                    and tools_active
+                    and not comfy_ran_this_turn
+                    and not retried_comfy_tool
+                    and round_idx < MAX_TOOL_ROUNDS
+                ):
+                    retried_comfy_tool = True
+                    missed_txt = "".join(round_content_parts).strip()
+                    buffered_round_content.clear()
+                    if missed_txt:
+                        messages.append({"role": "assistant", "content": missed_txt})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Nothing was rendered because you did not emit a `generate_image` tool call. "
+                                "Call `generate_image` RIGHT NOW with the intended image prompt (omit workflow/aspect_ratio/megapixels/batch_count unless explicitly requested)."
+                            ),
+                        }
+                    )
+                    self._send_to_queue("status", f"\uf1fc  Triggering ComfyUI render with {model}...")
+                    continue
+
+                if buffered_round_content:
+                    flushed = "".join(buffered_round_content)
+                    self._send_to_queue("append", flushed)
+                    assistant_chunks.append(flushed)
+                    buffered_round_content.clear()
+
                 # No tool calls emitted -> final answer complete!
                 break
 
@@ -7324,7 +7407,14 @@ class OllamaGUI(Window):
                 self._send_to_queue("done", "loop")
             else:
                 if final_metrics is not None:
-                    final_metrics["assistant_text"] = "".join(assistant_chunks)
+                    hist_asst = "".join(assistant_chunks).strip()
+                    if comfy_ran_this_turn:
+                        hist_asst = (
+                            f"[Executed generate_image tool — rendered in ComfyUI]\n{hist_asst}"
+                            if hist_asst
+                            else "[Executed generate_image tool — rendered in ComfyUI]"
+                        )
+                    final_metrics["assistant_text"] = hist_asst
                     self._send_to_queue("metrics", final_metrics)
                 self._send_to_queue("done", None)
         except error.URLError as exc:
