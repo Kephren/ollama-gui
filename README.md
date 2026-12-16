@@ -16,7 +16,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 - **True multi-window concurrency:** Run as many windows side by side as you like — live PID presence tracking flags remotely open sessions in amber (``), `fcntl.flock` atomic merge-saves prevent cross-window data loss, and an interactive **`Session Already Open`** modal lets you switch, **`Fork`**, start **`Fresh`**, or **`Force`** open cleanly.
 - **Long-context & GPU mastery:** Real background auto-compression at 85% `num_ctx` (plus on-demand compaction and auto-compressed session forking), one-click VRAM preloading, live `Ctx:` / `GPU %` / `tk/s` telemetry, instant stream cancellation, and an automatic repetition-loop circuit breaker.
 - **Full AST Markdown, LaTeX & Thinking output:** Powered by `markdown-it-py` for exact-width GFM tables, nested blockquotes & GitHub alerts, Unicode LaTeX math, formatted `[thinking]` cards, instant `Formatted`/`Raw` toggling, and drag-to-copy selection in Response.
-- **Private-first Hybrid Online Mode & Inline Images (zero API keys, zero Docker):** Local/offline by default (`  Send`); flip **` Online`** (saved per session) for AI-first native tool-calling (live web search + webpage reading only when the model actually needs external facts) plus a one-click **`[]`** button next to `Send` for direct web search + AI summaries with clickable browser links. Optionally flip **` Images`** (requires `Online`, saved per session) to embed crisp Wikimedia/Wikipedia photos and article preview images inline right inside Response.
+- **Private-first Hybrid Online Mode, Inline Images & LAN ComfyUI (zero API keys, zero Docker):** Local/offline by default (`  Send`). Flip **` ComfyUI`** (`Ctrl+Shift+G`, completely independent of `Online`) to generate images on your own local/remote ComfyUI server using exported API workflows (`~/.config/ollama-gui/comfy-workflows/`), with full-res PNGs saved to `~/Pictures/ollama-gui/` and rendered inline automatically. Flip **` Online`** (saved per session) for AI-first native tool-calling (web search + webpage reading) plus **`[]`** direct web search + AI summaries, and optionally **` Images`** for Wikimedia/Wikipedia photos & article previews.
 - **Reusable per-session Skills & desktop-native polish:** Pin live-reloaded `SKILL.md` prompts at index `0` for KV-cache reuse, enjoy flicker-free single-pass resizing with a collapsible sidebar, inline Session switcher, sticky Response auto-scroll (`` jump-to-bottom), Hyprland-safe dropdowns/tooltips, 3-plane keyboard shortcuts (`Ctrl+/`), custom SVG app icon, and live Omarchy theme syncing.
 
 ---
@@ -39,7 +39,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [»] API: [http://192.168.1.50:11434] [  Save API] [  Theme] [  Skills (1)]                   │
+│ [»] API: [http://192.168.1.50:11434] [  Save API] [  Theme] [  Skills (1)] [  ComfyUI]      │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ [] [gemma4:26b                            ▾] [][65,536 ✦ ▾] [][1 ✦ ▾] [][1.15 ▾] [↻]        │
 │ [●] Formatted                                    [] Ctx: 9.8k/65.5k [██░] GPU 100% 39.8 tk/s   │
@@ -49,7 +49,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 │ │ ┃ TIP: Keep Turbo LoRA at 0.8–0.9 and bump steps to 8 if outputs look overcooked.         │ │ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
 │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
-│ [●] Thinking   [○]   Online   [○]   Images                                [ComfyUI         ▾] │
+│ [●] Thinking   [○]   ComfyUI   [○]   Online   [○]   Images               [ComfyUI         ▾] │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │                                                                                           │█│ │
 │ └───────────────────────────────────────────────────────────────────────────────────────────┴─┘ │
@@ -120,6 +120,11 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **AI-first Online mode (`  Send`):** Turning `Online` ON switches the Send button to **`  Send`** and equips tool-capable models (auto-detected via `/api/show`) with pure-stdlib live web search (DuckDuckGo Lite snippets) and SSRF-safe webpage reading (HTML-to-text, capped at 3 tool rounds, with alias-tolerant tool/argument dispatch and natural replies without internal tool jargon). The model thinks first and answers locally whenever possible, calling the web only when live/uncertain facts are needed and streaming clickable `[Title](url)` citations (opening in your default browser via non-blocking `xdg-open`). Models without tool support gracefully fall back to direct search.
   - **Direct Web Search + AI Summary (`[]` next to `Send`, `Ctrl+Shift+Enter`):** Visible only when `Online` is ON; immediately runs a fast DuckDuckGo Lite snippet search and asks the model to organize and summarize the results with clickable source links. Rate-limit / anti-bot challenges are clearly reported in the status bar and Response callout without crashing.
   - **Optional Inline Images (` Images` toggle, `Ctrl+Shift+I`, saved per session, requires `Online`):** Disabled whenever `Online` is OFF (guaranteeing zero background image requests in local mode). When enabled, equips tool-capable models (and visual direct searches) with official **Wikipedia `pageimages` + Wikimedia Commons JSON API** photo lookup (canonical lead portraits + filtered JPEG/PNG/WebP photos with `utm_*` tracking parameters stripped — zero fragile scraping) plus **`og:image` / `twitter:image`** article preview extraction during webpage reads. Thumbnails prefetch asynchronously in the background the moment image lookup returns (SSRF-validated, capped at 8 MB, EXIF-oriented), resize smoothly with Pillow into a compact clickable horizontal filmstrip that pops in seamlessly (clicking opens full-size in your default browser; failed/offline images fall back cleanly to clickable links), and stay fast and lean via a bounded LRU RAM cache + `~/.cache/ollama-gui/images/` disk cache. Toggling `Formatted` off shows the raw Markdown `![...](url)`.
+- **Private LAN ComfyUI Text-to-Image (` ComfyUI` toggle `Ctrl+Shift+G` & settings modal `Alt+G`):**
+  - **100% local/private & independent of `Online`:** Runs directly against your own local or remote ComfyUI HTTP API (`/prompt`, `/queue`, `/history`, `/view`, `/interrupt`, `/system_stats`, `/object_info`) with zero internet access required.
+  - **Workflow templates (`~/.config/ollama-gui/comfy-workflows/*.json`):** Drop any ComfyUI **Export (API)** workflow JSONs (e.g. `moss-turbo.json`, `moss-quality.json`, `qwen-turbo.json`, `qwen-quality.json`). Auto-detects Positive/Negative `CLIPTextEncode`, `SeedNode` / `KSampler` seed, `ResolutionSelector` (`megapixels` + `aspect_ratio`) or `EmptyLatentImage` (`width`/`height`), and `KSampler` defaults.
+  - **ComfyUI Settings modal (top-bar `  ComfyUI`, `Alt+G`):** Configure server URL (with async **Test** button showing remote GPU/VRAM and pulling live `ResolutionSelector` & `KSampler` dropdown choices), per-session workflow selection, optional initial overrides (`✦` = workflow default) for **Megapixels** (with a Max MP safety cap), **Aspect Ratio**, **Steps**, **CFG**, **Sampler**, **Scheduler**, and local output directory (`~/Pictures/ollama-gui`).
+  - **Conversational rendering & iteration:** Tool-capable models receive `generate_image` (auto-enabling [`skills/comfyui/SKILL.md`](skills/comfyui/SKILL.md)) and apply any attached prompt-crafting skills (e.g. `moss` or `qwen-image`) before dispatching. Ask naturally to *"make it 2 megapixels, same seed"*, *"try 16:9"*, or *"switch to moss-quality"*. Clicking **Stop (`Ctrl+.`)** sends `/interrupt` to ComfyUI. Finished full-res PNGs save to `~/Pictures/ollama-gui/<session>/`, render inline immediately (even with `Online`/`Images` OFF), and open in your default image viewer on click.
 
 ### Loop Protection & Stream Control
 - **Transforming `  Send` / `  Stop` button (`Ctrl+.`):** Fixed-width button aligned with the right edge of the Prompt/Response scrollbars; turns into a red **Stop** button while generating or preloading, immediately closing the HTTP stream so Ollama aborts GPU work.
@@ -128,7 +133,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 
 ### Per-Session Skills (`SKILL.md` / `SKILLS.md`)
 - **Top-bar `  Skills` picker (`Skills (N)` when active, `Alt+K`):** Attach one or more Markdown skill files per session, with live token estimates and hover summary tooltip.
-- **Bundled auto-enabled feature skills (`skills/`):** Ships self-contained [`skills/web-search/SKILL.md`](skills/web-search/SKILL.md) and [`skills/image-search/SKILL.md`](skills/image-search/SKILL.md) inside the repo — automatically pinned when **` Online`** and **` Images`** are toggled ON (and zero tokens when OFF), shown with `[auto: Online]` / `[auto: Images]` badges in the Skills tooltip and picker. Attaching your own custom `web-search` or `image-search` skill cleanly overrides the bundled copy without duplicating.
+- **Bundled auto-enabled feature skills (`skills/`):** Ships self-contained [`skills/web-search/SKILL.md`](skills/web-search/SKILL.md), [`skills/image-search/SKILL.md`](skills/image-search/SKILL.md), and [`skills/comfyui/SKILL.md`](skills/comfyui/SKILL.md) inside the repo — automatically pinned when **` Online`**, **` Images`**, and **` ComfyUI`** are toggled ON (and zero tokens when OFF), shown with `[auto: Online]` / `[auto: Images]` / `[auto: ComfyUI]` badges in the Skills tooltip and picker. Attaching your own custom skill with the same name cleanly overrides the bundled copy without duplicating.
 - **Pinned `role: "system"` injection:** Loaded skills are read fresh from disk on every submit (live edits apply immediately), stripped of YAML frontmatter, and pinned at message index `0` so Ollama reuses its KV cache across turns and auto-compression never summarizes your skills away.
 - **Auto-discovery folders:**
   1. `~/.config/ollama-gui/skills/` (personal `ollama-gui` skills; also where **`+ New Skill…`** scaffolds new `SKILL.md` templates)
@@ -204,6 +209,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Alt+A` | Focus **A**PI URL field |
 | `Alt+S` | Open **S**ession switcher dropdown |
 | `Alt+K` | Open S**k**ills picker (``) |
+| `Alt+G` | Open ComfyUI settings modal (``) |
 | `Alt+Up` / `Alt+Down` | Move selected session up / down (when Sessions sidebar is focused) |
 
 ### Sessions & Mode Toggles (`Ctrl+Shift`)
@@ -215,6 +221,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+BackSpace` | Delete selected session (opens confirmation modal) |
 | `Ctrl+Shift+A` | Compact / **A**rchive context now (``) |
 | `Ctrl+Shift+T` | Toggle **T**hinking mode |
+| `Ctrl+Shift+G` | Toggle **` ComfyUI`** image generation (saved per session, private LAN) |
 | `Ctrl+Shift+W` | Toggle **` Online`** mode (saved per session) |
 | `Ctrl+Shift+I` | Toggle **` Images`** inline thumbnails (saved per session, requires `Online`) |
 | `Ctrl+Shift+F` | Toggle **F**ormatted / Raw Markdown view |
@@ -238,4 +245,4 @@ This creates:
 - `~/.local/share/applications/ollama-gui.desktop` → `ollama-gui.desktop`
 - `~/.local/share/icons/hicolor/scalable/apps/ollama-gui.svg` → `assets/ollama-gui-icon.svg` (plus 256×256 PNG fallback)
 
-User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Online` and `Images` toggles, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`). Resized inline image thumbnails are cached in `~/.cache/ollama-gui/images/`.
+User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `ComfyUI` / `Online` / `Images` toggles and ComfyUI workflow overrides, global ComfyUI server URL & output directory, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`). Resized inline image thumbnails are cached in `~/.cache/ollama-gui/images/`, ComfyUI API workflows live in `~/.config/ollama-gui/comfy-workflows/`, and full-res ComfyUI outputs save to `~/Pictures/ollama-gui/<session>/`.

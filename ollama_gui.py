@@ -21,8 +21,10 @@ import hashlib
 from io import BytesIO
 import ipaddress
 import json
+import math
 import os
 import queue
+import random
 import re
 import shutil
 import socket
@@ -71,6 +73,41 @@ DEFAULT_SKILLS_DIR = Path.home() / ".config/ollama-gui/skills"
 BUNDLED_SKILLS_DIR = APP_DIR / "skills"
 BUNDLED_WEB_SEARCH_SKILL = BUNDLED_SKILLS_DIR / "web-search" / "SKILL.md"
 BUNDLED_IMAGE_SEARCH_SKILL = BUNDLED_SKILLS_DIR / "image-search" / "SKILL.md"
+BUNDLED_COMFYUI_SKILL = BUNDLED_SKILLS_DIR / "comfyui" / "SKILL.md"
+COMFY_WORKFLOWS_DIR = Path.home() / ".config/ollama-gui/comfy-workflows"
+COMFY_OUTPUT_DIR = Path.home() / "Pictures/ollama-gui"
+DEFAULT_COMFY_URL = "http://localhost:8188"
+DEFAULT_COMFY_MAX_MP = 3.0
+COMFY_DEFAULT_ASPECT_RATIOS: tuple[str, ...] = (
+    "1:1 (Square)",
+    "16:9 (Widescreen)",
+    "9:16 (Vertical)",
+    "4:3 (Standard)",
+    "3:4 (Portrait)",
+    "3:2 (Classic)",
+    "2:3 (Portrait)",
+    "21:9 (Ultrawide)",
+)
+COMFY_DEFAULT_SAMPLERS: tuple[str, ...] = (
+    "euler",
+    "euler_ancestral",
+    "dpmpp_2m",
+    "dpmpp_2m_sde",
+    "dpmpp_sde",
+    "heun",
+    "uni_pc",
+    "lcm",
+    "res_multistep",
+)
+COMFY_DEFAULT_SCHEDULERS: tuple[str, ...] = (
+    "simple",
+    "normal",
+    "karras",
+    "exponential",
+    "sgm_uniform",
+    "beta",
+    "ddim_uniform",
+)
 SKILL_SEARCH_DIRS = (
     DEFAULT_SKILLS_DIR,
     Path.home() / ".agents/skills",
@@ -444,9 +481,15 @@ def _discover_skill_files() -> list[Path]:
     return found
 
 
-def _auto_feature_skills(online_enabled: bool, images_enabled: bool) -> list[tuple[str, Path]]:
+def _auto_feature_skills(
+    online_enabled: bool,
+    images_enabled: bool,
+    comfy_enabled: bool = False,
+) -> list[tuple[str, Path]]:
     """Return [(feature_label, skill_path), ...] for bundled repo skills auto-enabled by toggles."""
     auto: list[tuple[str, Path]] = []
+    if comfy_enabled and BUNDLED_COMFYUI_SKILL.is_file():
+        auto.append(("ComfyUI", BUNDLED_COMFYUI_SKILL))
     if online_enabled and BUNDLED_WEB_SEARCH_SKILL.is_file():
         auto.append(("Online", BUNDLED_WEB_SEARCH_SKILL))
     if online_enabled and images_enabled and BUNDLED_IMAGE_SEARCH_SKILL.is_file():
@@ -458,6 +501,7 @@ def _merge_effective_skill_paths(
     manual_paths: list[str],
     online_enabled: bool,
     images_enabled: bool,
+    comfy_enabled: bool = False,
 ) -> list[str]:
     """Combine manual session skills with toggle-managed bundled skills without duplicating by name."""
     effective: list[str] = list(manual_paths)
@@ -472,7 +516,7 @@ def _merge_effective_skill_paths(
                 manual_names.add(name.strip().lower())
         except Exception:
             pass
-    for _label, bundled_path in _auto_feature_skills(online_enabled, images_enabled):
+    for _label, bundled_path in _auto_feature_skills(online_enabled, images_enabled, comfy_enabled):
         try:
             b_name, _desc, _body, _est = _parse_skill_file(bundled_path)
             if b_name and b_name.strip().lower() in manual_names:
@@ -952,15 +996,22 @@ def _download_and_resize_thumbnail(url: str, max_w: int, max_h: int) -> bytes:
 
 
 def _open_url_in_default_browser(url: str) -> None:
-    """Open an http(s) URL in the OS default browser without blocking the Tk UI thread."""
+    """Open an http(s) URL or existing local file:// image in the OS default app without blocking Tk."""
     u = url.strip()
-    if not u.startswith(("http://", "https://")):
+    target = ""
+    if u.startswith(("http://", "https://")):
+        target = u
+    elif u.startswith("file://"):
+        local_p = Path(parse.unquote(parse.urlparse(u).path))
+        if local_p.is_file():
+            target = str(local_p)
+    if not target:
         return
     xdg = shutil.which("xdg-open")
     if xdg:
         try:
             subprocess.Popen(
-                [xdg, u],
+                [xdg, target],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -972,6 +1023,651 @@ def _open_url_in_default_browser(url: str) -> None:
         webbrowser.open(u)
     except Exception:
         pass
+
+
+# ---------------------------
+# ComfyUI workflow inspection, parameter injection & HTTP client (pure stdlib + Pillow)
+# ---------------------------
+
+class _ComfyCancelledError(Exception):
+    """Raised when the user cancels an active ComfyUI render."""
+
+
+def _fresh_comfy_settings() -> dict[str, object]:
+    return {
+        "url": "",
+        "workflow": "",
+        "megapixels": None,
+        "aspect_ratio": None,
+        "max_mp": DEFAULT_COMFY_MAX_MP,
+        "steps": None,
+        "cfg": None,
+        "sampler_name": None,
+        "scheduler": None,
+    }
+
+
+def _sanitize_comfy_settings(raw: object) -> dict[str, object]:
+    out = _fresh_comfy_settings()
+    if not isinstance(raw, dict):
+        return out
+    url = raw.get("url")
+    if isinstance(url, str) and url.strip():
+        out["url"] = url.strip().rstrip("/")
+    wf = raw.get("workflow")
+    if isinstance(wf, str) and wf.strip():
+        out["workflow"] = wf.strip()
+    mp = raw.get("megapixels")
+    if isinstance(mp, (int, float)) and not isinstance(mp, bool) and mp > 0:
+        out["megapixels"] = round(max(0.25, min(16.0, float(mp))), 2)
+    ar = raw.get("aspect_ratio")
+    if isinstance(ar, str) and ar.strip():
+        out["aspect_ratio"] = ar.strip()
+    max_mp = raw.get("max_mp")
+    if isinstance(max_mp, (int, float)) and not isinstance(max_mp, bool) and max_mp >= 0.5:
+        out["max_mp"] = round(max(0.5, min(16.0, float(max_mp))), 2)
+    steps = raw.get("steps")
+    if isinstance(steps, int) and not isinstance(steps, bool) and 1 <= steps <= 200:
+        out["steps"] = steps
+    cfg = raw.get("cfg")
+    if isinstance(cfg, (int, float)) and not isinstance(cfg, bool) and 0.0 <= cfg <= 30.0:
+        out["cfg"] = round(float(cfg), 2)
+    samp = raw.get("sampler_name")
+    if isinstance(samp, str) and samp.strip():
+        out["sampler_name"] = samp.strip()
+    sched = raw.get("scheduler")
+    if isinstance(sched, str) and sched.strip():
+        out["scheduler"] = sched.strip()
+    return out
+
+
+def _discover_comfy_workflows() -> list[Path]:
+    """Return sorted API-format ComfyUI workflow JSONs in ~/.config/ollama-gui/comfy-workflows."""
+    if not COMFY_WORKFLOWS_DIR.is_dir():
+        return []
+    found: list[Path] = []
+    for p in sorted(COMFY_WORKFLOWS_DIR.glob("*.json"), key=lambda x: x.name.lower()):
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data and not (isinstance(data.get("nodes"), list) and "links" in data):
+                if any(isinstance(v, dict) and "class_type" in v for v in data.values()):
+                    found.append(p)
+        except Exception:
+            continue
+    return found
+
+
+def _resolve_comfy_workflow_path(name_or_file: str) -> Path | None:
+    workflows = _discover_comfy_workflows()
+    if not workflows:
+        return None
+    req = (name_or_file or "").strip()
+    if not req:
+        # Prefer a fast turbo workflow by default if present, else first alphabetically
+        for p in workflows:
+            if "turbo" in p.stem.lower():
+                return p
+        return workflows[0]
+    req_low = req.lower()
+    req_stem = req_low[:-5] if req_low.endswith(".json") else req_low
+    for p in workflows:
+        if p.name.lower() == req_low or p.stem.lower() == req_stem:
+            return p
+    # Partial match (e.g. "moss quality" -> "moss-quality.json")
+    norm_req = re.sub(r"[^a-z0-9]+", "", req_stem)
+    for p in workflows:
+        if re.sub(r"[^a-z0-9]+", "", p.stem.lower()) == norm_req:
+            return p
+    for p in workflows:
+        if norm_req and norm_req in re.sub(r"[^a-z0-9]+", "", p.stem.lower()):
+            return p
+    return None
+
+
+def _build_comfy_tool_schema(available_workflows: list[str], default_workflow: str) -> dict[str, object]:
+    wf_list = ", ".join(available_workflows) if available_workflows else "configured default"
+    wf_desc = (
+        f"Optional workflow preset name to use (default: '{default_workflow or (available_workflows[0] if available_workflows else '')}'). "
+        f"Available: {wf_list}."
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": (
+                "Generate an image on the user's private ComfyUI server using a text-to-image workflow. "
+                "Use ONLY when the user asks to generate, create, draw, render, or re-render/resize an image."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Detailed positive image prompt (follow active prompt-crafting skills if attached).",
+                    },
+                    "negative_prompt": {
+                        "type": "string",
+                        "description": "Optional negative prompt override. Omit to keep workflow default.",
+                    },
+                    "megapixels": {
+                        "type": "number",
+                        "description": "Optional output size in megapixels (e.g. 1.0, 1.5, 2.0). Omit to use configured default.",
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "description": "Optional aspect ratio such as '1:1', '16:9', '9:16', '3:4', '4:3', '3:2', '2:3', '21:9'. Omit for default.",
+                    },
+                    "workflow": {
+                        "type": "string",
+                        "description": wf_desc,
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "description": "Optional exact seed to reuse previous composition when resizing or tweaking. Omit for random seed.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    }
+
+
+def _link_target_id(val: object) -> str | None:
+    if isinstance(val, list) and len(val) >= 1 and isinstance(val[0], (str, int)):
+        return str(val[0])
+    return None
+
+
+def _inspect_comfy_workflow(workflow: dict[str, object]) -> dict[str, object]:
+    """Auto-detect positive/negative prompt, seed, resolution/latent, and sampler nodes."""
+    info: dict[str, object] = {
+        "sampler_id": None,
+        "positive_id": None,
+        "positive_field": "text",
+        "negative_id": None,
+        "negative_field": "text",
+        "seed_id": None,
+        "seed_field": "seed",
+        "resolution_id": None,
+        "latent_id": None,
+        "defaults": {},
+    }
+    defaults: dict[str, object] = {}
+
+    # 1. Locate KSampler (or SamplerCustom)
+    sampler_id: str | None = None
+    for nid, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "")
+        if ct in ("KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"):
+            sampler_id = str(nid)
+            break
+    info["sampler_id"] = sampler_id
+
+    if sampler_id and isinstance(workflow.get(sampler_id), dict):
+        s_inputs = workflow[sampler_id].get("inputs") or {}
+        if isinstance(s_inputs, dict):
+            for fld in ("steps", "cfg", "sampler_name", "scheduler"):
+                val = s_inputs.get(fld)
+                if val is not None and not isinstance(val, list):
+                    defaults[fld] = val
+
+            # Positive & negative prompt nodes via KSampler links
+            for role in ("positive", "negative"):
+                tid = _link_target_id(s_inputs.get(role))
+                if tid and isinstance(workflow.get(tid), dict):
+                    tinp = workflow[tid].get("inputs") or {}
+                    if isinstance(tinp, dict):
+                        for cand in ("text", "prompt", "string", "text_g"):
+                            if cand in tinp and not isinstance(tinp[cand], list):
+                                info[f"{role}_id"] = tid
+                                info[f"{role}_field"] = cand
+                                break
+
+            # Seed: follow link or use scalar directly on KSampler
+            for sfld in ("seed", "noise_seed"):
+                if sfld in s_inputs:
+                    tid = _link_target_id(s_inputs.get(sfld))
+                    if tid and isinstance(workflow.get(tid), dict):
+                        tinp = workflow[tid].get("inputs") or {}
+                        if isinstance(tinp, dict):
+                            for cf in ("seed", "noise_seed", "value"):
+                                if cf in tinp and not isinstance(tinp[cf], list):
+                                    info["seed_id"] = tid
+                                    info["seed_field"] = cf
+                                    break
+                    elif not isinstance(s_inputs.get(sfld), list):
+                        info["seed_id"] = sampler_id
+                        info["seed_field"] = sfld
+                    if info["seed_id"]:
+                        break
+
+            # Latent & ResolutionSelector via KSampler.latent_image
+            lat_id = _link_target_id(s_inputs.get("latent_image"))
+            if lat_id and isinstance(workflow.get(lat_id), dict):
+                info["latent_id"] = lat_id
+                linp = workflow[lat_id].get("inputs") or {}
+                if isinstance(linp, dict):
+                    w_link = _link_target_id(linp.get("width"))
+                    if w_link and isinstance(workflow.get(w_link), dict):
+                        rinp = workflow[w_link].get("inputs") or {}
+                        if isinstance(rinp, dict) and ("megapixels" in rinp or "aspect_ratio" in rinp):
+                            info["resolution_id"] = w_link
+                            for rf in ("megapixels", "aspect_ratio", "multiple"):
+                                if rf in rinp and not isinstance(rinp[rf], list):
+                                    defaults[rf] = rinp[rf]
+                    elif isinstance(linp.get("width"), (int, float)) and isinstance(linp.get("height"), (int, float)):
+                        defaults["width"] = int(linp["width"])
+                        defaults["height"] = int(linp["height"])
+                        defaults["megapixels"] = round((int(linp["width"]) * int(linp["height"])) / 1_000_000.0, 2)
+
+    # Fallback scans if any core node wasn't linked through KSampler
+    if not info["resolution_id"]:
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            inp = node.get("inputs") or {}
+            if isinstance(inp, dict) and "megapixels" in inp and "aspect_ratio" in inp:
+                info["resolution_id"] = str(nid)
+                for rf in ("megapixels", "aspect_ratio", "multiple"):
+                    if rf in inp and not isinstance(inp[rf], list):
+                        defaults.setdefault(rf, inp[rf])
+                break
+    if not info["seed_id"]:
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            ct = str(node.get("class_type") or "").lower()
+            inp = node.get("inputs") or {}
+            if ("seed" in ct or "noise" in ct) and isinstance(inp, dict):
+                for cf in ("seed", "noise_seed"):
+                    if cf in inp and not isinstance(inp[cf], list):
+                        info["seed_id"] = str(nid)
+                        info["seed_field"] = cf
+                        break
+            if info["seed_id"]:
+                break
+    if not info["positive_id"]:
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            ct = str(node.get("class_type") or "")
+            title = str((node.get("_meta") or {}).get("title") or "").lower()
+            inp = node.get("inputs") or {}
+            if ct == "CLIPTextEncode" and "negative" not in title and isinstance(inp, dict) and "text" in inp:
+                info["positive_id"] = str(nid)
+                info["positive_field"] = "text"
+                break
+
+    info["defaults"] = defaults
+    return info
+
+
+def _resolve_aspect_ratio_choice(requested: str, valid_choices: list[str] | tuple[str, ...]) -> str:
+    req = requested.strip()
+    if not req:
+        return valid_choices[0] if valid_choices else "1:1 (Square)"
+    low = req.lower()
+    aliases = {
+        "square": "1:1",
+        "widescreen": "16:9",
+        "landscape": "16:9",
+        "wide": "16:9",
+        "vertical": "9:16",
+        "tall": "9:16",
+        "portrait": "3:4",
+        "standard": "4:3",
+        "classic": "3:2",
+        "ultrawide": "21:9",
+        "cinema": "21:9",
+    }
+    norm = aliases.get(low, low)
+    for choice in valid_choices:
+        if choice.lower() == low:
+            return choice
+    # Ratio token match (e.g. "16:9" matches "16:9 (Widescreen)")
+    m_ratio = re.search(r"(\d+)\s*[:x/]\s*(\d+)", norm)
+    if m_ratio:
+        ratio_tok = f"{m_ratio.group(1)}:{m_ratio.group(2)}"
+        for choice in valid_choices:
+            if choice.lower().startswith(ratio_tok) or f" {ratio_tok}" in choice.lower():
+                return choice
+    for choice in valid_choices:
+        if norm in choice.lower():
+            return choice
+    return req
+
+
+def _compute_dims_from_mp_and_ar(mp: float, aspect_ratio: str, multiple: int = 32) -> tuple[int, int]:
+    m = re.search(r"(\d+)\s*[:x/]\s*(\d+)", aspect_ratio or "1:1")
+    rw, rh = (int(m.group(1)), int(m.group(2))) if m else (1, 1)
+    if rw <= 0 or rh <= 0:
+        rw, rh = 1, 1
+    total_px = max(256 * 256, mp * 1_000_000.0)
+    raw_w = math.sqrt(total_px * (rw / rh))
+    raw_h = raw_w * (rh / rw)
+    step = max(8, int(multiple))
+    w = max(256, int(round(raw_w / step)) * step)
+    h = max(256, int(round(raw_h / step)) * step)
+    return w, h
+
+
+def _prepare_comfy_workflow(
+    workflow: dict[str, object],
+    *,
+    prompt: str,
+    negative_prompt: str | None = None,
+    seed: int | None = None,
+    megapixels: float | None = None,
+    aspect_ratio: str | None = None,
+    max_mp: float = DEFAULT_COMFY_MAX_MP,
+    steps: int | None = None,
+    cfg: float | None = None,
+    sampler_name: str | None = None,
+    scheduler: str | None = None,
+    valid_aspect_ratios: list[str] | tuple[str, ...] = COMFY_DEFAULT_ASPECT_RATIOS,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Deep-copy an API workflow and inject prompt, seed, resolution, and optional sampler settings."""
+    patched = copy.deepcopy(workflow)
+    info = _inspect_comfy_workflow(patched)
+    defaults = dict(info.get("defaults") or {}) if isinstance(info.get("defaults"), dict) else {}
+
+    pos_id = info.get("positive_id")
+    pos_fld = str(info.get("positive_field") or "text")
+    if not pos_id or pos_id not in patched:
+        raise ValueError("Could not locate a Positive Prompt node in this ComfyUI workflow.")
+    patched[pos_id]["inputs"][pos_fld] = prompt  # type: ignore[index]
+
+    if negative_prompt is not None and info.get("negative_id") in patched:
+        neg_id = str(info["negative_id"])
+        neg_fld = str(info.get("negative_field") or "text")
+        patched[neg_id]["inputs"][neg_fld] = negative_prompt  # type: ignore[index]
+
+    used_seed = int(seed) if seed is not None else random.randint(1, (1 << 50) - 1)
+    seed_id = info.get("seed_id")
+    seed_fld = str(info.get("seed_field") or "seed")
+    if seed_id and seed_id in patched:
+        patched[seed_id]["inputs"][seed_fld] = used_seed  # type: ignore[index]
+
+    cap = max(0.5, float(max_mp or DEFAULT_COMFY_MAX_MP))
+    used_mp = defaults.get("megapixels")
+    used_ar = defaults.get("aspect_ratio")
+    if megapixels is not None:
+        used_mp = round(max(0.25, min(cap, float(megapixels))), 2)
+    if aspect_ratio is not None and str(aspect_ratio).strip():
+        used_ar = _resolve_aspect_ratio_choice(str(aspect_ratio), valid_aspect_ratios)
+
+    res_id = info.get("resolution_id")
+    lat_id = info.get("latent_id")
+    if res_id and res_id in patched:
+        rinp = patched[res_id]["inputs"]  # type: ignore[index]
+        if used_mp is not None and "megapixels" in rinp:
+            # Keep integer if exact integer (e.g. 1, 2) for strict ComfyUI validators
+            mp_f = float(used_mp)
+            rinp["megapixels"] = int(mp_f) if mp_f.is_integer() else mp_f
+        if used_ar is not None and "aspect_ratio" in rinp:
+            rinp["aspect_ratio"] = str(used_ar)
+    elif lat_id and lat_id in patched and (megapixels is not None or aspect_ratio is not None):
+        linp = patched[lat_id]["inputs"]  # type: ignore[index]
+        if not isinstance(linp.get("width"), list) and not isinstance(linp.get("height"), list):
+            mp_val = float(used_mp) if used_mp is not None else 1.0
+            ar_val = str(used_ar) if used_ar else "1:1"
+            w, h = _compute_dims_from_mp_and_ar(mp_val, ar_val, multiple=32)
+            linp["width"] = w
+            linp["height"] = h
+
+    sampler_id = info.get("sampler_id")
+    used_steps = defaults.get("steps")
+    used_cfg = defaults.get("cfg")
+    used_sampler = defaults.get("sampler_name")
+    used_sched = defaults.get("scheduler")
+    if sampler_id and sampler_id in patched:
+        sinp = patched[sampler_id]["inputs"]  # type: ignore[index]
+        if steps is not None and "steps" in sinp:
+            sinp["steps"] = int(steps)
+            used_steps = int(steps)
+        if cfg is not None and "cfg" in sinp:
+            sinp["cfg"] = float(cfg)
+            used_cfg = float(cfg)
+        if sampler_name and "sampler_name" in sinp:
+            sinp["sampler_name"] = str(sampler_name)
+            used_sampler = str(sampler_name)
+        if scheduler and "scheduler" in sinp:
+            sinp["scheduler"] = str(scheduler)
+            used_sched = str(scheduler)
+
+    meta = {
+        "seed": used_seed,
+        "megapixels": used_mp,
+        "aspect_ratio": used_ar,
+        "steps": used_steps,
+        "cfg": used_cfg,
+        "sampler_name": used_sampler,
+        "scheduler": used_sched,
+    }
+    return patched, meta
+
+
+def _comfy_fetch_server_info(base_url: str) -> dict[str, object]:
+    """Ping ComfyUI /system_stats and optionally fetch ResolutionSelector & KSampler option lists."""
+    base = base_url.strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise ValueError("ComfyUI URL must start with http:// or https://")
+    req = request.Request(f"{base}/system_stats", headers={"Accept": "application/json"})
+    with request.urlopen(req, timeout=6) as resp:
+        stats = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
+    devices = stats.get("devices") if isinstance(stats, dict) else []
+    gpu_summary = "Connected"
+    if isinstance(devices, list) and devices and isinstance(devices[0], dict):
+        d0 = devices[0]
+        dname = str(d0.get("name") or d0.get("type") or "GPU").split(":")[0].strip()
+        vtot = int(d0.get("vram_total") or 0)
+        vfree = int(d0.get("vram_free") or 0)
+        if vtot > 0:
+            gpu_summary = f"{dname} ({vfree / (1024 ** 3):.1f}/{vtot / (1024 ** 3):.1f} GiB free)"
+        else:
+            gpu_summary = dname
+
+    out: dict[str, object] = {
+        "gpu_summary": gpu_summary,
+        "aspect_ratios": list(COMFY_DEFAULT_ASPECT_RATIOS),
+        "samplers": list(COMFY_DEFAULT_SAMPLERS),
+        "schedulers": list(COMFY_DEFAULT_SCHEDULERS),
+    }
+
+    # Optional: live ResolutionSelector aspect_ratio dropdown list
+    try:
+        r_req = request.Request(f"{base}/object_info/ResolutionSelector", headers={"Accept": "application/json"})
+        with request.urlopen(r_req, timeout=5) as resp:
+            oinfo = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
+        req_in = ((oinfo.get("ResolutionSelector") or {}).get("input") or {}).get("required") or {}
+        ar_spec = req_in.get("aspect_ratio")
+        if isinstance(ar_spec, list) and ar_spec and isinstance(ar_spec[0], list) and ar_spec[0]:
+            out["aspect_ratios"] = [str(x) for x in ar_spec[0]]
+    except Exception:
+        pass
+
+    # Optional: live KSampler samplers & schedulers
+    try:
+        k_req = request.Request(f"{base}/object_info/KSampler", headers={"Accept": "application/json"})
+        with request.urlopen(k_req, timeout=5) as resp:
+            kinfo = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
+        k_in = ((kinfo.get("KSampler") or {}).get("input") or {}).get("required") or {}
+        s_spec = k_in.get("sampler_name")
+        if isinstance(s_spec, list) and s_spec and isinstance(s_spec[0], list) and s_spec[0]:
+            out["samplers"] = [str(x) for x in s_spec[0]]
+        sc_spec = k_in.get("scheduler")
+        if isinstance(sc_spec, list) and sc_spec and isinstance(sc_spec[0], list) and sc_spec[0]:
+            out["schedulers"] = [str(x) for x in sc_spec[0]]
+    except Exception:
+        pass
+
+    return out
+
+
+def _comfy_interrupt(base_url: str) -> None:
+    try:
+        base = base_url.strip().rstrip("/")
+        req = request.Request(f"{base}/interrupt", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+        with request.urlopen(req, timeout=3):
+            pass
+    except Exception:
+        pass
+
+
+def _comfy_run_workflow(
+    base_url: str,
+    patched_workflow: dict[str, object],
+    workflow_label: str,
+    cancel_event: threading.Event,
+    status_cb: object,
+) -> tuple[bytes, str, int, int, float]:
+    """Submit a workflow to ComfyUI, poll until completion (honoring cancel), and return PNG bytes + dims."""
+    base = base_url.strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise ValueError("ComfyUI server URL must start with http:// or https://")
+
+    client_id = f"ollama-gui-{_MY_PID}"
+    body = json.dumps({"prompt": patched_workflow, "client_id": client_id}).encode("utf-8")
+    req = request.Request(f"{base}/prompt", data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
+    except error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read(4096).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"ComfyUI rejected workflow (HTTP {exc.code}): {err_body[:180]}") from exc
+
+    if isinstance(res, dict) and (res.get("error") or res.get("node_errors")):
+        err_detail = res.get("error") or res.get("node_errors")
+        raise RuntimeError(f"ComfyUI workflow error: {str(err_detail)[:180]}")
+
+    prompt_id = str((res or {}).get("prompt_id") or "").strip()
+    if not prompt_id:
+        raise RuntimeError("ComfyUI did not return a prompt_id")
+
+    t0 = time.monotonic()
+    last_status_emit = 0.0
+    deadline = t0 + 600.0
+    history_entry: dict[str, object] | None = None
+
+    while time.monotonic() < deadline:
+        if cancel_event.is_set():
+            _comfy_interrupt(base)
+            raise _ComfyCancelledError("ComfyUI generation cancelled")
+
+        # Check history first
+        try:
+            h_req = request.Request(f"{base}/history/{parse.quote(prompt_id)}", headers={"Accept": "application/json"})
+            with request.urlopen(h_req, timeout=8) as resp:
+                h_data = json.loads(resp.read(524_288).decode("utf-8", errors="replace"))
+            if isinstance(h_data, dict) and prompt_id in h_data and isinstance(h_data[prompt_id], dict):
+                entry = h_data[prompt_id]
+                st_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                if st_obj.get("status_str") == "error":
+                    msgs = st_obj.get("messages") or []
+                    raise RuntimeError(f"ComfyUI execution failed: {str(msgs)[:180]}")
+                if entry.get("outputs") or st_obj.get("completed"):
+                    history_entry = entry
+                    break
+        except _ComfyCancelledError:
+            raise
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+        now = time.monotonic()
+        if now - last_status_emit >= 1.0:
+            last_status_emit = now
+            state_txt = "rendering"
+            try:
+                q_req = request.Request(f"{base}/queue", headers={"Accept": "application/json"})
+                with request.urlopen(q_req, timeout=4) as resp:
+                    q_data = json.loads(resp.read(131_072).decode("utf-8", errors="replace"))
+                pending = q_data.get("queue_pending") if isinstance(q_data, dict) else []
+                if isinstance(pending, list) and any(isinstance(item, list) and len(item) >= 2 and item[1] == prompt_id for item in pending):
+                    state_txt = "queued"
+            except Exception:
+                pass
+            if callable(status_cb):
+                status_cb(f"\uf1fc  ComfyUI ({workflow_label}): {state_txt}… ({int(now - t0)}s)")
+
+        time.sleep(0.6)
+
+    if history_entry is None:
+        raise TimeoutError("Timed out waiting for ComfyUI to finish rendering")
+
+    outputs = history_entry.get("outputs")
+    chosen_img: dict[str, str] | None = None
+    if isinstance(outputs, dict):
+        # Prefer type == 'output' (SaveImage) over 'temp' (PreviewImage)
+        fallback_img: dict[str, str] | None = None
+        for _nid, nout in outputs.items():
+            if not isinstance(nout, dict):
+                continue
+            imgs = nout.get("images")
+            if not isinstance(imgs, list):
+                continue
+            for im in imgs:
+                if not isinstance(im, dict) or not im.get("filename"):
+                    continue
+                rec = {
+                    "filename": str(im.get("filename")),
+                    "subfolder": str(im.get("subfolder") or ""),
+                    "type": str(im.get("type") or "output"),
+                }
+                if rec["type"] == "output":
+                    chosen_img = rec
+                    break
+                if fallback_img is None:
+                    fallback_img = rec
+            if chosen_img:
+                break
+        if chosen_img is None:
+            chosen_img = fallback_img
+
+    if not chosen_img:
+        raise RuntimeError("ComfyUI finished but produced no output images")
+
+    qs = parse.urlencode(chosen_img)
+    v_req = request.Request(f"{base}/view?{qs}")
+    with request.urlopen(v_req, timeout=30) as resp:
+        raw_bytes = resp.read(32 * 1024 * 1024)
+
+    width, height = 0, 0
+    if _PILImage is not None:
+        try:
+            with _PILImage.open(BytesIO(raw_bytes)) as pil_im:
+                width, height = pil_im.size
+        except Exception:
+            pass
+    elapsed = time.monotonic() - t0
+    return raw_bytes, chosen_img["filename"], width, height, elapsed
+
+
+def _resize_local_image_bytes(raw_bytes: bytes, max_w: int, max_h: int) -> bytes:
+    """Resize raw image bytes into a PNG thumbnail via Pillow."""
+    if _PILImage is None:
+        raise RuntimeError("Pillow is required for inline image thumbnails")
+    with _PILImage.open(BytesIO(raw_bytes)) as im:
+        if _PILImageOps is not None:
+            try:
+                im = _PILImageOps.exif_transpose(im)
+            except Exception:
+                pass
+        if im.mode not in ("RGB", "RGBA"):
+            im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+        im.thumbnail((max_w, max_h), _PILImage.Resampling.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
 
 
 def _build_search_query(prompt: str, max_len: int = 200) -> str:
@@ -1711,6 +2407,8 @@ def _create_md_parser() -> object | None:
     if MarkdownIt is None:
         return None
     md = MarkdownIt("commonmark").enable(["table", "strikethrough"])
+    orig_validate = md.validateLink
+    md.validateLink = lambda url: bool(orig_validate(url)) or str(url).strip().lower().startswith("file://")
     md.block.ruler.after(
         "blockquote",
         "math_block",
@@ -1788,7 +2486,7 @@ def _flatten_inline_tokens(children: list[object] | None) -> list[tuple[str, dic
                 alt = "".join(getattr(c, "content", "") or "" for c in tok.children)
             alt = str(alt or "image").strip()
             src_url = str(tok.attrs.get("src", "") if isinstance(tok.attrs, dict) else "").strip()
-            if src_url.startswith(("http://", "https://")):
+            if src_url.startswith(("http://", "https://", "file://")):
                 spans.append((alt, _style(image_src=src_url, image_alt=alt, link=link_href or src_url)))
             else:
                 spans.append((alt, _style(link=src_url if src_url else link_href)))
@@ -1979,6 +2677,13 @@ class OllamaGUI(Window):
         self.session_skills: dict[str, list[str]] = {}
         self.session_online: dict[str, bool] = {}
         self.session_images: dict[str, bool] = {}
+        self.session_comfy_enabled: dict[str, bool] = {}
+        self.session_comfy_settings: dict[str, dict[str, object]] = {}
+        self._comfy_default_url: str = DEFAULT_COMFY_URL
+        self._comfy_output_dir: str = str(COMFY_OUTPUT_DIR)
+        self._comfy_live_aspect_ratios: list[str] = list(COMFY_DEFAULT_ASPECT_RATIOS)
+        self._comfy_live_samplers: list[str] = list(COMFY_DEFAULT_SAMPLERS)
+        self._comfy_live_schedulers: list[str] = list(COMFY_DEFAULT_SCHEDULERS)
         self.session_models: dict[str, str] = {}
         self.session_apis: dict[str, str] = {}
         self.session_model_settings: dict[str, dict[str, dict[str, object]]] = {}
@@ -1988,6 +2693,7 @@ class OllamaGUI(Window):
         self._legacy_model_settings: dict[str, object] | None = None
         self.auto_search_var = tk.BooleanVar(value=False)
         self.images_var = tk.BooleanVar(value=False)
+        self.comfy_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         self.formatted_mode_var = tk.BooleanVar(value=True)
         self.thinking_var = tk.BooleanVar(value=True)
@@ -2756,6 +3462,9 @@ class OllamaGUI(Window):
         self.skills_btn = ttk.Button(top_frame, text="\uf19d  Skills", command=self._open_skills_dialog, style="TButton")
         self.skills_btn.pack(side="left", padx=(6, 0))
         self._attach_tooltip(self.skills_btn, self._skills_tooltip_text)
+        self.comfy_btn = ttk.Button(top_frame, text="\uf1fc  ComfyUI", command=self._open_comfy_dialog, style="TButton")
+        self.comfy_btn.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(self.comfy_btn, self._comfy_tooltip_text)
 
         self.brand_icon_label: tk.Label | None = None
         brand_px = max(24, int(round(19 * self._ui_scaling)))
@@ -3013,6 +3722,16 @@ class OllamaGUI(Window):
                 else "Current model does not support thinking mode"
             ),
         )
+        self.comfy_cb = ttk.Checkbutton(
+            self.prompt_toggles,
+            text="\uf1fc  ComfyUI",
+            variable=self.comfy_var,
+            command=self._on_comfy_toggled,
+            style=self._toggle_style,
+            cursor="hand2",
+        )
+        self.comfy_cb.pack(side="left", padx=(14, 0))
+        self._attach_tooltip(self.comfy_cb, self._comfy_tooltip_text)
         self.search_cb = ttk.Checkbutton(
             self.prompt_toggles,
             text="\uf0ac  Online",
@@ -3429,6 +4148,7 @@ class OllamaGUI(Window):
         self._bind_main("<Alt-a>", self._focus_api_entry)
         self._bind_main("<Alt-s>", lambda: self._focus_dropdown(self.session_combo, open_list=True))
         self._bind_main("<Alt-k>", self._open_skills_dialog)
+        self._bind_main("<Alt-g>", self._open_comfy_dialog)
 
         # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
         self._bind_main(("<Control-Shift-S>", "<Control-Shift-s>"), self._toggle_sidebar)
@@ -3437,6 +4157,7 @@ class OllamaGUI(Window):
         self._bind_main("<Control-Shift-BackSpace>", self._delete_session)
         self._bind_main(("<Control-Shift-A>", "<Control-Shift-a>"), self._on_compact_now)
         self._bind_main(("<Control-Shift-T>", "<Control-Shift-t>"), self._toggle_thinking_shortcut)
+        self._bind_main(("<Control-Shift-G>", "<Control-Shift-g>"), self._toggle_comfy_shortcut)
         self._bind_main(("<Control-Shift-W>", "<Control-Shift-w>"), self._toggle_search_shortcut)
         self._bind_main(("<Control-Shift-I>", "<Control-Shift-i>"), self._toggle_images_shortcut)
         self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._toggle_raw_mode)
@@ -3484,6 +4205,11 @@ class OllamaGUI(Window):
         self._on_images_toggled()
         return "break"
 
+    def _toggle_comfy_shortcut(self) -> str:
+        self.comfy_var.set(not self.comfy_var.get())
+        self._on_comfy_toggled()
+        return "break"
+
     def _cycle_session(self, delta: int) -> str:
         ThemedDropdown.close_any()
         keys = list(self.sessions.keys())
@@ -3517,6 +4243,71 @@ class OllamaGUI(Window):
     def _images_display_enabled(self) -> bool:
         return bool(self.auto_search_var.get()) and bool(self.images_var.get())
 
+    def _session_comfy_config(self, session_name: str | None = None) -> dict[str, object]:
+        sess = session_name if session_name is not None else self.session_var.get()
+        cfg = _sanitize_comfy_settings(self.session_comfy_settings.get(sess, {}))
+        if not cfg.get("url"):
+            cfg["url"] = self._comfy_default_url
+        if not cfg.get("workflow"):
+            wf_path = _resolve_comfy_workflow_path("")
+            if wf_path is not None:
+                cfg["workflow"] = wf_path.name
+        return cfg
+
+    def _update_comfy_controls(self) -> None:
+        enabled = bool(self.comfy_var.get())
+        if hasattr(self, "comfy_btn"):
+            if enabled:
+                self.comfy_btn.configure(text="\uf1fc  ComfyUI", style="AccentOutline.TButton")
+            else:
+                self.comfy_btn.configure(text="\uf1fc  ComfyUI", style="TButton")
+        self._update_skills_button()
+
+    def _comfy_tooltip_text(self) -> str:
+        enabled = bool(self.comfy_var.get())
+        cfg = self._session_comfy_config()
+        url = str(cfg.get("url") or self._comfy_default_url)
+        wf_name = str(cfg.get("workflow") or "")
+        wf_disp = Path(wf_name).stem if wf_name else "(none)"
+        state = "ON (private LAN)" if enabled else "OFF"
+        parts = [f"ComfyUI image generation: {state} (toggle Ctrl+Shift+G, config Alt+G)", f"Server: {url} • Workflow: {wf_disp}"]
+        ov: list[str] = []
+        if cfg.get("megapixels") is not None:
+            ov.append(f"{cfg['megapixels']} MP")
+        if cfg.get("aspect_ratio"):
+            ov.append(str(cfg["aspect_ratio"]))
+        if cfg.get("steps") is not None:
+            ov.append(f"{cfg['steps']} steps")
+        if cfg.get("cfg") is not None:
+            ov.append(f"cfg {cfg['cfg']}")
+        if ov:
+            parts.append("Overrides: " + " • ".join(ov))
+        return "\n".join(parts)
+
+    def _on_comfy_toggled(self) -> None:
+        enabled = bool(self.comfy_var.get())
+        session = self.session_var.get()
+        if enabled and not _discover_comfy_workflows():
+            self.comfy_var.set(False)
+            self.status_var.set(f"No ComfyUI workflows in {COMFY_WORKFLOWS_DIR} — open ComfyUI settings (Alt+G)")
+            self._open_comfy_dialog()
+            return
+        if session:
+            self.session_comfy_enabled[session] = enabled
+            if enabled and session not in self.session_comfy_settings:
+                wf_path = _resolve_comfy_workflow_path("")
+                if wf_path is not None:
+                    self.session_comfy_settings[session] = _sanitize_comfy_settings({"workflow": wf_path.name})
+            self._dirty_sessions.add(session)
+            self._save_config()
+        self._update_comfy_controls()
+        if enabled:
+            cfg = self._session_comfy_config(session)
+            wf_disp = Path(str(cfg.get("workflow") or "")).stem or "default"
+            self.status_var.set(f"\uf1fc  ComfyUI enabled ({wf_disp} @ {cfg.get('url')}) — saved")
+        else:
+            self.status_var.set("ComfyUI disabled — saved")
+
     def _update_online_controls(self) -> None:
         online = bool(self.auto_search_var.get())
         if hasattr(self, "submit_btn") and not self._busy:
@@ -3529,7 +4320,7 @@ class OllamaGUI(Window):
                 state="normal" if online else "disabled",
                 cursor="hand2" if online else "",
             )
-        self._update_skills_button()
+        self._update_comfy_controls()
         if hasattr(self, "body_host") and self._last_body_w > 0:
             self._layout_body()
 
@@ -4561,6 +5352,7 @@ class OllamaGUI(Window):
 
         online_enabled = bool(self.auto_search_var.get())
         images_enabled = online_enabled and bool(self.images_var.get())
+        comfy_enabled = bool(self.comfy_var.get())
         if direct_web_search and online_enabled:
             search_mode = "direct"
         elif online_enabled:
@@ -4596,6 +5388,7 @@ class OllamaGUI(Window):
         self._active_gen_model = model
         history = list(self.session_messages.get(session_name, []))
         skill_paths = list(self.session_skills.get(session_name, []))
+        comfy_cfg = self._session_comfy_config(session_name) if comfy_enabled else None
         last_ctx_used = int(self.session_ctx_used.get(session_name, 0))
         ctx_limit = self._active_ctx_limit()
         self.prompt_text.focus_set()
@@ -4607,6 +5400,8 @@ class OllamaGUI(Window):
                 self.api_base,
                 search_mode,
                 images_enabled,
+                comfy_enabled,
+                comfy_cfg,
                 self._model_supports_tools,
                 session_name,
                 history,
@@ -4849,8 +5644,11 @@ class OllamaGUI(Window):
         fn_name: str,
         raw_args: object,
         images_enabled: bool = False,
+        comfy_enabled: bool = False,
+        comfy_cfg: dict[str, object] | None = None,
+        session_name: str = "",
     ) -> tuple[str, str]:
-        """Execute web search, page fetch, or Wikimedia image search locally."""
+        """Execute web search, page fetch, Wikimedia image search, or ComfyUI image generation."""
         if isinstance(raw_args, str):
             try:
                 args = json.loads(raw_args)
@@ -4875,6 +5673,134 @@ class OllamaGUI(Window):
             "wikimedia_search",
             "wikipedia_image",
         )
+        is_comfy = norm_fn in (
+            "generate_image",
+            "comfy_generate",
+            "comfyui_generate",
+            "create_image",
+            "render_image",
+            "text_to_image",
+            "txt2img",
+        )
+
+        if is_comfy:
+            if not comfy_enabled:
+                return "ComfyUI image generation is disabled for this session.", ""
+            prompt_txt = str(
+                args.get("prompt") or args.get("positive_prompt") or args.get("description") or ""
+            ).strip()
+            if not prompt_txt:
+                return "Error: empty image prompt.", ""
+            cfg = _sanitize_comfy_settings(comfy_cfg or {})
+            base_url = str(cfg.get("url") or self._comfy_default_url or DEFAULT_COMFY_URL).strip().rstrip("/")
+            req_wf = str(args.get("workflow") or cfg.get("workflow") or "").strip()
+            wf_path = _resolve_comfy_workflow_path(req_wf)
+            if wf_path is None:
+                return (
+                    f"Error: ComfyUI workflow '{req_wf or '(none)'}' not found in {COMFY_WORKFLOWS_DIR}.",
+                    f"> [!WARNING]\n> **\uf1fc ComfyUI:** No matching workflow found (`{req_wf or 'none'}`).\n\n",
+                )
+            wf_label = wf_path.stem
+            try:
+                wf_raw = json.loads(wf_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return f"Error reading workflow '{wf_path.name}': {exc}", ""
+
+            neg_arg = args.get("negative_prompt")
+            neg_prompt = str(neg_arg) if isinstance(neg_arg, str) and neg_arg.strip() else None
+
+            mp_val = cfg.get("megapixels")
+            if args.get("megapixels") is not None:
+                try:
+                    mp_val = float(args["megapixels"])
+                except Exception:
+                    pass
+            ar_val = cfg.get("aspect_ratio")
+            if args.get("aspect_ratio") is not None and str(args["aspect_ratio"]).strip():
+                ar_val = str(args["aspect_ratio"]).strip()
+            seed_val: int | None = None
+            if args.get("seed") is not None:
+                try:
+                    seed_val = int(args["seed"])
+                except Exception:
+                    seed_val = None
+            max_mp = float(cfg.get("max_mp") or DEFAULT_COMFY_MAX_MP)
+
+            try:
+                patched_wf, meta = _prepare_comfy_workflow(
+                    wf_raw,
+                    prompt=prompt_txt,
+                    negative_prompt=neg_prompt,
+                    seed=seed_val,
+                    megapixels=float(mp_val) if mp_val is not None else None,
+                    aspect_ratio=str(ar_val) if ar_val is not None else None,
+                    max_mp=max_mp,
+                    steps=int(cfg["steps"]) if cfg.get("steps") is not None else None,
+                    cfg=float(cfg["cfg"]) if cfg.get("cfg") is not None else None,
+                    sampler_name=str(cfg["sampler_name"]) if cfg.get("sampler_name") else None,
+                    scheduler=str(cfg["scheduler"]) if cfg.get("scheduler") else None,
+                    valid_aspect_ratios=self._comfy_live_aspect_ratios or COMFY_DEFAULT_ASPECT_RATIOS,
+                )
+            except Exception as exc:
+                err_s = str(exc)[:100]
+                return f"ComfyUI workflow configuration error: {err_s}", f"> [!WARNING]\n> **\uf1fc ComfyUI:** {err_s}\n\n"
+
+            self._send_to_queue("status", f"\uf1fc  ComfyUI ({wf_label}): submitting to {base_url}...")
+            try:
+                png_bytes, _remote_fn, img_w, img_h, elapsed = _comfy_run_workflow(
+                    base_url,
+                    patched_wf,
+                    wf_label,
+                    self._cancel_event,
+                    lambda msg: self._send_to_queue("status", msg),
+                )
+            except _ComfyCancelledError:
+                return "ComfyUI generation cancelled by user.", ""
+            except Exception as exc:
+                err_short = str(exc).strip()[:140]
+                self._send_to_queue("status", f"\uf1fc  ComfyUI error: {err_short[:70]}")
+                callout = f"> [!WARNING]\n> **\uf1fc ComfyUI ({wf_label}) failed:** {err_short}\n\n"
+                return f"ComfyUI failed: {err_short}. Inform the user plainly.", callout
+
+            # Save full-res PNG locally under ~/Pictures/ollama-gui/<session>/
+            safe_sess = re.sub(r"[^a-zA-Z0-9._-]+", "_", session_name or "default").strip("._-") or "default"
+            out_root = Path(self._comfy_output_dir or str(COMFY_OUTPUT_DIR)).expanduser()
+            out_dir = out_root / safe_sess
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            out_file = out_dir / f"{ts}_{wf_label}_{meta['seed']}.png"
+            out_file.write_bytes(png_bytes)
+            file_uri = out_file.resolve().as_uri()
+
+            # Pre-generate thumbnail immediately so it appears with zero loading flash!
+            try:
+                max_w, max_h = self._image_thumb_bounds()
+                thumb_bytes = _resize_local_image_bytes(png_bytes, max_w, max_h)
+                self._send_to_queue("image_loaded", {"url": file_uri, "png_bytes": thumb_bytes})
+            except Exception:
+                pass
+
+            dim_str = f"{img_w}×{img_h}" if (img_w and img_h) else "rendered"
+            actual_mp = round((img_w * img_h) / 1_000_000.0, 2) if (img_w and img_h) else meta.get("megapixels")
+            mp_str = f" ({actual_mp} MP)" if actual_mp else ""
+            self._send_to_queue("status", f"\uf1fc  ComfyUI ({wf_label}): done in {elapsed:.1f}s ({dim_str})")
+            caption_alt = f"{wf_label} ({dim_str})"
+            callout = (
+                f"[![{caption_alt}]({file_uri})]({file_uri})\n"
+                f"*\uf1fc **{wf_label}** • {dim_str}{mp_str} • seed `{meta['seed']}` • {elapsed:.1f}s • [Open file]({file_uri})*\n\n"
+            )
+            tool_res = (
+                f"[ComfyUI image generated and ALREADY DISPLAYED inline to the user]\n"
+                f"Workflow: {wf_label}\n"
+                f"Dimensions: {dim_str}{mp_str}\n"
+                f"Aspect ratio: {meta.get('aspect_ratio') or 'default'}\n"
+                f"Seed: {meta['seed']}\n"
+                f"Elapsed: {elapsed:.1f}s\n"
+                f"Saved file: {out_file}\n"
+                f"Prompt used: {prompt_txt}\n"
+                "Do NOT re-embed the image URL in your reply — it is already shown above. Simply confirm briefly."
+            )
+            return tool_res, callout
 
         if is_image:
             if not images_enabled:
@@ -4996,6 +5922,8 @@ class OllamaGUI(Window):
         api_base: str,
         search_mode: str,
         images_enabled: bool,
+        comfy_enabled: bool,
+        comfy_cfg: dict[str, object] | None,
         model_supports_tools: bool,
         session_name: str,
         history: list[dict[str, str]],
@@ -5090,6 +6018,7 @@ class OllamaGUI(Window):
             skill_paths,
             online_enabled=(search_mode != "off"),
             images_enabled=images_enabled,
+            comfy_enabled=comfy_enabled,
         )
         skill_sys_msg, skill_tokens = _build_skill_system_message(effective_skill_paths)
 
@@ -5129,6 +6058,18 @@ class OllamaGUI(Window):
         self._send_to_queue("append", f"\n\n[model: {model}]\n> {prompt}\n\n{web_display_note}")
 
         use_online_tools = effective_mode == "online" and model_supports_tools
+        use_comfy_tool = comfy_enabled and model_supports_tools
+        use_any_tools = use_online_tools or use_comfy_tool
+        active_tool_schemas: list[dict[str, object]] = []
+        if use_online_tools:
+            active_tool_schemas.extend(OLLAMA_WEB_TOOLS)
+            if images_enabled:
+                active_tool_schemas.append(OLLAMA_IMAGE_TOOL)
+        comfy_wf_names = [p.stem for p in _discover_comfy_workflows()] if use_comfy_tool else []
+        comfy_default_wf = Path(str((comfy_cfg or {}).get("workflow") or "")).stem if comfy_cfg else ""
+        if use_comfy_tool:
+            active_tool_schemas.append(_build_comfy_tool_schema(comfy_wf_names, comfy_default_wf))
+
         messages: list[dict[str, object]] = []
         sys_parts: list[str] = []
         if skill_sys_msg is not None and skill_sys_msg.get("content"):
@@ -5147,6 +6088,16 @@ class OllamaGUI(Window):
                 f"[Online mode — Current date: {today}]\n"
                 f"{cap_note} Follow the active skill instructions above and never mention internal tool names in your reply."
             )
+        if use_comfy_tool:
+            wf_summary = ", ".join(comfy_wf_names) if comfy_wf_names else (comfy_default_wf or "default")
+            sys_parts.append(
+                f"[ComfyUI image generation enabled — default workflow: {comfy_default_wf or (comfy_wf_names[0] if comfy_wf_names else 'default')}; "
+                f"available workflows: {wf_summary}]\n"
+                "You can call `generate_image` when the user asks to generate, create, draw, render, or resize an image. "
+                "Follow any active prompt-crafting and comfyui skill instructions above, and never mention internal tool names in your reply."
+            )
+        elif comfy_enabled and not model_supports_tools:
+            self._send_to_queue("status", f"{model} does not support tool calling — ComfyUI tool unavailable")
         if sys_parts:
             messages.append({"role": "system", "content": "\n\n---\n\n".join(sys_parts)})
         messages.extend(history)
@@ -5168,8 +6119,8 @@ class OllamaGUI(Window):
         assistant_chunks: list[str] = []
         stopped_reason: str | None = None
         final_metrics: dict[str, object] | None = None
-        max_rounds = (MAX_TOOL_ROUNDS + 1) if use_online_tools else 1
-        tools_active = use_online_tools
+        max_rounds = (MAX_TOOL_ROUNDS + 1) if use_any_tools else 1
+        tools_active = use_any_tools
 
         try:
             for round_idx in range(max_rounds):
@@ -5182,8 +6133,8 @@ class OllamaGUI(Window):
                     payload["think"] = think_mode
                 if options:
                     payload["options"] = options
-                if tools_active and round_idx < MAX_TOOL_ROUNDS:
-                    payload["tools"] = (OLLAMA_WEB_TOOLS + [OLLAMA_IMAGE_TOOL]) if images_enabled else OLLAMA_WEB_TOOLS
+                if tools_active and active_tool_schemas and round_idx < MAX_TOOL_ROUNDS:
+                    payload["tools"] = active_tool_schemas
 
                 data = json.dumps(payload).encode("utf-8")
                 req = request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -5338,7 +6289,12 @@ class OllamaGUI(Window):
                         fn_name = str(fn_obj.get("name") or "")
                         fn_args = fn_obj.get("arguments")
                         tool_text, callout = self._execute_web_tool_call(
-                            fn_name, fn_args, images_enabled=images_enabled
+                            fn_name,
+                            fn_args,
+                            images_enabled=images_enabled,
+                            comfy_enabled=comfy_enabled,
+                            comfy_cfg=comfy_cfg,
+                            session_name=session_name,
                         )
                         if callout:
                             self._send_to_queue("append", callout)
@@ -5451,10 +6407,34 @@ class OllamaGUI(Window):
         while len(self._image_photo_cache) > IMAGE_MEMORY_CACHE_MAX:
             self._image_photo_cache.popitem(last=False)
 
+    def _is_safe_local_image_uri(self, uri: str) -> Path | None:
+        if not uri.startswith("file://"):
+            return None
+        try:
+            raw_path = Path(parse.unquote(parse.urlparse(uri).path)).resolve()
+            if not raw_path.is_file():
+                return None
+            if raw_path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                return None
+            allowed_roots = [COMFY_OUTPUT_DIR.resolve()]
+            cfg_out = getattr(self, "_comfy_output_dir", "")
+            if cfg_out:
+                allowed_roots.append(Path(cfg_out).expanduser().resolve())
+            for root in allowed_roots:
+                try:
+                    raw_path.relative_to(root)
+                    return raw_path
+                except ValueError:
+                    continue
+        except Exception:
+            return None
+        return None
+
     def _request_image_load(self, url: str) -> None:
         if not url or url in self._image_photo_cache or url in self._image_loading or url in self._image_failed:
             return
-        if not self._images_display_enabled():
+        local_path = self._is_safe_local_image_uri(url)
+        if local_path is None and not self._images_display_enabled():
             return
         # Fast-path: already resized on disk cache (instant, zero network)
         cache_path = self._image_disk_cache_path(url)
@@ -5487,7 +6467,10 @@ class OllamaGUI(Window):
                 self._send_to_queue("image_failed", {"url": url, "error": "queue timeout"})
                 return
             try:
-                png_bytes = _download_and_resize_thumbnail(url, max_w, max_h)
+                if local_path is not None:
+                    png_bytes = _resize_local_image_bytes(local_path.read_bytes(), max_w, max_h)
+                else:
+                    png_bytes = _download_and_resize_thumbnail(url, max_w, max_h)
                 try:
                     IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
                     tmp = cache_path.with_suffix(f".tmp.{_MY_PID}")
@@ -5600,14 +6583,16 @@ class OllamaGUI(Window):
             link_base = "md_link"
 
         link_tag_cache: dict[str, str] = {}
-        show_inline_imgs = (not monospace) and (not thinking) and self._images_display_enabled()
+        show_web_imgs = (not monospace) and (not thinking) and self._images_display_enabled()
+        allow_local_imgs = (not monospace) and (not thinking)
 
         for idx, (text, st) in enumerate(spans):
             img_src = st.get("image_src")
             if isinstance(img_src, str) and img_src:
                 alt = str(st.get("image_alt") or text or "image").strip()
                 click_url = str(st.get("link") or img_src).strip()
-                if show_inline_imgs:
+                is_local_img = allow_local_imgs and self._is_safe_local_image_uri(img_src) is not None
+                if show_web_imgs or is_local_img:
                     photo = self._image_photo_cache.get(img_src)
                     if photo is None and img_src not in self._image_failed:
                         self._request_image_load(img_src)
@@ -5646,7 +6631,7 @@ class OllamaGUI(Window):
 
             # Coalesce a softbreak directly between two inline images into spacing for a compact filmstrip row
             if (
-                show_inline_imgs
+                allow_local_imgs
                 and text == "\n"
                 and st.get("is_break")
                 and idx > 0
@@ -6488,6 +7473,24 @@ class OllamaGUI(Window):
                     self.session_images = {
                         k: bool(v) for k, v in saved_images.items() if isinstance(k, str)
                     }
+                saved_comfy_on = data.get("session_comfy_enabled", {})
+                if isinstance(saved_comfy_on, dict):
+                    self.session_comfy_enabled = {
+                        k: bool(v) for k, v in saved_comfy_on.items() if isinstance(k, str)
+                    }
+                saved_comfy_cfg = data.get("session_comfy_settings", {})
+                if isinstance(saved_comfy_cfg, dict):
+                    self.session_comfy_settings = {
+                        k: _sanitize_comfy_settings(v)
+                        for k, v in saved_comfy_cfg.items()
+                        if isinstance(k, str) and isinstance(v, dict)
+                    }
+                raw_comfy_url = data.get("comfy_url")
+                if isinstance(raw_comfy_url, str) and raw_comfy_url.strip():
+                    self._comfy_default_url = raw_comfy_url.strip().rstrip("/")
+                raw_comfy_out = data.get("comfy_output_dir")
+                if isinstance(raw_comfy_out, str) and raw_comfy_out.strip():
+                    self._comfy_output_dir = raw_comfy_out.strip()
                 saved_models = data.get("session_models", {})
                 if isinstance(saved_models, dict):
                     self.session_models = {
@@ -6556,6 +7559,7 @@ class OllamaGUI(Window):
             self.model_var.set(initial_model)
         self.auto_search_var.set(bool(self.session_online.get(initial_session, False)))
         self.images_var.set(bool(self.session_images.get(initial_session, False)))
+        self.comfy_var.set(bool(self.session_comfy_enabled.get(initial_session, False)))
         self._apply_model_settings(initial_session, self.api_base, initial_model)
 
     def _claim_session(self, session_name: str | None) -> None:
@@ -6599,6 +7603,18 @@ class OllamaGUI(Window):
             self.session_images[session_name] = bool(disk_images[session_name])
         else:
             self.session_images.pop(session_name, None)
+
+        disk_comfy_on = data.get("session_comfy_enabled")
+        if isinstance(disk_comfy_on, dict) and session_name in disk_comfy_on:
+            self.session_comfy_enabled[session_name] = bool(disk_comfy_on[session_name])
+        else:
+            self.session_comfy_enabled.pop(session_name, None)
+
+        disk_comfy_cfg = data.get("session_comfy_settings")
+        if isinstance(disk_comfy_cfg, dict) and isinstance(disk_comfy_cfg.get(session_name), dict):
+            self.session_comfy_settings[session_name] = _sanitize_comfy_settings(disk_comfy_cfg[session_name])
+        else:
+            self.session_comfy_settings.pop(session_name, None)
 
         disk_models = data.get("session_models")
         if isinstance(disk_models, dict) and isinstance(disk_models.get(session_name), str) and disk_models[session_name].strip():
@@ -6662,6 +7678,8 @@ class OllamaGUI(Window):
             ("session_skills", "session_skills"),
             ("session_online", "session_online"),
             ("session_images", "session_images"),
+            ("session_comfy_enabled", "session_comfy_enabled"),
+            ("session_comfy_settings", "session_comfy_settings"),
             ("session_models", "session_models"),
             ("session_apis", "session_apis"),
             ("session_model_settings", "session_model_settings"),
@@ -6678,8 +7696,10 @@ class OllamaGUI(Window):
                     val = disk_map[k]
                     if attr == "session_ctx_used" and isinstance(val, (int, float)):
                         local_map[k] = int(val)
-                    elif attr in ("session_online", "session_images"):
+                    elif attr in ("session_online", "session_images", "session_comfy_enabled"):
                         local_map[k] = bool(val)
+                    elif attr == "session_comfy_settings" and isinstance(val, dict):
+                        local_map[k] = _sanitize_comfy_settings(val)
                     elif attr == "session_apis" and isinstance(val, str) and val.strip():
                         local_map[k] = val.strip().rstrip("/")
                     elif attr == "session_model_settings" and isinstance(val, dict):
@@ -6730,6 +7750,8 @@ class OllamaGUI(Window):
                     d_skills = dict(disk.get("session_skills", {})) if isinstance(disk.get("session_skills"), dict) else {}
                     d_online = dict(disk.get("session_online", {})) if isinstance(disk.get("session_online"), dict) else {}
                     d_images = dict(disk.get("session_images", {})) if isinstance(disk.get("session_images"), dict) else {}
+                    d_comfy_on = dict(disk.get("session_comfy_enabled", {})) if isinstance(disk.get("session_comfy_enabled"), dict) else {}
+                    d_comfy_cfg = dict(disk.get("session_comfy_settings", {})) if isinstance(disk.get("session_comfy_settings"), dict) else {}
                     d_models = dict(disk.get("session_models", {})) if isinstance(disk.get("session_models"), dict) else {}
                     d_apis = dict(disk.get("session_apis", {})) if isinstance(disk.get("session_apis"), dict) else {}
                     d_mcfg = dict(disk.get("session_model_settings", {})) if isinstance(disk.get("session_model_settings"), dict) else {}
@@ -6739,13 +7761,13 @@ class OllamaGUI(Window):
                     for old_n, new_n in self._renamed_sessions:
                         if old_n in d_sessions and new_n not in d_sessions:
                             d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
-                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp):
                             if old_n in dm:
                                 dm[new_n] = dm.pop(old_n)
 
                     # Apply explicit deletions
                     for del_n in self._deleted_sessions:
-                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_models, d_apis, d_mcfg, d_comp):
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp):
                             dm.pop(del_n, None)
 
                     # Write only sessions owned/mutated by this window (or all on first save)
@@ -6779,6 +7801,14 @@ class OllamaGUI(Window):
                             d_images[s] = bool(self.session_images[s])
                         else:
                             d_images.pop(s, None)
+                        if s in self.session_comfy_enabled:
+                            d_comfy_on[s] = bool(self.session_comfy_enabled[s])
+                        else:
+                            d_comfy_on.pop(s, None)
+                        if s in self.session_comfy_settings:
+                            d_comfy_cfg[s] = copy.deepcopy(self.session_comfy_settings[s])
+                        else:
+                            d_comfy_cfg.pop(s, None)
                         if s in self.session_models:
                             d_models[s] = self.session_models[s]
                         if s in self.session_apis:
@@ -6813,6 +7843,10 @@ class OllamaGUI(Window):
                         "session_skills": d_skills,
                         "session_online": d_online,
                         "session_images": d_images,
+                        "session_comfy_enabled": d_comfy_on,
+                        "session_comfy_settings": d_comfy_cfg,
+                        "comfy_url": self._comfy_default_url,
+                        "comfy_output_dir": self._comfy_output_dir,
                         "session_models": d_models,
                         "session_apis": d_apis,
                         "session_model_settings": d_mcfg,
@@ -7058,6 +8092,7 @@ class OllamaGUI(Window):
     def _load_session_text(self, session_name: str) -> None:
         self.auto_search_var.set(bool(self.session_online.get(session_name, False)))
         self.images_var.set(bool(self.session_images.get(session_name, False)))
+        self.comfy_var.set(bool(self.session_comfy_enabled.get(session_name, False)))
         self._update_online_controls()
 
         content = self.sessions.get(session_name, "").lstrip("\n")
@@ -7124,6 +8159,7 @@ class OllamaGUI(Window):
         self.session_skills[name] = []
         self.session_online[name] = False
         self.session_images[name] = False
+        self.session_comfy_enabled[name] = False
         cur_model = self.model_var.get().strip()
         if cur_model:
             self.session_models[name] = cur_model
@@ -7183,6 +8219,9 @@ class OllamaGUI(Window):
         self.session_skills[new_name] = list(self.session_skills.get(source, []))
         self.session_online[new_name] = bool(self.session_online.get(source, False))
         self.session_images[new_name] = bool(self.session_images.get(source, False))
+        self.session_comfy_enabled[new_name] = bool(self.session_comfy_enabled.get(source, False))
+        if source in self.session_comfy_settings:
+            self.session_comfy_settings[new_name] = copy.deepcopy(self.session_comfy_settings[source])
         src_api = self._session_api_base(source)
         src_model = self._session_model_for_api(source, src_api) or self.model_var.get().strip()
         if src_model:
@@ -7661,6 +8700,10 @@ class OllamaGUI(Window):
             self.session_online[new_name] = self.session_online.pop(current)
         if current in self.session_images:
             self.session_images[new_name] = self.session_images.pop(current)
+        if current in self.session_comfy_enabled:
+            self.session_comfy_enabled[new_name] = self.session_comfy_enabled.pop(current)
+        if current in self.session_comfy_settings:
+            self.session_comfy_settings[new_name] = self.session_comfy_settings.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
@@ -7747,6 +8790,8 @@ class OllamaGUI(Window):
             self.session_skills.pop(name, None)
             self.session_online.pop(name, None)
             self.session_images.pop(name, None)
+            self.session_comfy_enabled.pop(name, None)
+            self.session_comfy_settings.pop(name, None)
             self.session_models.pop(name, None)
             self.session_apis.pop(name, None)
             self.session_model_settings.pop(name, None)
@@ -7909,7 +8954,7 @@ class OllamaGUI(Window):
         self._apply_active_session_tag(self.session_var.get())
         for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo, self.session_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
-        for cb in (self.formatted_cb, self.thinking_cb, self.search_cb, self.images_cb):
+        for cb in (self.formatted_cb, self.thinking_cb, self.comfy_cb, self.search_cb, self.images_cb):
             cb.configure(style=self._toggle_style)
         self.api_entry.configure(font=self._fonts["ui"])
         self._update_ctx_display()
@@ -7924,7 +8969,8 @@ class OllamaGUI(Window):
     def _active_auto_feature_skills(self) -> list[tuple[str, Path]]:
         online = bool(self.auto_search_var.get())
         images = online and bool(self.images_var.get())
-        candidates = _auto_feature_skills(online, images)
+        comfy = bool(self.comfy_var.get())
+        candidates = _auto_feature_skills(online, images, comfy)
         if not candidates:
             return []
         manual_names: set[str] = set()
@@ -8324,6 +9370,461 @@ class OllamaGUI(Window):
         close_btn.focus_set()
         win.after_idle(close_btn.focus_set)
 
+    def _open_comfy_dialog(self) -> None:
+        """Open a per-session ComfyUI server, workflow, and initial parameter settings modal (Alt+G)."""
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
+        session = self.session_var.get()
+        if not session:
+            return
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        accent_fg = self._computed_colors["accent_fg"]
+        border = self._computed_colors["border_subtle"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+        pick_font = ("sans-serif", small_sz)
+
+        cfg = self._session_comfy_config(session)
+        workflows = _discover_comfy_workflows()
+        wf_map: dict[str, Path] = {p.stem: p for p in workflows}
+        cur_wf_stem = Path(str(cfg.get("workflow") or "")).stem
+        if cur_wf_stem not in wf_map and workflows:
+            cur_wf_stem = workflows[0].stem
+
+        win = tk.Toplevel(self)
+        win.title(f"ComfyUI — {session}")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        tk.Label(
+            win,
+            text=f"\uf1fc  ComfyUI Settings — {session}",
+            bg=bg,
+            fg=accent,
+            font=("sans-serif", ui_sz + 1, "bold"),
+            pady=10,
+        ).pack()
+
+        tk.Label(
+            win,
+            text=f"Workflows folder: {str(COMFY_WORKFLOWS_DIR).replace(str(Path.home()), '~', 1)}",
+            bg=bg,
+            fg=muted,
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+        ).pack(pady=(0, 8))
+
+        form = tk.Frame(win, bg=bg)
+        form.pack(fill="x", padx=18, pady=(0, 6))
+        form.columnconfigure(1, weight=1)
+
+        # Row 0: Server URL + Test button
+        tk.Label(form, text="Server URL:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=0, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        url_row = tk.Frame(form, bg=bg)
+        url_row.grid(row=0, column=1, sticky="ew", pady=5)
+        url_var = tk.StringVar(value=str(cfg.get("url") or self._comfy_default_url))
+        url_entry = ttk.Entry(url_row, textvariable=url_var, width=28, font=pick_font)
+        url_entry.pack(side="left", fill="x", expand=True)
+
+        conn_status_var = tk.StringVar(value="")
+
+        # Row 1: Workflow dropdown + Reload button
+        tk.Label(form, text="Workflow:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=1, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        wf_row = tk.Frame(form, bg=bg)
+        wf_row.grid(row=1, column=1, sticky="ew", pady=5)
+        wf_var = tk.StringVar(value=cur_wf_stem)
+
+        wf_defaults_var = tk.StringVar(value="")
+
+        # Row 2: Auto-detected workflow defaults readout
+        tk.Label(
+            form,
+            textvariable=wf_defaults_var,
+            bg=panel,
+            fg=muted,
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+            anchor="w",
+            padx=8,
+            pady=5,
+            highlightthickness=1,
+            highlightbackground=border,
+        ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+
+        def _fmt_auto(val: object) -> str:
+            return f"{val} {AUTO_SYMBOL}" if val is not None else AUTO_SYMBOL
+
+        def _parse_auto_num(raw: str, as_int: bool = False) -> int | float | None:
+            s = raw.strip()
+            if not s or AUTO_SYMBOL in s or s.lower() == "auto":
+                return None
+            try:
+                return int(float(s)) if as_int else round(float(s), 2)
+            except ValueError:
+                return None
+
+        def _parse_auto_str(raw: str) -> str | None:
+            s = raw.strip()
+            if not s or AUTO_SYMBOL in s or s.lower() == "auto":
+                return None
+            return s
+
+        # State vars for initial overrides (defaulting to workflow defaults ✦)
+        mp_var = tk.StringVar(value=f"{cfg['megapixels']:g}" if cfg.get("megapixels") is not None else AUTO_SYMBOL)
+        max_mp_var = tk.StringVar(value=f"{float(cfg.get('max_mp') or DEFAULT_COMFY_MAX_MP):g}")
+        ar_var = tk.StringVar(value=str(cfg["aspect_ratio"]) if cfg.get("aspect_ratio") else AUTO_SYMBOL)
+        steps_var = tk.StringVar(value=str(cfg["steps"]) if cfg.get("steps") is not None else AUTO_SYMBOL)
+        cfg_var = tk.StringVar(value=f"{cfg['cfg']:g}" if cfg.get("cfg") is not None else AUTO_SYMBOL)
+        sampler_var = tk.StringVar(value=str(cfg["sampler_name"]) if cfg.get("sampler_name") else AUTO_SYMBOL)
+        sched_var = tk.StringVar(value=str(cfg["scheduler"]) if cfg.get("scheduler") else AUTO_SYMBOL)
+        out_dir_var = tk.StringVar(value=self._comfy_output_dir)
+
+        def _inspect_selected_defaults() -> dict[str, object]:
+            stem = wf_var.get().strip()
+            p = wf_map.get(stem)
+            if p is None or not p.is_file():
+                wf_defaults_var.set("No API workflow JSON found in ~/.config/ollama-gui/comfy-workflows/")
+                return {}
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                info = _inspect_comfy_workflow(data)
+                defs = info.get("defaults") if isinstance(info.get("defaults"), dict) else {}
+                parts: list[str] = []
+                if defs.get("megapixels") is not None:
+                    parts.append(f"{defs['megapixels']} MP")
+                if defs.get("aspect_ratio"):
+                    parts.append(str(defs["aspect_ratio"]))
+                if defs.get("steps") is not None:
+                    parts.append(f"{defs['steps']} steps")
+                if defs.get("cfg") is not None:
+                    parts.append(f"cfg {defs['cfg']}")
+                if defs.get("sampler_name"):
+                    sc = f"/{defs['scheduler']}" if defs.get("scheduler") else ""
+                    parts.append(f"{defs['sampler_name']}{sc}")
+                pos_ok = "ok" if info.get("positive_id") else "missing!"
+                wf_defaults_var.set(
+                    f"Defaults ({AUTO_SYMBOL}): " + (" • ".join(parts) if parts else "standard") + f"  [prompt: {pos_ok}]"
+                )
+                return dict(defs)
+            except Exception as exc:
+                wf_defaults_var.set(f"Error reading {p.name}: {str(exc)[:60]}")
+                return {}
+
+        def _refresh_auto_labels() -> None:
+            defs = _inspect_selected_defaults()
+            if _parse_auto_num(mp_var.get()) is None:
+                mp_var.set(_fmt_auto(defs.get("megapixels")))
+            if _parse_auto_str(ar_var.get()) is None:
+                ar_var.set(_fmt_auto(defs.get("aspect_ratio")))
+            if _parse_auto_num(steps_var.get(), as_int=True) is None:
+                steps_var.set(_fmt_auto(defs.get("steps")))
+            if _parse_auto_num(cfg_var.get()) is None:
+                cfg_var.set(_fmt_auto(defs.get("cfg")))
+            if _parse_auto_str(sampler_var.get()) is None:
+                sampler_var.set(_fmt_auto(defs.get("sampler_name")))
+            if _parse_auto_str(sched_var.get()) is None:
+                sched_var.set(_fmt_auto(defs.get("scheduler")))
+
+        wf_dd = ThemedDropdown(
+            wf_row,
+            textvariable=wf_var,
+            values=list(wf_map.keys()),
+            readonly=True,
+            width=26,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=lambda _v: _refresh_auto_labels(),
+            max_visible=10,
+            min_popup_width=240,
+        )
+        wf_dd.pack(side="left", fill="x", expand=True)
+
+        def _reload_workflows() -> None:
+            nonlocal wf_map
+            wfs = _discover_comfy_workflows()
+            wf_map = {p.stem: p for p in wfs}
+            wf_dd.set_values(list(wf_map.keys()))
+            if wf_var.get() not in wf_map and wfs:
+                wf_var.set(wfs[0].stem)
+            _refresh_auto_labels()
+            conn_status_var.set(f"Found {len(wfs)} workflow(s)")
+
+        ttk.Button(
+            wf_row, text="↻", command=_reload_workflows, style="SymbolOutline.TButton", width=2
+        ).pack(side="left", padx=(6, 0))
+
+        # Row 3: Megapixels & Max MP cap
+        tk.Label(form, text="Megapixels:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=3, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        mp_row = tk.Frame(form, bg=bg)
+        mp_row.grid(row=3, column=1, sticky="ew", pady=5)
+        mp_dd = ThemedDropdown(
+            mp_row,
+            textvariable=mp_var,
+            values=(AUTO_SYMBOL, "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0"),
+            readonly=False,
+            width=10,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=9,
+            min_popup_width=100,
+        )
+        mp_dd.pack(side="left")
+        tk.Label(mp_row, text="Max MP cap:", bg=bg, fg=muted, font=pick_font).pack(side="left", padx=(14, 6))
+        ttk.Entry(mp_row, textvariable=max_mp_var, width=6, font=pick_font).pack(side="left")
+
+        # Row 4: Aspect Ratio
+        tk.Label(form, text="Aspect Ratio:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=4, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        ar_dd = ThemedDropdown(
+            form,
+            textvariable=ar_var,
+            values=[AUTO_SYMBOL, *(self._comfy_live_aspect_ratios or COMFY_DEFAULT_ASPECT_RATIOS)],
+            readonly=False,
+            width=26,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=10,
+            min_popup_width=240,
+        )
+        ar_dd.grid(row=4, column=1, sticky="ew", pady=5)
+
+        # Row 5: Steps & CFG
+        tk.Label(form, text="Steps / CFG:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=5, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        sc_row = tk.Frame(form, bg=bg)
+        sc_row.grid(row=5, column=1, sticky="ew", pady=5)
+        steps_dd = ThemedDropdown(
+            sc_row,
+            textvariable=steps_var,
+            values=(AUTO_SYMBOL, "4", "6", "8", "12", "16", "20", "25", "30", "40"),
+            readonly=False,
+            width=9,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=10,
+            min_popup_width=90,
+        )
+        steps_dd.pack(side="left")
+        tk.Label(sc_row, text="CFG:", bg=bg, fg=muted, font=pick_font).pack(side="left", padx=(14, 6))
+        cfg_dd = ThemedDropdown(
+            sc_row,
+            textvariable=cfg_var,
+            values=(AUTO_SYMBOL, "1", "1.5", "2", "2.5", "3", "4", "5", "7"),
+            readonly=False,
+            width=9,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=9,
+            min_popup_width=90,
+        )
+        cfg_dd.pack(side="left")
+
+        # Row 6: Sampler & Scheduler
+        tk.Label(form, text="Sampler:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=6, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        samp_row = tk.Frame(form, bg=bg)
+        samp_row.grid(row=6, column=1, sticky="ew", pady=5)
+        sampler_dd = ThemedDropdown(
+            samp_row,
+            textvariable=sampler_var,
+            values=[AUTO_SYMBOL, *(self._comfy_live_samplers or COMFY_DEFAULT_SAMPLERS)],
+            readonly=False,
+            width=14,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=10,
+            min_popup_width=160,
+        )
+        sampler_dd.pack(side="left")
+        tk.Label(samp_row, text="Sched:", bg=bg, fg=muted, font=pick_font).pack(side="left", padx=(10, 6))
+        sched_dd = ThemedDropdown(
+            samp_row,
+            textvariable=sched_var,
+            values=[AUTO_SYMBOL, *(self._comfy_live_schedulers or COMFY_DEFAULT_SCHEDULERS)],
+            readonly=False,
+            width=12,
+            font=pick_font,
+            theme=self._theme,
+            computed=self._computed_colors,
+            max_visible=10,
+            min_popup_width=140,
+        )
+        sched_dd.pack(side="left")
+
+        # Row 7: Local output folder
+        tk.Label(form, text="Save Folder:", bg=bg, fg=text, font=pick_font, anchor="w").grid(
+            row=7, column=0, sticky="w", pady=5, padx=(0, 10)
+        )
+        out_row = tk.Frame(form, bg=bg)
+        out_row.grid(row=7, column=1, sticky="ew", pady=5)
+        ttk.Entry(out_row, textvariable=out_dir_var, width=26, font=pick_font).pack(side="left", fill="x", expand=True)
+
+        def _browse_out() -> None:
+            chosen = filedialog.askdirectory(
+                parent=win,
+                title="Select ComfyUI Output Folder",
+                initialdir=str(Path(out_dir_var.get() or str(COMFY_OUTPUT_DIR)).expanduser()),
+            )
+            if chosen:
+                out_dir_var.set(chosen)
+
+        ttk.Button(out_row, text="…", command=_browse_out, style="SymbolOutline.TButton", width=2).pack(
+            side="left", padx=(6, 0)
+        )
+
+        # Connection test status line
+        conn_lbl = tk.Label(
+            win,
+            textvariable=conn_status_var,
+            bg=bg,
+            fg=self._computed_colors["success"],
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+            anchor="w",
+        )
+        conn_lbl.pack(fill="x", padx=18, pady=(2, 6))
+
+        def _test_server() -> None:
+            target = url_var.get().strip().rstrip("/")
+            conn_lbl.configure(fg=muted)
+            conn_status_var.set(f"Testing {target}…")
+
+            def _worker() -> None:
+                try:
+                    sinfo = _comfy_fetch_server_info(target)
+                except Exception as exc:
+                    err_s = str(exc)[:90]
+                    def _err() -> None:
+                        if win.winfo_exists():
+                            conn_lbl.configure(fg=self._computed_colors["danger"])
+                            conn_status_var.set(f"Connection failed: {err_s}")
+                    self.after(0, _err)
+                    return
+
+                def _ok() -> None:
+                    ars = sinfo.get("aspect_ratios")
+                    samps = sinfo.get("samplers")
+                    scheds = sinfo.get("schedulers")
+                    if isinstance(ars, list) and ars:
+                        self._comfy_live_aspect_ratios = list(ars)
+                    if isinstance(samps, list) and samps:
+                        self._comfy_live_samplers = list(samps)
+                    if isinstance(scheds, list) and scheds:
+                        self._comfy_live_schedulers = list(scheds)
+                    if win.winfo_exists():
+                        ar_dd.set_values([AUTO_SYMBOL, *self._comfy_live_aspect_ratios])
+                        sampler_dd.set_values([AUTO_SYMBOL, *self._comfy_live_samplers])
+                        sched_dd.set_values([AUTO_SYMBOL, *self._comfy_live_schedulers])
+                        conn_lbl.configure(fg=self._computed_colors["success"])
+                        conn_status_var.set(f"Connected: {sinfo.get('gpu_summary', 'OK')}")
+
+                self.after(0, _ok)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        ttk.Button(url_row, text="Test", command=_test_server, style="TButton").pack(side="left", padx=(6, 0))
+
+        def _reset_to_defaults() -> None:
+            mp_var.set(AUTO_SYMBOL)
+            ar_var.set(AUTO_SYMBOL)
+            steps_var.set(AUTO_SYMBOL)
+            cfg_var.set(AUTO_SYMBOL)
+            sampler_var.set(AUTO_SYMBOL)
+            sched_var.set(AUTO_SYMBOL)
+            max_mp_var.set(f"{DEFAULT_COMFY_MAX_MP:g}")
+            _refresh_auto_labels()
+            conn_lbl.configure(fg=muted)
+            conn_status_var.set("Reset overrides to workflow defaults (click Save to apply)")
+
+        def _save_and_close() -> None:
+            ThemedDropdown.close_any()
+            new_url = url_var.get().strip().rstrip("/") or DEFAULT_COMFY_URL
+            self._comfy_default_url = new_url
+            new_out = out_dir_var.get().strip() or str(COMFY_OUTPUT_DIR)
+            self._comfy_output_dir = new_out
+
+            chosen_stem = wf_var.get().strip()
+            chosen_file = wf_map[chosen_stem].name if chosen_stem in wf_map else (f"{chosen_stem}.json" if chosen_stem else "")
+            try:
+                max_mp_val = max(0.5, min(16.0, float(max_mp_var.get().strip())))
+            except ValueError:
+                max_mp_val = DEFAULT_COMFY_MAX_MP
+
+            new_cfg = _sanitize_comfy_settings(
+                {
+                    "url": new_url,
+                    "workflow": chosen_file,
+                    "megapixels": _parse_auto_num(mp_var.get(), as_int=False),
+                    "aspect_ratio": _parse_auto_str(ar_var.get()),
+                    "max_mp": max_mp_val,
+                    "steps": _parse_auto_num(steps_var.get(), as_int=True),
+                    "cfg": _parse_auto_num(cfg_var.get(), as_int=False),
+                    "sampler_name": _parse_auto_str(sampler_var.get()),
+                    "scheduler": _parse_auto_str(sched_var.get()),
+                }
+            )
+            self.session_comfy_settings[session] = new_cfg
+            self._dirty_sessions.add(session)
+            self._save_config()
+            self._update_comfy_controls()
+            win.destroy()
+            wf_disp = Path(chosen_file).stem if chosen_file else "none"
+            self.status_var.set(f"\uf1fc  ComfyUI settings ({wf_disp} @ {new_url}) — saved")
+
+        _refresh_auto_labels()
+
+        btn_row = tk.Frame(win, bg=bg)
+        btn_row.pack(fill="x", padx=18, pady=(4, 14))
+        ttk.Button(
+            btn_row,
+            text=f"Reset {AUTO_SYMBOL}",
+            command=_reset_to_defaults,
+            style="TButton",
+        ).pack(side="left")
+
+        save_btn = ttk.Button(
+            btn_row,
+            text="\uf0c7  Save",
+            command=_save_and_close,
+            style="Accent.TButton",
+        )
+        save_btn.pack(side="right")
+        cancel_btn = ttk.Button(
+            btn_row,
+            text="\uf00d  Cancel",
+            command=win.destroy,
+            style="Secondary.TButton",
+        )
+        cancel_btn.pack(side="right", padx=(0, 8))
+
+        def _on_comfy_escape(_e: tk.Event) -> str:
+            if ThemedDropdown.close_any():
+                return "break"
+            win.destroy()
+            return "break"
+
+        win.bind("<Escape>", _on_comfy_escape)
+        cancel_btn.focus_set()
+        win.after_idle(cancel_btn.focus_set)
+
     def _open_shortcuts_dialog(self) -> None:
         """Open a themed 3-plane Keyboard Shortcuts cheat sheet (Ctrl+/)."""
         ThemedDropdown.close_any()
@@ -8411,6 +9912,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + BkSp", "Delete session (with confirmation)"),
                     ("Ctrl + Shift + A", "Compact / archive context now"),
                     ("Ctrl + Shift + T", "Toggle Thinking mode"),
+                    ("Ctrl + Shift + G", "Toggle ComfyUI image generation (LAN)"),
                     ("Ctrl + Shift + W", "Toggle Online mode (saved per session)"),
                     ("Ctrl + Shift + I", "Toggle Inline Images (requires Online)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
@@ -8432,6 +9934,7 @@ class OllamaGUI(Window):
                     ("Alt + A", "Focus API URL field"),
                     ("Alt + S", "Open Session switcher dropdown"),
                     ("Alt + K", "Open Skills picker"),
+                    ("Alt + G", "Open ComfyUI settings modal"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],
             ),
@@ -8830,6 +10333,10 @@ class OllamaGUI(Window):
             self.session_online[new_name] = self.session_online.pop(current)
         if current in self.session_images:
             self.session_images[new_name] = self.session_images.pop(current)
+        if current in self.session_comfy_enabled:
+            self.session_comfy_enabled[new_name] = self.session_comfy_enabled.pop(current)
+        if current in self.session_comfy_settings:
+            self.session_comfy_settings[new_name] = self.session_comfy_settings.pop(current)
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
