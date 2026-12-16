@@ -593,7 +593,7 @@ class _WebSearchBlockedError(Exception):
     """Raised when the search endpoint returns a rate-limit or anti-bot challenge."""
 
 
-MAX_TOOL_ROUNDS = 3
+MAX_TOOL_ROUNDS = 4
 WEB_FETCH_MAX_BYTES = 512_000
 WEB_FETCH_MAX_CHARS = 5_000
 IMAGE_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "ollama-gui" / "images"
@@ -1016,6 +1016,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("/pic", "Look up real photos on Wikipedia/Wikimedia (never draws)", True),
     ("/web", "Search the live web & read pages (never draws)", True),
     ("/ws", "Open session Workspace settings & file browser (Alt+W)", False),
+    ("/write", "Ask Ollama to edit/update the active Workspace doc once (/write <change>)", True),
     ("/new", "Create a new empty Workspace file (/new <file.md>)", True),
     ("/read", "Discuss a Workspace document with Ollama (/read <file>)", True),
     ("/edit", "Load a Workspace document into Prompt editor (/edit <file>)", True),
@@ -1031,18 +1032,23 @@ SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
 _WORKSPACE_WRITE_TRIGGER_RE = re.compile(
     r"(?:^|\b)("
     r"save\s+(?:this|it|that|the\s+\w+|to|as|into|in)|"
-    r"write\s+(?:this|it|that|a\s+|the\s+|to|into|out)|"
+    r"write\s+(?:this|it|that|a\s+|an\s+|the\s+|to|into|out)|"
     r"create\s+(?:a\s+|an\s+|the\s+)?(?:new\s+|empty\s+|blank\s+)*(?:file|doc|document|note|notes|plan|roadmap|spec|outline|summary|markdown|md|json|yaml|csv|txt)|"
     r"make\s+(?:a\s+|an\s+)?(?:new\s+|empty\s+|blank\s+)+(?:file|doc|document|note|notes|plan|roadmap|spec|outline|markdown|md|json|yaml|csv|txt)|"
     r"touch\s+[\w./-]+|"
-    r"create\s+[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml)|"
-    r"update\s+(?:the\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
-    r"edit\s+(?:the\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
-    r"append\s+(?:this|it|that|to|onto)|"
-    r"add\s+(?:this|it|that|a\s+section|those\s+\w+)\s+to\s+(?:the\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
-    r"overwrite\s+|replace\s+in\s+|put\s+(?:this|it|that)\s+in(?:to)?\s+[\w./-]+\.(?:md|markdown|txt|json|ya?ml|toml|csv)|"
+    r"create\s+(?:a\s+|an\s+|the\s+)?(?:new\s+|empty\s+|blank\s+)*[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml)|"
+    r"(?:update|edit|change|rename|replace|rewrite|reword|revise|modify|fix|remove|delete|insert)\s+(?:the\s+|this\s+|that\s+|all\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|title|heading|header|section|summary|intro|introduction|paragraph|line|lines|bullet|bullets|table|item|text|wording|typo|typos|\d+\.|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"append\s+(?:this|it|that|a\s+|the\s+|to|onto)|"
+    r"add\s+(?:this|it|that|a|an|the|those\s+\w+)\s+(?:[\w-]+\s+){0,3}(?:section|heading|title|bullet|bullets|item|line|lines|paragraph|note|table|row|entry|to|into|in|under|at)\b|"
+    r"overwrite\s+|replace\s+[\"'\`].+?[\"'\`]\s+with\s+|put\s+(?:this|it|that)\s+in(?:to)?\s+[\w./-]+\.(?:md|markdown|txt|json|ya?ml|toml|csv)|"
     r"export\s+(?:this|it|that)?\s*(?:to|as)\s+"
     r")",
+    re.IGNORECASE,
+)
+
+_WORKSPACE_DISCUSSION_QUESTION_RE = re.compile(
+    r"^\s*(?:should\s+(?:we|i)|what\s+(?:if|do\s+you\s+think|would)|how\s+(?:should|would|could|do)|"
+    r"why\s+|can\s+you\s+explain|explain\s+|summarize\s+|critique\s+|review\s+|compare\s+)\b",
     re.IGNORECASE,
 )
 
@@ -1530,7 +1536,23 @@ def _route_turn_tools(
     workspace_enabled: bool = False,
 ) -> dict[str, object]:
     """Stateless per-message tool router so Ollama never confuses chat/drafting, web lookup, ComfyUI, and Workspace."""
-    ws_write = bool(workspace_enabled and _WORKSPACE_WRITE_TRIGGER_RE.search(prompt))
+    is_discussion_q = bool(_WORKSPACE_DISCUSSION_QUESTION_RE.search(prompt))
+    ws_write = bool(workspace_enabled and _WORKSPACE_WRITE_TRIGGER_RE.search(prompt) and not is_discussion_q)
+    if slash_cmd == "/write":
+        return {
+            "allow_web": False,
+            "allow_web_images": False,
+            "allow_comfy": False,
+            "require_comfy": False,
+            "allow_ws_read": workspace_enabled,
+            "allow_ws_write": workspace_enabled,
+            "mode_hint": (
+                "The user explicitly invoked /write to edit a Workspace document. "
+                "Apply the requested change immediately using `edit_workspace_file` (with a short, unique 1-3 line `old_text` snippet) "
+                "or `append_workspace_file` / `write_workspace_file` if creating a new file. "
+                "If the active document's content is already provided in context, do NOT call `read_workspace_file` again."
+            ),
+        }
     if slash_cmd == "/read":
         return {
             "allow_web": False,
@@ -14002,8 +14024,16 @@ class OllamaGUI(Window):
             if not slash_arg:
                 self.status_var.set("Usage: /read <filename.md> [optional question]")
                 return
+        if slash_cmd == "/write":
+            ws_root = self._active_workspace_root()
+            if ws_root is None:
+                self.status_var.set("Attach a Workspace folder first (Alt+W) to use /write")
+                return
+            if not slash_arg:
+                self.status_var.set("Usage: /write <edit instruction for active Workspace document>")
+                return
 
-        prompt = slash_arg if (slash_cmd in ("/draw", "/prompt", "/pic", "/web") and slash_arg) else raw_prompt
+        prompt = slash_arg if (slash_cmd in ("/draw", "/prompt", "/pic", "/web", "/write") and slash_arg) else raw_prompt
         if slash_cmd == "/read":
             parts_r = slash_arg.split(None, 1)
             fname_r = parts_r[0]
@@ -15108,14 +15138,39 @@ class OllamaGUI(Window):
                     file_summary += f" (+{len(ws_files) - 25} more)"
             else:
                 file_summary = "(empty folder)"
-            write_note = (
-                "Write tools (`write_workspace_file`, `edit_workspace_file`, `append_workspace_file`) ARE armed for this turn."
-                if allow_ws_write
-                else "Workspace is read-only on this turn (discussion/planning only; write tools unlock when the user asks to save/write/update a file)."
-            )
+            active_doc_rel = str(ws_cfg.get("active_doc") or "").strip()
+            preloaded_block = ""
+            if active_doc_rel:
+                act_p, act_rel, _act_err = _resolve_workspace_path(ws_root_p, active_doc_rel, must_exist=True)
+                if act_p is not None and act_p.is_file():
+                    try:
+                        act_txt = act_p.read_text(encoding="utf-8", errors="replace")
+                        # Pre-inject active open doc on edit turns (or compact docs <= 24 KB) so Gemma edits in 1 fast round!
+                        if len(act_txt) <= (32_000 if allow_ws_write else 16_000):
+                            act_lines = len(act_txt.splitlines())
+                            preloaded_block = (
+                                f"\n\n[Currently open document in Column 2: '{act_rel}' ({act_lines} lines) — "
+                                f"ALREADY LOADED BELOW, do NOT call read_workspace_file on '{act_rel}']\n"
+                                f"<<<DOCUMENT:{act_rel}>>>\n{act_txt}\n<<<END_DOCUMENT>>>"
+                            )
+                    except Exception:
+                        pass
+            if allow_ws_write:
+                write_note = (
+                    "Editing IS armed for THIS turn only (auto-disarms immediately after your edit). "
+                    f"Target document: '{active_doc_rel or '(specify path)'}'. "
+                    "For targeted edits, call `edit_workspace_file` IMMEDIATELY on round 1 using a short, unique 1-3 line `old_text` snippet — "
+                    "NEVER rewrite the whole file with `write_workspace_file` for a small change."
+                )
+            else:
+                write_note = (
+                    "Workspace is READ-ONLY on this turn (discussion/planning only). "
+                    "Do NOT attempt to call any write/edit/append tools — discuss or propose changes in chat text only."
+                )
             sys_parts.append(
-                f"[Local Planning Workspace active: '{ws_root_p.name}' — files: {file_summary}]\n"
-                f"{write_note} Never mention internal tool names in your reply."
+                f"[Local Planning Workspace active: '{ws_root_p.name}' — files: {file_summary}"
+                + (f" — active open doc: '{active_doc_rel}'" if active_doc_rel else "")
+                + f"]\n{write_note} Never mention internal tool names in your reply.{preloaded_block}"
             )
         elif ws_enabled_turn and not model_supports_tools:
             self._send_to_queue("status", f"{model} lacks tool calling — use /save or /edit for Workspace files")
@@ -15146,6 +15201,7 @@ class OllamaGUI(Window):
         tools_active = use_any_tools
         comfy_ran_this_turn = False
         retried_comfy_tool = False
+        ws_write_ran_this_turn = False
 
         try:
             for round_idx in range(max_rounds):
@@ -15162,8 +15218,12 @@ class OllamaGUI(Window):
 
                 payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
                 if think_mode is not None:
-                    # Skip verbose thinking on post-ComfyUI closing confirmation OR fast corrective tool-call retry
-                    skip_think = (round_idx > 0 and comfy_ran_this_turn) or (retried_comfy_tool and not comfy_ran_this_turn)
+                    # Skip verbose thinking on post-ComfyUI / post-Workspace-edit closing confirmation OR fast retry
+                    skip_think = (
+                        (round_idx > 0 and comfy_ran_this_turn)
+                        or (round_idx > 0 and ws_write_ran_this_turn)
+                        or (retried_comfy_tool and not comfy_ran_this_turn)
+                    )
                     payload["think"] = False if skip_think else think_mode
                 if options:
                     payload["options"] = options
@@ -15324,6 +15384,7 @@ class OllamaGUI(Window):
                         }
                     )
                     comfy_invoked_this_turn = False
+                    ws_write_invoked_this_turn = False
                     for tc in round_tool_calls:
                         if self._cancel_event.is_set():
                             stopped_reason = "cancelled"
@@ -15341,6 +15402,20 @@ class OllamaGUI(Window):
                             "text_to_image",
                             "txt2img",
                         )
+                        is_ws_write_tc = norm_tc in (
+                            "write_workspace_file",
+                            "write_file",
+                            "save_file",
+                            "create_file",
+                            "save_workspace_file",
+                            "edit_workspace_file",
+                            "edit_file",
+                            "update_file",
+                            "replace_in_file",
+                            "append_workspace_file",
+                            "append_file",
+                            "append_to_file",
+                        )
                         if is_comfy_tc and comfy_invoked_this_turn:
                             messages.append(
                                 {
@@ -15352,6 +15427,8 @@ class OllamaGUI(Window):
                             continue
                         if is_comfy_tc:
                             comfy_invoked_this_turn = True
+                        if is_ws_write_tc and allow_ws_write:
+                            ws_write_invoked_this_turn = True
                         tool_text, callout = self._execute_web_tool_call(
                             fn_name,
                             fn_args,
@@ -15378,6 +15455,15 @@ class OllamaGUI(Window):
                             sch
                             for sch in active_tool_schemas
                             if (sch.get("function") or {}).get("name") != "generate_image"  # type: ignore[union-attr]
+                        ]
+                    if ws_write_invoked_this_turn:
+                        ws_write_ran_this_turn = True
+                        allow_ws_write = False
+                        # Disarm workspace write tools immediately after an edit (just like ComfyUI!) so chat resumes cleanly
+                        active_tool_schemas = [
+                            sch
+                            for sch in active_tool_schemas
+                            if (sch.get("function") or {}).get("name") not in ("write_workspace_file", "edit_workspace_file", "append_workspace_file")  # type: ignore[union-attr]
                         ]
                     if stopped_reason is not None:
                         break
