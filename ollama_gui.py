@@ -3758,7 +3758,7 @@ class OllamaGUI(Window):
             lambda: "Show Sessions sidebar (Ctrl+Shift+S)" if self._sidebar_collapsed else "Hide Sessions sidebar (Ctrl+Shift+S)",
         )
 
-        ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 4))
+        ttk.Label(top_frame, text="API:").pack(side="left", padx=(0, 6))
         self.api_entry = ttk.Entry(top_frame, textvariable=self.api_var, width=19, font=self._fonts["ui"])
         self.api_entry.pack(side="left")
         self.api_entry.bind("<Return>", lambda _e: (self._update_api_base(), "break")[1])
@@ -3843,16 +3843,16 @@ class OllamaGUI(Window):
         dup_btn = ttk.Button(
             session_buttons, text="\uf24d", command=self._duplicate_session, style="SymbolOutline.TButton", width=2
         )
-        dup_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        dup_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
         self._attach_tooltip(dup_btn, "Duplicate selected session — Fork or Fresh (Ctrl+Shift+D)")
         del_btn = ttk.Button(
             session_buttons, text="−", command=self._delete_session, style="DangerOutline.TButton", width=2
         )
-        del_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        del_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
         self._attach_tooltip(del_btn, "Delete selected session (Ctrl+Shift+BackSpace)")
 
         session_order_buttons = ttk.Frame(session_frame)
-        session_order_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 4))
+        session_order_buttons.pack(side="bottom", fill="x", padx=6, pady=(0, 5))
         up_btn = ttk.Button(
             session_order_buttons, text="↑", command=lambda: self._move_selected_session(-1), style="Arrow.TButton", width=2
         )
@@ -3861,12 +3861,12 @@ class OllamaGUI(Window):
         down_btn = ttk.Button(
             session_order_buttons, text="↓", command=lambda: self._move_selected_session(1), style="Arrow.TButton", width=2
         )
-        down_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        down_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
         self._attach_tooltip(down_btn, "Move session down (Alt+Down)")
         rename_btn = ttk.Button(
             session_order_buttons, text="\uf040", command=self._rename_session, style="SymbolOutline.TButton", width=2
         )
-        rename_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        rename_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
         self._attach_tooltip(rename_btn, "Rename selected session (F2 / double-click)")
 
         self.session_list = ttk.Treeview(
@@ -4116,6 +4116,8 @@ class OllamaGUI(Window):
             highlightthickness=1,
             highlightbackground=self._computed_colors["border_subtle"],
             highlightcolor=accent,
+            padx=6,
+            pady=4,
             yscrollcommand=self.prompt_scroll.set,
             font=self._fonts["mono"],
         )
@@ -4210,7 +4212,7 @@ class OllamaGUI(Window):
             style="SymbolOutline.TButton",
             width=2,
         )
-        self.ctx_auto_btn.pack(side="left", padx=(0, 2))
+        self.ctx_auto_btn.pack(side="left", padx=(0, 4))
         self._attach_tooltip(
             self.ctx_auto_btn,
             lambda: f"Context size / num_ctx (Alt+C) — click or Alt+Shift+C to reset to Auto ({self._auto_ctx_label()})",
@@ -4228,7 +4230,7 @@ class OllamaGUI(Window):
             max_visible=12,
             min_popup_width=130,
         )
-        self.ctx_combo.pack(side="left", padx=(0, 6))
+        self.ctx_combo.pack(side="left", fill="y", padx=(0, 8))
 
         self.temp_auto_btn = ttk.Button(
             self.model_right,
@@ -4237,7 +4239,7 @@ class OllamaGUI(Window):
             style="SymbolOutline.TButton",
             width=2,
         )
-        self.temp_auto_btn.pack(side="left", padx=(0, 2))
+        self.temp_auto_btn.pack(side="left", padx=(0, 4))
         self._attach_tooltip(
             self.temp_auto_btn,
             lambda: f"Temperature (Alt+T) — click or Alt+Shift+T to reset to Auto ({self._auto_temp_label()})",
@@ -4256,7 +4258,7 @@ class OllamaGUI(Window):
             max_visible=10,
             min_popup_width=90,
         )
-        self.temp_combo.pack(side="left", padx=(0, 6))
+        self.temp_combo.pack(side="left", fill="y", padx=(0, 8))
 
         self.rep_auto_btn = ttk.Button(
             self.model_right,
@@ -4265,7 +4267,7 @@ class OllamaGUI(Window):
             style="SymbolOutline.TButton",
             width=2,
         )
-        self.rep_auto_btn.pack(side="left", padx=(0, 2))
+        self.rep_auto_btn.pack(side="left", padx=(0, 4))
         self._attach_tooltip(
             self.rep_auto_btn,
             lambda: f"Repeat penalty (Alt+R) — click or Alt+Shift+R to reset to Auto ({self._auto_rep_label()})",
@@ -4284,7 +4286,7 @@ class OllamaGUI(Window):
             max_visible=10,
             min_popup_width=90,
         )
-        self.rep_combo.pack(side="left", padx=(0, 6))
+        self.rep_combo.pack(side="left", fill="y", padx=(0, 8))
 
         refresh_btn = ttk.Button(
             self.model_right, text="\uf021", command=self._refresh_models, style="SymbolOutline.TButton", width=2
@@ -5025,8 +5027,8 @@ class OllamaGUI(Window):
             line_h = max(18, int(self._font_size * 2.2))
         if p_hdr_h is None:
             p_hdr_h = max(24, self.prompt_toggles.winfo_reqheight()) if hasattr(self, "prompt_toggles") else 26
-        # 4px top pad + toggles row + 4px gap + 6 text lines + 8px internal Text border/pad
-        return max(72, p_hdr_h + 6 * line_h + 16)
+        # 6px top pad + header row + 6px gap + 6 text lines + 10px internal Text border/pad
+        return max(72, p_hdr_h + 6 * line_h + 22)
 
     def _layout_body(self, force: bool = False) -> None:
         w = self.body_host.winfo_width()
@@ -5037,8 +5039,15 @@ class OllamaGUI(Window):
             self._place_cache.clear()
 
         sb_w = max(12, self.prompt_scroll.winfo_reqwidth())
-        o_hdr_h = max(28, self.response_toggles.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
-        p_hdr_h = max(28, self.prompt_toggles.winfo_reqheight(), self.session_combo.winfo_reqheight())
+        hdr_h = max(
+            28,
+            self.response_toggles.winfo_reqheight(),
+            self.telemetry_frame.winfo_reqheight(),
+            self.prompt_toggles.winfo_reqheight(),
+            self.session_combo.winfo_reqheight(),
+        )
+        o_hdr_h = hdr_h
+        p_hdr_h = hdr_h
         send_h = max(
             28,
             self.submit_btn.winfo_reqheight(),
@@ -5078,23 +5087,26 @@ class OllamaGUI(Window):
             self._place_if_changed(self.h_sash, sw, 0, 7, h)
             self._sidebar_placed = True
 
-        # Top model & settings bar above Response
-        model_y = 2
-        mr_w = min(model_right_w, max(0, chat_w - preload_w - 76))
-        combo_x = chat_x + preload_w + 3
-        combo_w = max(60, (w - mr_w - 6) - combo_x)
-        self._place_if_changed(self.preload_btn, chat_x, model_y, preload_w, model_h)
-        self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
-        self._place_if_changed(self.model_right, w, model_y, mr_w, model_h, anchor="ne")
-
-        # Bottom row: Universal Status (left) + optional Direct Search [] + Send/Stop button (right)
-        text_left = chat_x + 17
-        scroll_x = w - 15 - sb_w
+        # Unified left/right rails so Top bar, Model bar, headers, text areas, scrollbars, and bottom row align flush
+        text_left = 0 if self._sidebar_collapsed else chat_x + 6
+        right_edge = w
+        scroll_x = right_edge - sb_w
         text_w = max(80, scroll_x - text_left)
 
+        # Top model & settings bar above Response
+        model_y = 2
+        avail_model_w = max(120, right_edge - text_left)
+        mr_w = min(model_right_w, max(0, avail_model_w - preload_w - 84))
+        combo_x = text_left + preload_w + 4
+        combo_w = max(60, (right_edge - mr_w - 8) - combo_x)
+        self._place_if_changed(self.preload_btn, text_left, model_y, preload_w, model_h)
+        self._place_if_changed(self.model_combo, combo_x, model_y, combo_w, model_h)
+        self._place_if_changed(self.model_right, right_edge, model_y, mr_w, model_h, anchor="ne")
+
+        # Bottom row: Universal Status (left) + optional [] ComfyUI + [] Direct Search + Send/Stop (right)
         bot_row_y = h - bot_row_h
         status_y = bot_row_y + max(0, (bot_row_h - status_h) // 2)
-        next_right_x = w - 15 - send_w
+        next_right_x = right_edge - send_w
         if self.auto_search_var.get():
             ds_w = max(send_h, self.direct_search_btn.winfo_reqwidth() + 4)
             next_right_x -= 6
@@ -5115,12 +5127,12 @@ class OllamaGUI(Window):
             self._place_cache.pop(self.direct_comfy_btn, None)
         status_w = max(60, (next_right_x - 10) - text_left)
         self._place_if_changed(self.status_label, text_left, status_y, status_w, status_h)
-        self._place_if_changed(self.submit_btn, w - 15, bot_row_y, send_w, send_h, anchor="ne")
+        self._place_if_changed(self.submit_btn, right_edge, bot_row_y, send_w, send_h, anchor="ne")
 
         # Vertical split between Model bar and bottom row: Response (top) | sash | 6-line Prompt (bottom)
         o_hdr_y = model_y + model_h + 8
-        o_text_y = o_hdr_y + o_hdr_h + 4
-        prompt_bottom = bot_row_y - 6
+        o_text_y = o_hdr_y + o_hdr_h + 6
+        prompt_bottom = bot_row_y - 8
         min_resp_bottom = o_text_y + 80
         max_ph = max(72, prompt_bottom - 7 - 6 - min_resp_bottom)
         desired_ph = self._prompt_height if self._prompt_height is not None else self._default_prompt_height(p_hdr_h)
@@ -5128,26 +5140,28 @@ class OllamaGUI(Window):
         self._applied_prompt_h = ph
 
         prompt_top = prompt_bottom - ph
-        p_hdr_y = prompt_top + 4
-        p_text_y = p_hdr_y + p_hdr_h + 4
+        p_hdr_y = prompt_top + 6
+        p_text_y = p_hdr_y + p_hdr_h + 6
         p_text_h = max(28, prompt_bottom - p_text_y)
 
         toggles_w = self.prompt_toggles.winfo_reqwidth()
-        max_sess_w = max(90, (w - 15) - (text_left + toggles_w + 10))
+        max_sess_w = max(90, right_edge - (text_left + toggles_w + 12))
         sess_dd_w = min(self.session_combo.winfo_reqwidth(), max_sess_w)
+        sess_h = max(28, min(p_hdr_h, self.session_combo.winfo_reqheight()))
+        sess_y = p_hdr_y + max(0, (p_hdr_h - sess_h) // 2)
         self._place_if_changed(self.prompt_toggles, text_left, p_hdr_y, height=p_hdr_h)
-        self._place_if_changed(self.session_combo, w - 15, p_hdr_y, sess_dd_w, p_hdr_h, anchor="ne")
+        self._place_if_changed(self.session_combo, right_edge, sess_y, sess_dd_w, sess_h, anchor="ne")
         self._place_if_changed(self.prompt_text, text_left, p_text_y, text_w, p_text_h)
         self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
 
         # Vertical sash between Response (top) and Prompt (bottom)
         sash_y = prompt_top - 7
-        self._place_if_changed(self.v_sash, chat_x, sash_y, chat_w, 7)
+        self._place_if_changed(self.v_sash, text_left, sash_y, max(80, right_edge - text_left), 7)
 
-        # Response header (Formatted + Collapse Thinking left, telemetry right) + Response area
+        # Response header (Formatted + Brief + Images left, telemetry right) + Response area
         o_text_h = max(40, (sash_y - 6) - o_text_y)
         self._place_if_changed(self.response_toggles, text_left, o_hdr_y, height=o_hdr_h)
-        self._place_if_changed(self.telemetry_frame, w - 15, o_hdr_y, height=o_hdr_h, anchor="ne")
+        self._place_if_changed(self.telemetry_frame, right_edge, o_hdr_y, height=o_hdr_h, anchor="ne")
         self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
         self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
 
