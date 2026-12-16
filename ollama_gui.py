@@ -7450,13 +7450,16 @@ class OllamaGUI(Window):
         sess = self.session_var.get()
         if sess:
             self._session_drafts.pop(sess, None)
-        if self.prompt_text.get("1.0", "end-1c"):
+        prev_txt = self.prompt_text.get("1.0", "end-1c")
+        if prev_txt:
+            if sess and prev_txt.strip():
+                self._record_session_prompt(sess, prev_txt)
             self._set_prompt_content("")
             if self.vim_mode_var.get():
-                self._vim_msg = "Cleared prompt (u to undo)"
+                self._vim_msg = "Cleared prompt (u or ↑ to restore)"
                 self._update_vim_bar()
             else:
-                self.status_var.set("Cleared prompt (Ctrl+Z to undo)")
+                self.status_var.set("Cleared prompt (Ctrl+Z or ↑ to restore)")
         self.prompt_text.focus_set()
         return "break"
 
@@ -7734,8 +7737,12 @@ class OllamaGUI(Window):
 
         # Clear prompt: :q, :q!, :clear
         if low in ("q", "q!", "clear"):
+            prev_txt = self._get_prompt_text_clean()
+            sess = self.session_var.get()
+            if sess and prev_txt.strip():
+                self._record_session_prompt(sess, prev_txt)
             self._set_prompt_content("")
-            self._vim_msg = "Cleared prompt"
+            self._vim_msg = "Cleared prompt (u or ↑ to restore)"
             self._update_vim_bar()
             return
 
