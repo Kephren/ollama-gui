@@ -120,8 +120,8 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **AI-first Online mode (`  Send`):** Turning `Online` ON switches the Send button to **`  Send`** and equips tool-capable models (auto-detected via `/api/show`) with pure-stdlib live web search (DuckDuckGo Lite snippets) and SSRF-safe webpage reading (HTML-to-text, capped at 3 tool rounds, with alias-tolerant tool/argument dispatch and natural replies without internal tool jargon). The model thinks first and answers locally whenever possible, calling the web only when live/uncertain facts are needed and streaming clickable `[Title](url)` citations (opening in your default browser via non-blocking `xdg-open`). Models without tool support gracefully fall back to direct search.
   - **Direct Web Search + AI Summary (`[]` next to `Send`, `Ctrl+Shift+Enter`):** Visible only when `Online` is ON; immediately runs a fast DuckDuckGo Lite snippet search and asks the model to organize and summarize the results with clickable source links. Rate-limit / anti-bot challenges are clearly reported in the status bar and Response callout without crashing.
   - **Optional Inline Images (` Images` toggle, `Ctrl+Shift+I`, saved per session, requires `Online`):** Disabled whenever `Online` is OFF (guaranteeing zero background image requests in local mode). When enabled, equips tool-capable models (and visual direct searches) with official **Wikipedia `pageimages` + Wikimedia Commons JSON API** photo lookup (canonical lead portraits + filtered JPEG/PNG/WebP photos with `utm_*` tracking parameters stripped — zero fragile scraping) plus **`og:image` / `twitter:image`** article preview extraction during webpage reads. Thumbnails prefetch asynchronously in the background the moment image lookup returns (SSRF-validated, capped at 8 MB, EXIF-oriented), resize smoothly with Pillow into a compact clickable horizontal filmstrip that pops in seamlessly (clicking opens full-size in your default browser; failed/offline images fall back cleanly to clickable links), and stay fast and lean via a bounded LRU RAM cache + `~/.cache/ollama-gui/images/` disk cache. Toggling `Formatted` off shows the raw Markdown `![...](url)`.
-- **Private LAN ComfyUI Text-to-Image (` Diffusion` toggle `Ctrl+Shift+G` & ` ComfyUI` modal `Alt+G`):**
-  - **100% local/private & independent of `Online`:** Runs directly against your own local or remote ComfyUI HTTP API (`/prompt`, `/queue`, `/history`, `/view`, `/interrupt`, `/system_stats`, `/object_info`) with zero internet access required.
+- **Private LAN ComfyUI Text-to-Image (` Diffusion` toggle `Ctrl+Shift+G` & ` ComfyUI` modal `Alt+G`, default OFF):**
+  - **Optional & off by default:** Setting up a ComfyUI server and exporting API workflows is non-trivial, so **` Diffusion`** defaults to OFF (zero overhead, zero extra tool schemas or skill tokens until you opt in). Completely independent of **` Online`** — talks only to your own local/LAN ComfyUI HTTP API (`/prompt`, `/queue`, `/history`, `/view`, `/interrupt`, `/system_stats`, `/object_info`) with zero internet access required.
   - **Workflow templates (`~/.config/ollama-gui/comfy-workflows/*.json`):** Drop any ComfyUI **Export (API)** workflow JSONs (e.g. `moss-turbo.json`, `moss-quality.json`, `qwen-turbo.json`, `qwen-quality.json`). Auto-detects Positive/Negative `CLIPTextEncode`, `SeedNode` / `KSampler` seed, `ResolutionSelector` (`megapixels` + `aspect_ratio`) or `EmptyLatentImage` (`width`/`height`), `KSampler` defaults, and `CacheCleaner` nodes.
   - **ComfyUI Settings modal (top-bar `  ComfyUI`, `Alt+G`):** Configure server URL (with async **Test** button showing remote GPU/VRAM and pulling live `ResolutionSelector` & `KSampler` dropdown choices), per-session workflow selection, **Batch (`1`–`4`, default `1`)**, configurable **Thumbnail height (`Thumb px`, default `320` px, presets `224`–`768` or custom `120`–`1200` px — live-resizes existing ComfyUI previews on Save)**, optional initial overrides (`✦` = workflow default) for **Megapixels** (with a Max MP safety cap), **Aspect Ratio**, **Steps**, **CFG**, **Sampler**, **Scheduler**, and local output directory (`~/Pictures/ollama-gui`).
   - **Smart sequential batches & `CacheCleaner` handling:** Setting Batch `2`–`4` (or asking the AI for multiple variations) runs the workflow sequentially with fresh random seeds without mutating latent `batch_size`, automatically turns `CacheCleaner.clean_cache` **off** for intermediate batch runs and **back on** for the final run to avoid cache-artifact issues, and displays all results side-by-side in a compact strip.
@@ -246,5 +246,40 @@ This creates:
 - `~/.local/bin/ollama-gui` → `ollama_gui.py`
 - `~/.local/share/applications/ollama-gui.desktop` → `ollama-gui.desktop`
 - `~/.local/share/icons/hicolor/scalable/apps/ollama-gui.svg` → `assets/ollama-gui-icon.svg` (plus 256×256 PNG fallback)
+
+---
+
+## Optional: ComfyUI Setup (Off by Default)
+
+Because running a ComfyUI server, installing diffusion models/custom nodes, and preparing workflows is a significant setup on its own, **` Diffusion` is OFF by default**. `ollama-gui` works completely standalone with Ollama alone — enable ComfyUI only if you already have a local or LAN ComfyUI instance you want to drive from chat.
+
+### 1. Export your ComfyUI workflow(s) in API format
+1. Open your ComfyUI Web UI and enable **Dev Mode Options** in ComfyUI Settings (if not already enabled).
+2. Load a working text-to-image workflow and choose **Workflow → Export (API)** *(standard UI exports contain visual node layout instead of the API execution graph and will be skipped)*.
+3. Save one or more exported `.json` files into `~/.config/ollama-gui/comfy-workflows/`:
+
+```sh
+mkdir -p ~/.config/ollama-gui/comfy-workflows
+```
+
+`ollama-gui` automatically inspects each exported API JSON by tracing from `KSampler` to:
+- **Positive & Negative Prompts** (`CLIPTextEncode` inputs)
+- **Seed** (`SeedNode` / `RandomNoise` or scalar `KSampler.seed`)
+- **Resolution** (`ResolutionSelector` `megapixels` + `aspect_ratio`, or scalar `EmptyLatentImage` / `EmptySD3LatentImage` `width` & `height`)
+- **Sampler defaults** (`steps`, `cfg`, `sampler_name`, `scheduler`)
+- **`CacheCleaner` nodes** (`clean_cache` — automatically disabled during intermediate runs of a `2`–`4` batch and re-enabled on the final run to avoid cache artifacts)
+
+### 2. Configure the server & defaults in `ollama-gui`
+1. Click **`  ComfyUI`** in the top bar (or press **`Alt+G`**).
+2. Enter your **Server URL** (e.g. `http://localhost:8188` or `http://192.168.1.50:8188`) and click **Test** to verify GPU/VRAM connectivity and populate live `ResolutionSelector` aspect ratios and `KSampler` options.
+3. Pick your session's **Workflow**, **Batch (`1`–`4`, default `1`)**, **Thumb px** (inline preview height, default `320` px; saving immediately resizes existing ComfyUI previews), and any optional overrides (leave **`✦`** to keep the workflow's built-in defaults).
+4. Click **Save** (`~/Pictures/ollama-gui/<session>/` is used for full-res PNGs by default).
+
+### 3. Generate images
+Flip **` Diffusion`** ON next to `Thinking` (**`Ctrl+Shift+G`**, saved per session and independent of `Online`):
+- **Conversational (via Ollama):** Ask naturally (*"Draw a tree in a lake"*, *"Make it 2 megapixels, same seed"*, *"Try 16:9"*, *"Generate 3 variations"*, or *"Switch to moss-quality"*). Automatically pins [`skills/comfyui/SKILL.md`](skills/comfyui/SKILL.md) and honors any attached prompt-crafting skills.
+- **Direct 1-click (exact literal prompt):** Click **`[]`** next to `Send` (or press **`Alt+Enter`**) to fire the exact text in Prompt straight to ComfyUI with zero LLM round-trip or rewording.
+
+---
 
 User state and preferences are persisted in `~/.ollama_gui.json` (sessions, chat history, per-session API URLs, `(session → API URL → model)` settings for `num_ctx`/`temperature`/`repeat_penalty`/`thinking_enabled`, per-session `Diffusion` / `Online` / `Images` toggles and ComfyUI workflow/batch overrides, global ComfyUI server URL, thumbnail size & output directory, per-session skills/compression badges, theme, Omarchy auto-sync, font size, UI scaling, pane positions, sidebar state, and `auto_compress`). Resized inline image thumbnails are cached in `~/.cache/ollama-gui/images/`, ComfyUI API workflows live in `~/.config/ollama-gui/comfy-workflows/`, and full-res ComfyUI outputs save to `~/Pictures/ollama-gui/<session>/`.
