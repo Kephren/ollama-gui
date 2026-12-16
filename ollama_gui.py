@@ -3707,7 +3707,7 @@ class OllamaGUI(Window):
         self.prompt_toggles = ttk.Frame(self.body_host)
         self.thinking_cb = ttk.Checkbutton(
             self.prompt_toggles,
-            text="Thinking",
+            text="\uf0eb  Thinking",
             variable=self.thinking_var,
             command=self._on_thinking_toggled,
             style=self._toggle_style,
@@ -3724,7 +3724,7 @@ class OllamaGUI(Window):
         )
         self.comfy_cb = ttk.Checkbutton(
             self.prompt_toggles,
-            text="\uf1fc  ComfyUI",
+            text="\uf1fc  Diffusion",
             variable=self.comfy_var,
             command=self._on_comfy_toggled,
             style=self._toggle_style,
@@ -4270,7 +4270,7 @@ class OllamaGUI(Window):
         wf_name = str(cfg.get("workflow") or "")
         wf_disp = Path(wf_name).stem if wf_name else "(none)"
         state = "ON (private LAN)" if enabled else "OFF"
-        parts = [f"ComfyUI image generation: {state} (toggle Ctrl+Shift+G, config Alt+G)", f"Server: {url} • Workflow: {wf_disp}"]
+        parts = [f"Diffusion / ComfyUI image generation: {state} (toggle Ctrl+Shift+G, config Alt+G)", f"Server: {url} • Workflow: {wf_disp}"]
         ov: list[str] = []
         if cfg.get("megapixels") is not None:
             ov.append(f"{cfg['megapixels']} MP")
@@ -4304,9 +4304,9 @@ class OllamaGUI(Window):
         if enabled:
             cfg = self._session_comfy_config(session)
             wf_disp = Path(str(cfg.get("workflow") or "")).stem or "default"
-            self.status_var.set(f"\uf1fc  ComfyUI enabled ({wf_disp} @ {cfg.get('url')}) — saved")
+            self.status_var.set(f"\uf1fc  Diffusion enabled ({wf_disp} @ {cfg.get('url')}) — saved")
         else:
-            self.status_var.set("ComfyUI disabled — saved")
+            self.status_var.set("Diffusion disabled — saved")
 
     def _update_online_controls(self) -> None:
         online = bool(self.auto_search_var.get())
@@ -9912,7 +9912,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + BkSp", "Delete session (with confirmation)"),
                     ("Ctrl + Shift + A", "Compact / archive context now"),
                     ("Ctrl + Shift + T", "Toggle Thinking mode"),
-                    ("Ctrl + Shift + G", "Toggle ComfyUI image generation (LAN)"),
+                    ("Ctrl + Shift + G", "Toggle Diffusion / ComfyUI generation (LAN)"),
                     ("Ctrl + Shift + W", "Toggle Online mode (saved per session)"),
                     ("Ctrl + Shift + I", "Toggle Inline Images (requires Online)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
