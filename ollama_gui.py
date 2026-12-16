@@ -3650,6 +3650,7 @@ class OllamaGUI(Window):
         self._ac_items: list[tuple[str, str]] = []
         self._ac_span: tuple[str, str] | None = None
         self._ac_after_id: str | None = None
+        self._ac_just_triggered_ts: float = 0.0
         self._ghost_suffix: str = ""
         self._ghost_word_start: str = ""
         self._ghost_full_word: str = ""
@@ -5499,6 +5500,13 @@ class OllamaGUI(Window):
         ks = getattr(event, "keysym", "")
         if ks in ("Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R"):
             return
+        # Ignore modifier chords (e.g. releasing Space from Ctrl+Space or n/p from Ctrl+N/P)
+        state = int(getattr(event, "state", 0) or 0)
+        if state & (0x4 | 0x8 | 0x40 | 0x80):
+            return
+        # Also ignore Space keyup immediately after Ctrl+Space if Ctrl was lifted first
+        if ks == "space" and (time.monotonic() - self._ac_just_triggered_ts) < 0.45:
+            return
         # Any editing key exits history-browse cursor tracking
         if ks not in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Escape"):
             self._hist_idx = None
@@ -5526,6 +5534,10 @@ class OllamaGUI(Window):
         if ks in ("Left", "Right", "Home", "End", "Prior", "Next", "space", "comma", "period", "semicolon", "colon"):
             self._close_ac_popup()
             self._clear_ghost_text()
+            return
+        # If the Ctrl+Space autocomplete menu is currently open, live-filter it as you type
+        if self._ac_popup is not None:
+            self._update_autocomplete(min_len=1, manual=True)
             return
         if self.spellcheck_var.get():
             self._schedule_ghost_autocomplete()
@@ -6258,6 +6270,7 @@ class OllamaGUI(Window):
             self._clear_ghost_text()
 
     def _on_prompt_ac_trigger(self, _e: tk.Event | None = None) -> str:
+        self._ac_just_triggered_ts = time.monotonic()
         self._clear_ghost_text()
         self._update_autocomplete(min_len=1, manual=True)
         return "break"
