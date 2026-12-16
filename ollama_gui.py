@@ -1016,6 +1016,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("/pic", "Look up real photos on Wikipedia/Wikimedia (never draws)", True),
     ("/web", "Search the live web & read pages (never draws)", True),
     ("/ws", "Open session Workspace settings & file browser (Alt+W)", False),
+    ("/new", "Create a new empty Workspace file (/new <file.md>)", True),
     ("/read", "Discuss a Workspace document with Ollama (/read <file>)", True),
     ("/edit", "Load a Workspace document into Prompt editor (/edit <file>)", True),
     ("/save", "Save latest reply straight to Workspace (/save <file.md>)", True),
@@ -1031,7 +1032,9 @@ _WORKSPACE_WRITE_TRIGGER_RE = re.compile(
     r"(?:^|\b)("
     r"save\s+(?:this|it|that|the\s+\w+|to|as|into|in)|"
     r"write\s+(?:this|it|that|a\s+|the\s+|to|into|out)|"
-    r"create\s+(?:a\s+|the\s+)?(?:new\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|summary|markdown|md|json|yaml|csv|txt)|"
+    r"create\s+(?:a\s+|an\s+|the\s+)?(?:new\s+|empty\s+|blank\s+)*(?:file|doc|document|note|notes|plan|roadmap|spec|outline|summary|markdown|md|json|yaml|csv|txt)|"
+    r"make\s+(?:a\s+|an\s+)?(?:new\s+|empty\s+|blank\s+)+(?:file|doc|document|note|notes|plan|roadmap|spec|outline|markdown|md|json|yaml|csv|txt)|"
+    r"touch\s+[\w./-]+|"
     r"create\s+[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml)|"
     r"update\s+(?:the\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
     r"edit\s+(?:the\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
@@ -1299,8 +1302,9 @@ OLLAMA_WORKSPACE_WRITE_TOOLS: list[dict[str, object]] = [
         "function": {
             "name": "write_workspace_file",
             "description": (
-                "Create a new Markdown/text/data file or replace an existing file's full content inside the "
-                "session Workspace folder. Only call when the user explicitly asks to save, write, or create a file. "
+                "Create a new Markdown/text/data file (including an empty file by passing empty content '') "
+                "or replace an existing file's full content inside the session Workspace folder. "
+                "Only call when the user explicitly asks to save, write, or create a file. "
                 "Preserve all untouched sections in full when overwriting."
             ),
             "parameters": {
@@ -1312,10 +1316,10 @@ OLLAMA_WORKSPACE_WRITE_TOOLS: list[dict[str, object]] = [
                     },
                     "content": {
                         "type": "string",
-                        "description": "Complete UTF-8 content to write to the file.",
+                        "description": "Complete UTF-8 content to write (omit or pass '' to create an empty file).",
                     },
                 },
-                "required": ["path", "content"],
+                "required": ["path"],
             },
         },
     },
@@ -6161,7 +6165,7 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-a>", self._on_prompt_select_all)
         self.prompt_text.bind("<Button-3>", self._on_prompt_context_menu)
         self.prompt_text.bind("<ButtonPress-1>", lambda _e: (self._close_ac_popup(), self._clear_ghost_text()), add="+")
-        self.prompt_text.bind("<ButtonRelease-1>", lambda _e: self._update_vim_bar(), add="+")
+        self.prompt_text.bind("<ButtonRelease-1>", lambda _e: (self._update_vim_bar(), self._sync_ws_doc_scroll_to_prompt()), add="+")
         self.prompt_text.bind("<Control-space>", lambda e: None if (e.state & 0x1) else self._on_prompt_ac_trigger(e))
         self.prompt_text.bind("<Control-n>", lambda e: self._move_ac_selection(1) if (not (e.state & 0x1) and self._ac_popup is not None) else None)
         self.prompt_text.bind("<Control-p>", lambda e: self._move_ac_selection(-1) if (not (e.state & 0x1) and self._ac_popup is not None) else None)
@@ -6772,6 +6776,8 @@ class OllamaGUI(Window):
                 self._clear_ghost_text()
             if self.vim_mode_var.get():
                 self._update_vim_bar()
+            if self._editing_workspace_file is not None:
+                self._sync_ws_doc_scroll_to_prompt()
             return
         # Any editing key exits history-browse cursor tracking
         self._hist_idx = None
@@ -8859,6 +8865,8 @@ class OllamaGUI(Window):
                 self._vim_update_visual_selection()
             self.prompt_text.see("insert")
             self._update_vim_bar()
+            if self._editing_workspace_file is not None:
+                self._sync_ws_doc_scroll_to_prompt()
         return "break"
 
     def _vim_indent_lines(self, start: str, end: str, *, dedent: bool = False, shifts: int = 1) -> None:
@@ -10694,6 +10702,71 @@ class OllamaGUI(Window):
             return
         self._ws_doc_preview_after_id = self.after(180, self._flush_ws_doc_live_preview)
 
+    def _sync_ws_doc_scroll_to_prompt(self) -> None:
+        """Scroll Column 2 (`ws_doc_text`) to match the active cursor position in `prompt_text`."""
+        ed = self._editing_workspace_file
+        if ed is None or not self._is_ws_doc_pane_visible() or self._pending_ws_approval is not None:
+            return
+        if self._ws_doc_show_diff:
+            return
+        rel = str(ed.get("rel") or "")
+        if not rel or self.ws_doc_var.get().strip() != rel:
+            return
+        pt = self.prompt_text
+        dt = self.ws_doc_text
+        try:
+            cur_line = int(pt.index("insert").split(".")[0])
+            pt_total = max(1, int(pt.index("end-1c").split(".")[0]))
+            dt_total = max(1, int(dt.index("end-1c").split(".")[0]))
+        except Exception:
+            return
+        if dt_total <= 1:
+            return
+        if cur_line <= 1:
+            dt.yview_moveto(0.0)
+            return
+        if cur_line >= pt_total:
+            dt.yview_moveto(1.0)
+            return
+
+        frac = (cur_line - 1) / max(1, pt_total - 1)
+        target_dt_line: int | None = None
+        if not self.formatted_mode_var.get():
+            target_dt_line = max(1, min(dt_total, cur_line))
+        else:
+            anchor = ""
+            for probe in range(cur_line, max(0, cur_line - 5), -1):
+                raw_ln = pt.get(f"{probe}.0", f"{probe}.end").strip()
+                if not raw_ln:
+                    continue
+                cleaned = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s*)+", "", raw_ln)
+                cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "").strip()
+                if len(cleaned) >= 4:
+                    anchor = cleaned[:48].lower()
+                    break
+            if anchor:
+                approx_line = max(1, min(dt_total, int(round(frac * (dt_total - 1))) + 1))
+                rendered_lines = dt.get("1.0", "end-1c").splitlines()
+                best_dist = 10**9
+                for idx, r_ln in enumerate(rendered_lines, start=1):
+                    r_low = r_ln.lower()
+                    if anchor in r_low or (len(anchor) >= 12 and anchor[:20] in r_low):
+                        dist = abs(idx - approx_line)
+                        if dist < best_dist:
+                            best_dist = dist
+                            target_dt_line = idx
+
+        try:
+            first_v, last_v = dt.yview()
+            vis_span = max(0.05, float(last_v) - float(first_v))
+            if vis_span >= 0.99:
+                return
+            center_frac = ((target_dt_line - 1) / max(1, dt_total - 1)) if target_dt_line is not None else frac
+            desired_top = max(0.0, min(1.0 - vis_span, center_frac - vis_span * 0.38))
+            dt.yview_moveto(desired_top)
+        except Exception:
+            pass
+
     def _flush_ws_doc_live_preview(self) -> None:
         self._ws_doc_preview_after_id = None
         ed = self._editing_workspace_file
@@ -10702,7 +10775,7 @@ class OllamaGUI(Window):
         rel = str(ed.get("rel") or "")
         if rel and self.ws_doc_var.get().strip() == rel:
             self._ws_doc_show_diff = False
-            self._render_ws_doc_pane(override_content=self.prompt_text.get("1.0", "end-1c"))
+            self._render_ws_doc_pane(override_content=self.prompt_text.get("1.0", "end-1c"), sync_to_prompt=True)
 
     def _insert_diff_into_text(self, t: tk.Text, diff_txt: str, new_content: str) -> None:
         if diff_txt.strip():
@@ -10717,15 +10790,18 @@ class OllamaGUI(Window):
                     t.insert("end", ln, ("diff_del",))
                 else:
                     t.insert("end", ln, ("diff_ctx",))
-        else:
+        elif new_content:
             for ln in new_content.splitlines(keepends=True):
                 t.insert("end", f"+ {ln}", ("diff_add",))
+        else:
+            t.insert("end", "+ (New empty file)\n", ("diff_add",))
 
     def _render_ws_doc_pane(
         self,
         *,
         override_content: str | None = None,
         scroll_top: bool = False,
+        sync_to_prompt: bool = False,
     ) -> None:
         """Render the 2nd-column Workspace Document (or inline Approval/Diff) using the same Markdown/Raw mode as Results."""
         if not hasattr(self, "ws_doc_text"):
@@ -10816,10 +10892,13 @@ class OllamaGUI(Window):
                 self._md_target = None
 
         t.configure(state="disabled")
-        try:
-            t.yview_moveto(max(0.0, min(1.0, prev_y)))
-        except Exception:
-            pass
+        if sync_to_prompt:
+            self._sync_ws_doc_scroll_to_prompt()
+        else:
+            try:
+                t.yview_moveto(max(0.0, min(1.0, prev_y)))
+            except Exception:
+                pass
 
     def _on_workspace_doc_event(self, info: dict[str, object]) -> None:
         """Handle real-time document read/write events from worker thread in Column 2."""
@@ -11063,6 +11142,43 @@ class OllamaGUI(Window):
             self.status_var.set(f"Closed {rel} — restored chat prompt")
         self.prompt_text.focus_set()
         return True
+
+    def _create_empty_workspace_file(
+        self,
+        rel_path: str,
+        *,
+        open_in_pane: bool = True,
+        log_callout: bool = True,
+    ) -> tuple[bool, str]:
+        """Create an empty Markdown/text/data file inside the active session's Workspace without overwriting existing files."""
+        sess = self.session_var.get()
+        root = self._active_workspace_root(sess)
+        if root is None:
+            self.status_var.set("Attach a Workspace folder first (Alt+W)")
+            return False, ""
+        target, rel, err = _resolve_workspace_path(root, rel_path, must_exist=False, allow_new_default_md=True)
+        if target is None:
+            self.status_var.set(f"Workspace: {err}")
+            return False, ""
+        if target.is_file():
+            if open_in_pane:
+                self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=True)
+            self.status_var.set(f"\uf15c  '{rel}' already exists — opened in Document column (use /edit to edit)")
+            return False, rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("", encoding="utf-8")
+        except Exception as exc:
+            self.status_var.set(f"Could not create {rel}: {exc}")
+            return False, ""
+        self._update_workspace_button()
+        if open_in_pane:
+            self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=True)
+        if log_callout:
+            uri = _workspace_file_uri(target)
+            self._append_output(f"\n\n> [!NOTE]\n> **\uf15b Created empty file:** [{rel}]({uri})\n")
+        self.status_var.set(f"\uf15b  Created empty file {rel} — {target}")
+        return True, rel
 
     def _save_latest_reply_to_workspace(self, rel_path: str) -> None:
         """Save the latest assistant reply directly to `<workspace>/<rel_path>` (respects Approval/Diff vs YOLO)."""
@@ -11370,6 +11486,32 @@ class OllamaGUI(Window):
                 _persist_ws(announce=True)
                 _refresh_file_list()
 
+        def _create_new_folder() -> None:
+            base_raw = dir_var.get().strip()
+            base_dir = Path(base_raw).expanduser() if base_raw and Path(base_raw).expanduser().is_dir() else (Path.home() / "Documents")
+            if not base_dir.is_dir():
+                base_dir = Path.home()
+            entered = simpledialog.askstring(
+                "New Workspace Folder",
+                f"New folder name (inside {base_dir}) or full path (e.g. ~/Plans/my-project):",
+                initialvalue="",
+                parent=win,
+            )
+            if not entered or not entered.strip():
+                return
+            raw_in = entered.strip()
+            p_in = Path(raw_in).expanduser()
+            target_dir = p_in if p_in.is_absolute() else (base_dir / p_in)
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                self.status_var.set(f"Could not create folder: {exc}")
+                return
+            dir_var.set(str(target_dir.resolve()))
+            enabled_var.set(True)
+            _persist_ws(announce=True)
+            _refresh_file_list()
+
         def _open_folder_external() -> None:
             raw_d = dir_var.get().strip()
             if raw_d and Path(raw_d).expanduser().is_dir():
@@ -11385,6 +11527,7 @@ class OllamaGUI(Window):
             _refresh_file_list()
 
         ttk.Button(folder_row, text="Browse…", command=_browse_folder, style="TButton").pack(side="left", padx=(0, 4))
+        ttk.Button(folder_row, text="+ Folder…", command=_create_new_folder, style="TButton").pack(side="left", padx=(0, 4))
         ttk.Button(folder_row, text="\uf08e", command=_open_folder_external, style="TButton", width=3).pack(
             side="left", padx=(0, 4)
         )
@@ -11540,24 +11683,33 @@ class OllamaGUI(Window):
             self.prompt_text.focus_set()
             self.status_var.set(f"Ready to discuss {rel} — press Ctrl+Enter or add a question")
 
-        def _new_file_in_prompt() -> None:
+        def _new_empty_file() -> None:
             root = _persist_ws(announce=False)
             if root is None:
-                self.status_var.set("Choose a Workspace folder first")
+                self.status_var.set("Choose or create a Workspace folder first")
                 return
             if not enabled_var.get():
                 enabled_var.set(True)
                 _persist_ws(announce=False)
             fname = simpledialog.askstring(
-                "New Workspace Document",
+                "New Empty File",
                 "Filename (relative to workspace, defaults to .md):",
-                initialvalue="plan.md",
+                initialvalue="notes.md",
                 parent=win,
             )
             if not fname or not fname.strip():
                 return
-            _close()
-            self._open_workspace_file_in_prompt(fname.strip(), create_if_missing=True)
+            created, rel_created = self._create_empty_workspace_file(
+                fname.strip(), open_in_pane=True, log_callout=False
+            )
+            _refresh_file_list()
+            if rel_created:
+                for iid, item in iid_to_file.items():
+                    if str(item["rel"]) == rel_created:
+                        tree.selection_set(iid)
+                        tree.focus(iid)
+                        tree.see(iid)
+                        break
 
         def _view_selected(_e: object = None) -> None:
             item = _selected_item()
@@ -11585,7 +11737,7 @@ class OllamaGUI(Window):
         ttk.Button(act_row, text="\uf08e  Open External", command=_open_selected_external, style="TButton").pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(act_row, text="+ New Doc…", command=_new_file_in_prompt, style="TButton").pack(side="left")
+        ttk.Button(act_row, text="+ New File…", command=_new_empty_file, style="TButton").pack(side="left")
 
         close_btn = ttk.Button(act_row, text="\uf00d  Close", command=_close, style="Secondary.TButton")
         close_btn.pack(side="right")
@@ -13416,6 +13568,13 @@ class OllamaGUI(Window):
         if slash_cmd == "/ws":
             self._clear_prompt_after_send()
             self._open_workspace_dialog()
+            return
+        if slash_cmd == "/new":
+            if not slash_arg:
+                self.status_var.set("Usage: /new <filename.md>")
+                return
+            self._clear_prompt_after_send()
+            self._create_empty_workspace_file(slash_arg, open_in_pane=True, log_callout=True)
             return
         if slash_cmd == "/edit":
             if not slash_arg:
