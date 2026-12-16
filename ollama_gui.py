@@ -3506,6 +3506,41 @@ def _parse_transcript_turns(raw_text: str) -> list[dict[str, object]]:
     return turns
 
 
+def _split_transcript_around_turn(raw_text: str, turn_idx: int) -> tuple[str, str, str] | None:
+    """Split a transcript into (prefix_before_turn, turn_text, suffix_after_turn) for in-place editing."""
+    content = raw_text.lstrip("\n")
+    turns = _parse_transcript_turns(content)
+    if not (0 <= turn_idx < len(turns)):
+        return None
+    t = turns[turn_idx]
+    lines = content.splitlines()
+    s_ln = int(t["start_line"])
+    e_ln = int(t["end_line"])
+    before = lines[:s_ln]
+    mid = lines[s_ln:e_ln]
+    after = lines[e_ln:]
+    while before and not before[-1].strip():
+        before.pop()
+    while after and not after[0].strip():
+        after.pop(0)
+    return "\n".join(before), "\n".join(mid).strip("\n"), "\n".join(after)
+
+
+def _join_transcript_splice(prefix: str, mid: str, suffix: str) -> str:
+    """Reassemble (prefix, mid, suffix) cleanly with uniform blank-line spacing."""
+    parts: list[str] = []
+    p = prefix.strip("\n")
+    m = mid.strip("\n")
+    s = suffix.strip("\n")
+    if p:
+        parts.append(p)
+    if m:
+        parts.append(m)
+    if s:
+        parts.append(s)
+    return "\n\n".join(parts)
+
+
 def _remove_transcript_turn(raw_text: str, turn_idx: int) -> str | None:
     """Remove turn `turn_idx` from a session transcript cleanly without leaving excess blank lines."""
     content = raw_text.lstrip("\n")
@@ -3833,6 +3868,8 @@ class OllamaGUI(Window):
         self._last_vim_bar_pos: str = ""
         self._thinking_block_overrides: dict[str, set[int]] = {}
         self._brief_callout_overrides: dict[str, set[int]] = {}
+        self._pending_edit_turn: dict[str, object] | None = None
+        self._edit_splice_ctx: dict[str, object] | None = None
         self._callout_block_counter: int = 0
         self._image_photo_cache: OrderedDict[str, tk.PhotoImage] = OrderedDict()
         self._rendered_images: list[tk.PhotoImage] = []
@@ -5542,6 +5579,7 @@ class OllamaGUI(Window):
         self._bind_main("<Alt-s>", lambda: self._focus_dropdown(self.session_combo, open_list=True))
         self._bind_main("<Alt-k>", self._open_skills_dialog)
         self._bind_main("<Alt-g>", self._open_comfy_dialog)
+        self._bind_main(("<Alt-e>", "<Alt-E>"), self._on_edit_last_turn_shortcut, no_shift=True)
 
         # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
         self._bind_main(("<Control-Shift-S>", "<Control-Shift-s>"), self._toggle_sidebar)
@@ -5608,6 +5646,9 @@ class OllamaGUI(Window):
                 self._vim_msg = ""
                 self._update_vim_bar()
                 return "break"
+        if self._pending_edit_turn is not None:
+            self._cancel_edit_turn(restore_draft=True)
+            return "break"
         self.prompt_text.focus_set()
         return "break"
 
@@ -8180,8 +8221,106 @@ class OllamaGUI(Window):
             return not base
         return base
 
-    def _open_delete_turn_dialog(self, turn_idx: int, *, edit_after: bool = False) -> None:
-        """Open a themed confirmation modal to delete an individual turn (and optionally load its prompt to edit)."""
+    def _on_edit_last_turn_shortcut(self) -> str:
+        """Enter in-place edit mode for the most recent turn in the active session (Alt+E)."""
+        sess = self.session_var.get()
+        if not sess:
+            return "break"
+        turns = _parse_transcript_turns(self.sessions.get(sess, ""))
+        if not turns:
+            self.status_var.set("No turns to edit yet in this session")
+            return "break"
+        self._begin_edit_turn(len(turns) - 1)
+        return "break"
+
+    def _begin_edit_turn(self, turn_idx: int) -> None:
+        """Load Turn #turn_idx into Prompt for true in-place edit & re-run."""
+        if self._busy:
+            self.status_var.set("Wait for current generation to finish before editing a turn")
+            return
+        sess = self.session_var.get()
+        if not sess or sess not in self.sessions:
+            return
+        raw_tr = self.sessions.get(sess, "")
+        turns = _parse_transcript_turns(raw_tr)
+        if not (0 <= turn_idx < len(turns)):
+            return
+        turn = turns[turn_idx]
+        prompt_txt = str(turn.get("prompt") or "").strip()
+        is_comfy = bool(turn.get("is_comfy_direct"))
+
+        # Preserve any unsent draft from before entering edit mode (keep original draft if switching edited turn)
+        if self._pending_edit_turn is not None:
+            saved_draft = str(self._pending_edit_turn.get("saved_draft", ""))
+        else:
+            self._clear_ghost_text()
+            saved_draft = self.prompt_text.get("1.0", "end-1c")
+
+        self._pending_edit_turn = {
+            "session": sess,
+            "turn_idx": turn_idx,
+            "is_comfy": is_comfy,
+            "old_prompt": prompt_txt,
+            "saved_draft": saved_draft,
+        }
+        self._set_prompt_content(prompt_txt)
+        if self.vim_mode_var.get():
+            self._set_vim_mode("insert", announce=False)
+        self._set_busy_ui(False)
+        kind_lbl = "ComfyUI turn" if is_comfy else f"Turn #{turn_idx + 1}"
+        self.status_var.set(f"\uf040  Editing {kind_lbl} in place — Ctrl+Enter to update (Esc to cancel)")
+        self.prompt_text.focus_set()
+
+    def _cancel_edit_turn(self, *, restore_draft: bool = True, announce: bool = True) -> None:
+        pending = self._pending_edit_turn
+        if pending is None:
+            return
+        self._pending_edit_turn = None
+        self._set_busy_ui(False)
+        if restore_draft:
+            self._set_prompt_content(str(pending.get("saved_draft", "")))
+        if announce:
+            self.status_var.set("Cancelled turn edit")
+        self.prompt_text.focus_set()
+
+    def _activate_edit_splice(self, session_name: str) -> tuple[list[dict[str, str]] | None, dict[str, object] | None]:
+        """Consume `_pending_edit_turn` and build `_edit_splice_ctx` for live in-place streaming & context splice."""
+        pending = self._pending_edit_turn
+        if pending is None or pending.get("session") != session_name:
+            self._pending_edit_turn = None
+            return None, None
+        self._pending_edit_turn = None
+        turn_idx = int(pending["turn_idx"])  # type: ignore[arg-type]
+        raw_tr = self.sessions.get(session_name, "")
+        turns = _parse_transcript_turns(raw_tr)
+        split = _split_transcript_around_turn(raw_tr, turn_idx)
+        if split is None or not (0 <= turn_idx < len(turns)):
+            return None, None
+        prefix, orig_turn_txt, suffix = split
+        msgs = self.session_messages.get(session_name, [])
+        msg_span = _find_session_message_span_for_turn(msgs, turns, turn_idx)
+        history_override: list[dict[str, str]] | None = None
+        if msg_span is not None:
+            history_override = list(msgs[: msg_span[0]])
+        splice_ctx: dict[str, object] = {
+            "session": session_name,
+            "turn_idx": turn_idx,
+            "prefix": prefix,
+            "orig_turn": orig_turn_txt,
+            "suffix": suffix,
+            "buf": "",
+            "msg_span": msg_span,
+            "is_comfy": bool(pending.get("is_comfy")),
+            "old_prompt": str(pending.get("old_prompt", "")),
+        }
+        self._edit_splice_ctx = splice_ctx
+        self._thinking_block_overrides.pop(session_name, None)
+        self._brief_callout_overrides.pop(session_name, None)
+        self._session_vocab_cache = None
+        return history_override, splice_ctx
+
+    def _open_delete_turn_dialog(self, turn_idx: int) -> None:
+        """Open a themed confirmation modal to delete an individual turn from Results & live LLM context."""
         if self._busy:
             self.status_var.set("Wait for current generation to finish before deleting a turn")
             return
@@ -8218,7 +8357,7 @@ class OllamaGUI(Window):
         small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
 
         win = tk.Toplevel(self)
-        win.title("Edit & Replace Turn" if edit_after else "Delete Turn")
+        win.title("Delete Turn")
         win.configure(bg=bg)
         win.resizable(False, False)
         win.transient(self)
@@ -8230,14 +8369,14 @@ class OllamaGUI(Window):
         hdr.pack(fill="x", pady=(0, 8))
         tk.Label(
             hdr,
-            text="\uf040" if edit_after else "\uf1f8",
+            text="\uf1f8",
             bg=bg,
-            fg=accent if edit_after else danger,
+            fg=danger,
             font=("monospace", ui_sz + 3, "bold"),
         ).pack(side="left", padx=(0, 8))
         tk.Label(
             hdr,
-            text="Delete turn & edit prompt?" if edit_after else "Delete this turn?",
+            text="Delete this turn?",
             bg=bg,
             fg=text,
             font=("sans-serif", ui_sz + 1, "bold"),
@@ -8289,18 +8428,6 @@ class OllamaGUI(Window):
             wraplength=460,
         ).pack(fill="x", pady=(0, 8))
 
-        if edit_after:
-            tk.Label(
-                outer,
-                text="The prompt text will be loaded back into the Prompt box so you can fix and resend it.",
-                bg=bg,
-                fg=muted,
-                font=("sans-serif", small_sz),
-                anchor="w",
-                justify="left",
-                wraplength=460,
-            ).pack(fill="x", pady=(0, 8))
-
         del_files_var = tk.BooleanVar(value=True)
         if safe_files:
             f_cnt = len(safe_files)
@@ -8329,10 +8456,11 @@ class OllamaGUI(Window):
                 win.destroy()
             except Exception:
                 pass
+            if self._pending_edit_turn is not None and self._pending_edit_turn.get("session") == sess:
+                self._cancel_edit_turn(restore_draft=False, announce=False)
             self._execute_delete_turn(
                 sess,
                 turn_idx,
-                edit_after=edit_after,
                 delete_files=should_del_files,
                 safe_files=safe_files,
             )
@@ -8340,9 +8468,9 @@ class OllamaGUI(Window):
         ttk.Button(btn_row, text="Cancel", command=win.destroy, style="TButton").pack(side="right", padx=(8, 0))
         ttk.Button(
             btn_row,
-            text="\uf040  Delete & Edit" if edit_after else "\uf1f8  Delete Turn",
+            text="\uf1f8  Delete Turn",
             command=_confirm,
-            style="Accent.TButton" if edit_after else "DangerOutline.TButton",
+            style="DangerOutline.TButton",
         ).pack(side="right")
 
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -8357,7 +8485,6 @@ class OllamaGUI(Window):
         session_name: str,
         turn_idx: int,
         *,
-        edit_after: bool = False,
         delete_files: bool = False,
         safe_files: list[tuple[str, Path]] | None = None,
     ) -> None:
@@ -8425,13 +8552,8 @@ class OllamaGUI(Window):
         if session_name == self.session_var.get():
             self._render_markdown(new_tr, scroll_to_end=False)
             self._update_ctx_display()
-            if edit_after and prompt_txt:
-                self._set_prompt_content(prompt_txt)
-                if self.vim_mode_var.get():
-                    self._set_vim_mode("insert", announce=False)
-                self.prompt_text.focus_set()
 
-        parts: list[str] = ["Turn deleted & loaded into Prompt" if edit_after else "Turn deleted"]
+        parts: list[str] = ["Turn deleted"]
         if removed_from_ctx:
             parts.append("removed from LLM context")
         elif turn.get("is_comfy_direct"):
@@ -9373,6 +9495,8 @@ class OllamaGUI(Window):
         if hasattr(self, "submit_btn"):
             if busy:
                 self.submit_btn.configure(text="\uf04d  Stop", style="Danger.TButton", command=self._on_stop_generation)
+            elif self._pending_edit_turn is not None:
+                self.submit_btn.configure(text="\uf040  Update", style="Accent.TButton", command=self._on_generate)
             else:
                 send_label = "\uf0ac  Send" if self.auto_search_var.get() else "\uf1d8  Send"
                 self.submit_btn.configure(text=send_label, style="Accent.TButton", command=self._on_generate)
@@ -9524,10 +9648,20 @@ class OllamaGUI(Window):
             self.status_var.set("Prompt is empty")
             return
 
+        session_name = self.session_var.get()
+        is_editing = (
+            override_prompt is None
+            and self._pending_edit_turn is not None
+            and self._pending_edit_turn.get("session") == session_name
+        )
+        if is_editing:
+            self._activate_edit_splice(session_name)
+            self._clear_prompt_after_send()
         self._cancel_event.clear()
         self._active_resp = None
-        self._output_autoscroll = True
-        self._update_scroll_bottom_btn(1.0)
+        self._output_autoscroll = not (is_editing and bool((self._edit_splice_ctx or {}).get("suffix")))
+        if self._output_autoscroll:
+            self._update_scroll_bottom_btn(1.0)
         self._set_busy_ui(True)
         self._autoname_session_from_prompt(prompt)
         session_name = self.session_var.get()
@@ -9580,12 +9714,25 @@ class OllamaGUI(Window):
             self._send_to_queue("comfy_done", exc)
 
     def _on_direct_comfy_finished(self, error_obj: object) -> None:
+        splice = self._edit_splice_ctx
+        self._edit_splice_ctx = None
+        if splice is not None and error_obj in ("cancelled", True) or (splice is not None and error_obj):
+            if not str(splice.get("buf") or "").strip():
+                sess = str(splice.get("session") or "")
+                if sess in self.sessions:
+                    self.sessions[sess] = _join_transcript_splice(
+                        str(splice.get("prefix") or ""),
+                        str(splice.get("orig_turn") or ""),
+                        str(splice.get("suffix") or ""),
+                    )
         self._set_busy_ui(False)
         self._schedule_render(immediate=True)
         if error_obj == "cancelled":
             self.status_var.set("Stopped ComfyUI generation")
         elif error_obj:
             self.status_var.set("ComfyUI generation failed")
+        elif splice is not None:
+            self.status_var.set("\uf040  Updated ComfyUI turn in place — saved")
         self._save_config()
 
     def _on_generate(self, direct_web_search: bool = False) -> None:
@@ -9606,6 +9753,18 @@ class OllamaGUI(Window):
         raw_prompt = self.prompt_text.get("1.0", "end").strip()
         if not raw_prompt:
             messagebox.showwarning("Prompt required", "Please enter a prompt.")
+            return
+
+        # If editing a Direct ComfyUI turn in place and user pressed Ctrl+Enter / Update, re-run directly in ComfyUI!
+        cur_sess = self.session_var.get()
+        if (
+            not direct_web_search
+            and self._pending_edit_turn is not None
+            and self._pending_edit_turn.get("session") == cur_sess
+            and bool(self._pending_edit_turn.get("is_comfy"))
+            and not raw_prompt.startswith("/")
+        ):
+            self._on_direct_comfy()
             return
 
         # Handle deterministic local `/` slash commands first (zero LLM round-trip)
@@ -9716,18 +9875,25 @@ class OllamaGUI(Window):
             comfy_enabled=comfy_enabled,
         )
 
-        if not direct_web_search:
+        session_name = self.session_var.get()
+        edit_hist_override, splice_ctx = self._activate_edit_splice(session_name)
+        is_editing = splice_ctx is not None
+
+        if not direct_web_search or is_editing:
             self._clear_prompt_after_send()
 
         self._cancel_event.clear()
         self._active_resp = None
-        self._output_autoscroll = True
-        self._update_scroll_bottom_btn(1.0)
+        self._output_autoscroll = not (is_editing and bool((splice_ctx or {}).get("suffix")))
+        if self._output_autoscroll:
+            self._update_scroll_bottom_btn(1.0)
         self._set_busy_ui(True)
         self._just_compressed = False
         self._last_turn_had_metrics = False
         self.tps_var.set("… tk/s")
-        if search_mode == "direct":
+        if is_editing:
+            self.status_var.set(f"\uf040  Updating turn in place with {model}...")
+        elif search_mode == "direct":
             self.status_var.set(f"\uf002  Searching web for {model}...")
         elif search_mode == "online":
             self.status_var.set(f"\uf0ac  Generating with {model} (Online)...")
@@ -9742,7 +9908,7 @@ class OllamaGUI(Window):
             self._store_current_model_settings()
         self._active_gen_session = session_name
         self._active_gen_model = model
-        history = list(self.session_messages.get(session_name, []))
+        history = edit_hist_override if edit_hist_override is not None else list(self.session_messages.get(session_name, []))
         skill_paths = list(self.session_skills.get(session_name, []))
         comfy_cfg = self._session_comfy_config(session_name) if comfy_enabled else None
         last_ctx_used = int(self.session_ctx_used.get(session_name, 0))
@@ -10922,12 +11088,28 @@ class OllamaGUI(Window):
 
         if session and session in self.sessions:
             msgs = self.session_messages.setdefault(session, [])
-            if user_text:
-                msgs.append({"role": "user", "content": user_text})
-            if assistant_text:
-                msgs.append({"role": "assistant", "content": assistant_text})
-            if ctx_used > 0:
-                self.session_ctx_used[session] = ctx_used
+            splice = self._edit_splice_ctx
+            if splice is not None and splice.get("session") == session:
+                msg_span = splice.get("msg_span")
+                replacement: list[dict[str, str]] = []
+                if user_text:
+                    replacement.append({"role": "user", "content": user_text})
+                if assistant_text:
+                    replacement.append({"role": "assistant", "content": assistant_text})
+                if isinstance(msg_span, tuple) and len(msg_span) == 2 and replacement:
+                    s_i, e_i = int(msg_span[0]), int(msg_span[1])
+                    if 0 <= s_i <= e_i <= len(msgs):
+                        msgs[s_i:e_i] = replacement
+                # Only overwrite ctx_used when editing the latest turn (otherwise keep approximate full context)
+                if ctx_used > 0 and not splice.get("suffix"):
+                    self.session_ctx_used[session] = ctx_used
+            else:
+                if user_text:
+                    msgs.append({"role": "user", "content": user_text})
+                if assistant_text:
+                    msgs.append({"role": "assistant", "content": assistant_text})
+                if ctx_used > 0:
+                    self.session_ctx_used[session] = ctx_used
 
         if eval_tps > 0:
             self.tps_var.set(f"{eval_tps:.1f} tk/s")
@@ -11954,7 +12136,7 @@ class OllamaGUI(Window):
                     "<ButtonRelease-1>",
                     lambda _e, idx=cur_turn: None
                     if t.tag_ranges("sel")
-                    else self._open_delete_turn_dialog(idx, edit_after=True),
+                    else self._begin_edit_turn(idx),
                 )
                 t.tag_bind(
                     e_tag,
@@ -11974,7 +12156,7 @@ class OllamaGUI(Window):
                     "<ButtonRelease-1>",
                     lambda _e, idx=cur_turn: None
                     if t.tag_ranges("sel")
-                    else self._open_delete_turn_dialog(idx, edit_after=False),
+                    else self._open_delete_turn_dialog(idx),
                 )
                 t.tag_bind(
                     d_tag,
@@ -12097,6 +12279,17 @@ class OllamaGUI(Window):
         session_name = self.session_var.get()
         if not session_name:
             return
+        splice = self._edit_splice_ctx
+        if splice is not None and splice.get("session") == session_name:
+            buf = str(splice.get("buf", "")) + text
+            splice["buf"] = buf
+            self.sessions[session_name] = _join_transcript_splice(
+                str(splice.get("prefix", "")),
+                buf,
+                str(splice.get("suffix", "")),
+            )
+            self._schedule_render(immediate=False)
+            return
         existing = self.sessions.get(session_name, "")
         if not existing.strip():
             existing = ""
@@ -12105,6 +12298,17 @@ class OllamaGUI(Window):
         self._schedule_render(immediate=False)
 
     def _on_generation_finished(self, error_obj: object) -> None:
+        splice = self._edit_splice_ctx
+        self._edit_splice_ctx = None
+        if splice is not None and error_obj:
+            if not str(splice.get("buf") or "").strip():
+                sess = str(splice.get("session") or "")
+                if sess in self.sessions:
+                    self.sessions[sess] = _join_transcript_splice(
+                        str(splice.get("prefix") or ""),
+                        str(splice.get("orig_turn") or ""),
+                        str(splice.get("suffix") or ""),
+                    )
         self._set_busy_ui(False)
         # Flush final Markdown render immediately on completion
         self._schedule_render(immediate=True)
@@ -12121,7 +12325,9 @@ class OllamaGUI(Window):
             self.tps_var.set("-- tk/s")
             self.status_var.set("Generation failed")
             return
-        if not self._last_turn_had_metrics:
+        if splice is not None:
+            self.status_var.set("\uf040  Updated turn in place — saved")
+        elif not self._last_turn_had_metrics:
             self.status_var.set("Generation complete")
 
         # Post-turn auto-compression if this turn pushed context >= threshold
@@ -12910,6 +13116,8 @@ class OllamaGUI(Window):
         """Reload target from disk, claim it in presence, render, and highlight."""
         prev_session = self.session_var.get()
         if prev_session and prev_session != target:
+            if self._pending_edit_turn is not None:
+                self._cancel_edit_turn(restore_draft=True, announce=False)
             self._stash_session_draft(prev_session)
         self._close_history_popup()
         self._close_slash_popup()
@@ -14950,6 +15158,7 @@ class OllamaGUI(Window):
                     ("Alt + S", "Open Session switcher dropdown"),
                     ("Alt + K", "Open Skills picker"),
                     ("Alt + G", "Open ComfyUI settings modal"),
+                    ("Alt + E", "Edit last turn in place (Esc cancels)"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],
             ),
