@@ -4528,6 +4528,7 @@ class OllamaGUI(Window):
         ui_sz = self._font_size
         mono_sz = max(MIN_FONT_SIZE, self._font_size - 1)
         think_sz = max(MIN_FONT_SIZE, self._font_size - 1)
+        panel = self._theme["panel"]
         accent = self._theme["accent"]
         text = self._theme["text"]
         muted = self._theme["muted"]
@@ -8715,6 +8716,18 @@ class OllamaGUI(Window):
         # Active session first, then strongest match score, then session order & newest within session
         hits.sort(key=lambda h: (0 if h["is_active"] else 1, -int(h["score"]), int(h["sess_idx"]), -int(h["rec_idx"])))
         return hits[:max_results], None
+
+    def _center_dialog(self, win: tk.Toplevel) -> None:
+        """Center a Toplevel dialog over the main application window."""
+        try:
+            win.update_idletasks()
+            w = win.winfo_width() if win.winfo_width() > 1 else win.winfo_reqwidth()
+            h = win.winfo_height() if win.winfo_height() > 1 else win.winfo_reqheight()
+            px = self.winfo_rootx() + max(20, (self.winfo_width() - w) // 2)
+            py = self.winfo_rooty() + max(20, (self.winfo_height() - h) // 2)
+            win.geometry(f"+{px}+{py}")
+        except Exception:
+            pass
 
     def _open_global_search_dialog(self) -> str:
         """Open themed Global Search across all sessions (Ctrl+Shift+F)."""
