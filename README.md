@@ -159,6 +159,13 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - Borderless `ttk.Treeview` keeps the **active session** permanently highlighted in bold near-black text on your theme's accent color, and auto-scrolls Response to the newest text on switch.
 - **Smooth resizable panes, scrollbars & sticky auto-scroll:** Chat-first layout (Model bar → Response → draggable sash → 6-line default Prompt → universal status bar + Send/Stop) built on a flat 1-level `place()` host with stationary right-anchored controls/scrollbars, hover-highlighted sashes (double-click the horizontal divider to reset Prompt to 6 lines; positions persisted and auto-clamped on resize/tiling), and themed vertical scrollbars on both Prompt and Response. Scrolling up during streaming pins your exact reading line without pulling you back down and surfaces a compact **``** jump-to-bottom button flush inside the bottom-right of Response; clicking it or scrolling back to the bottom seamlessly resumes auto-scroll.
 
+### Prompt Composer (Vim Mode, Spellcheck & History)
+- **Compact vertical icon rail** tucked inside the Prompt area immediately left of the scrollbar:
+  - **`` Lightweight Vim mode (`/vim`, default OFF, persisted):** `INSERT`, `NORMAL` (block cursor + accent badge), and `VISUAL` / `VISUAL LINE` (`v` / `V`, amber badge) supporting `hjkl`, `w/b/e`, `0/^/$`, `gg/G`, `f/t/F/T`, `i/a/I/A/o/O/s/S`, `x/X/r/D/C/Y/J`, `dd/yy/cc/dw/cw/yw`, `diw/ciw/yiw/daw/caw/yaw`, `p/P`, and `u`/`U`. Vim `y`/`d`/`p` sync with the system clipboard, and standard `Ctrl+C`/`V`/`X`/`A`, `Ctrl+Shift+V` paste, smart `Ctrl+Shift+C`, `Ctrl+Z`/`Ctrl+Shift+Z`, `Ctrl+R`, and `Ctrl+Enter` keep working in every mode.
+  - **`` Live Hunspell spellcheck (`/spell`, persisted):** Zero-dependency persistent `hunspell -a` pipe (auto-detects `en_US-large`/`en_US`, gracefully disables when `hunspell` is absent) that underlines typos without flagging URLs, `/commands`, `snake_case`, `ALL_CAPS`, or tech/AI terms. Right-click any underlined word for instant fix suggestions, **Add to dictionary** (`~/.config/ollama-gui/dictionary.txt`), or session ignore.
+  - **`` Reverse prompt history search (`Ctrl+R`):** Terminal-style in-window lookup filtering the active session's sent prompts live (multi-token case-insensitive match, seeded from existing session history), plus **`Up`/`Down`** (at line 1 / empty) and **`Ctrl+Up`/`Ctrl+Down`** step recall.
+- **Modern editor ergonomics:** Full `Undo`/`Redo` (`Ctrl+Z` / `Ctrl+Shift+Z`), word delete (`Ctrl+BackSpace` / `Ctrl+Delete`), **per-session draft preservation** across session switches, and a themed **right-click context menu** (spell fixes, Undo/Redo, Cut/Copy/Paste/Select All/Clear, Prompt History, and Spellcheck/Vim toggles).
+
 ### Live Telemetry & Model Controls
 - **Response-header telemetry cluster:**
   - On-demand **``** Compact button + context consumption readout + slim progress bar (accent → amber ≥ 75% → red ≥ 90%).
@@ -196,9 +203,14 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+Enter` | Direct web search + AI summary (when ` Online` is enabled) |
 | `Alt+Enter` | Send exact literal prompt directly to ComfyUI — skips LLM (when ` Diffusion` is enabled) |
 | `Alt+Shift+Enter` | Render latest ` ```prompt ` card directly in ComfyUI — skips LLM (`/render`) |
-| `/` (in Prompt box) | Open live slash-command autocomplete menu (`/render`, `/draw`, `/comfy`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow`, `/compact`) |
+| `/` (in Prompt box) | Open live slash-command autocomplete menu (`/render`, `/draw`, `/comfy`, `/prompt`, `/pic`, `/web`, `/copy`, `/workflow`, `/compact`, `/vim`, `/spell`) |
+| `Ctrl+R` | Open terminal-style reverse prompt history search (active session) |
+| `Up` / `Down` (`Ctrl+Up`/`Down`) | Recall previous / next prompt in active session |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo in Prompt (Vim Normal: `u` / `U`) |
+| `Ctrl+BackSpace` / `Ctrl+Delete` | Delete word left / right in Prompt |
+| `Ctrl+C`/`V`/`X` & `Ctrl+Shift+V` | Copy / Paste / Cut in Prompt (works in all Vim modes) |
 | `Ctrl+.` | Stop active generation or preload |
-| `Esc` | Close open dropdown / modal, or focus Prompt |
+| `Esc` | Close open popup / enter Vim Normal mode / focus Prompt |
 | `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |
 | `Ctrl+,` | Open Theme & Font editor |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |
@@ -236,7 +248,7 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+I` | Toggle **` Images`** inline rendering in Response (default ON, saved per session) |
 | `Ctrl+Shift+F` | Toggle **` Formatted`** / Raw Markdown view |
 | `Ctrl+Shift+H` | Toggle **` Brief`** view (folds thinking & lookup notes, tightens spacing) |
-| `Ctrl+Shift+C` | Copy latest ` ```prompt ` card (or latest reply) to clipboard (`/copy`) |
+| `Ctrl+Shift+C` | Copy active selection (or latest prompt card / reply) to clipboard (`/copy`) |
 
 ---
 
