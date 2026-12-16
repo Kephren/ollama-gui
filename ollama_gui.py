@@ -992,15 +992,90 @@ _PROMPT_CARD_FENCE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_PROMPT_LABEL_LINE_RE = re.compile(
+    r"^\s*(?:#{1,4}\s*)?(?:\*{1,2}|_{1,2})?"
+    r"(?:the\s+|updated\s+|refined\s+|revised\s+|final\s+|new\s+|improved\s+|image\s+|positive\s+|comfy(?:ui)?\s+|draft(?:ed)?\s+|full\s+|cleaned\s+)?"
+    r"prompt(?:\s*(?:card|text|draft|version|\d+))?\s*:?\s*(?:\*{1,2}|_{1,2})?\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+_USER_TURN_HEADER_RE = re.compile(
+    r"(?:^|\n)\[model:[^\n]*\]\n(?:>[^\n]*(?:\n|$))+",
+)
+
 
 def _extract_prompt_cards(transcript: str) -> list[str]:
-    """Extract ready-to-render ```prompt / ```comfy blocks outside [thinking]...[/thinking]."""
+    """Extract ready-to-render prompts from assistant turns in chronological order.
+
+    Recognizes both explicit ```prompt / ```comfy / ```comfyui fenced blocks AND
+    labeled prompt blocks (e.g. '**The Prompt:**' / '### Prompt' followed by a
+    `> ...` blockquote or a plain fenced block, as produced by clean-markdown/moss).
+    """
     cleaned = re.sub(r"\[thinking\][\s\S]*?(?:\[/thinking\]|$)", "", transcript)
+    cleaned = _USER_TURN_HEADER_RE.sub("\n\n", cleaned)
+    lines = cleaned.splitlines()
+    n = len(lines)
     cards: list[str] = []
-    for m in _PROMPT_CARD_FENCE_RE.finditer(cleaned):
-        body = m.group(1).strip()
-        if body:
-            cards.append(body)
+    i = 0
+    while i < n:
+        ln = lines[i]
+        stripped = ln.strip()
+
+        # 1. Explicit ```prompt / ```comfy / ```comfyui fence
+        fm = re.match(r"^```(prompt|comfy|comfyui)[ \t]*$", stripped, re.IGNORECASE)
+        if fm:
+            body_lines: list[str] = []
+            i += 1
+            while i < n and not lines[i].strip().startswith("```"):
+                body_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            body = "\n".join(body_lines).strip()
+            if body:
+                cards.append(body)
+            continue
+
+        # 2. Labeled prompt heading/line (e.g. "**The Prompt:**", "### Updated Prompt")
+        if _PROMPT_LABEL_LINE_RE.match(stripped):
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n:
+                nxt = lines[j].strip()
+                # 2a. Blockquote prompt: > ...
+                if nxt.startswith(">"):
+                    bq_lines: list[str] = []
+                    while j < n:
+                        s_ln = lines[j].strip()
+                        if s_ln.startswith(">"):
+                            bq_lines.append(re.sub(r"^>\s?", "", s_ln))
+                            j += 1
+                        elif not s_ln and j + 1 < n and lines[j + 1].strip().startswith(">"):
+                            bq_lines.append("")
+                            j += 1
+                        else:
+                            break
+                    body = "\n".join(bq_lines).strip()
+                    if body and not _ALERT_RE.match(body):
+                        cards.append(body)
+                    i = j
+                    continue
+                # 2b. Plain or text/prompt fenced block right under the label
+                if re.match(r"^```(?:prompt|comfy|comfyui|text|txt|markdown|md)?[ \t]*$", nxt, re.IGNORECASE):
+                    body_lines = []
+                    j += 1
+                    while j < n and not lines[j].strip().startswith("```"):
+                        body_lines.append(lines[j])
+                        j += 1
+                    if j < n:
+                        j += 1
+                    body = "\n".join(body_lines).strip()
+                    if body:
+                        cards.append(body)
+                    i = j
+                    continue
+        i += 1
     return cards
 
 
@@ -1018,11 +1093,16 @@ def _parse_slash_command(raw_prompt: str) -> tuple[str | None, str]:
     return None, raw_prompt
 
 
-def _parse_render_overrides(arg_text: str) -> dict[str, object]:
-    """Parse optional inline overrides from `/render 2mp 16:9 x3 moss-quality seed=123`."""
+def _parse_render_overrides(arg_text: str) -> tuple[dict[str, object], str]:
+    """Parse optional inline overrides from `/render 2mp 16:9 x3 moss-quality seed=123`.
+
+    Returns `(overrides, leftover_text)` so callers can distinguish pure parameter
+    overrides from natural-language tweak instructions.
+    """
     out: dict[str, object] = {}
+    leftover: list[str] = []
     if not arg_text or not arg_text.strip():
-        return out
+        return out, ""
     tokens = arg_text.strip().split()
     ar_words = {"square", "widescreen", "landscape", "wide", "vertical", "tall", "portrait", "standard", "classic", "photo", "ultrawide", "cinema"}
     for tok in tokens:
@@ -1046,7 +1126,9 @@ def _parse_render_overrides(arg_text: str) -> dict[str, object]:
         wf = _resolve_comfy_workflow_path(low)
         if wf is not None:
             out["workflow"] = wf.stem
-    return out
+            continue
+        leftover.append(tok)
+    return out, " ".join(leftover).strip()
 
 
 def _route_turn_tools(
@@ -4651,9 +4733,9 @@ class OllamaGUI(Window):
                         preview = " ".join(latest_card.split())
                         if len(preview) > 54:
                             preview = preview[:51].rstrip() + "…"
-                        eff_desc = f'Render latest card: "{preview}"'
+                        eff_desc = f'Render latest prompt: "{preview}"'
                     else:
-                        eff_desc = "Render latest ```prompt card in ComfyUI (none drafted yet)"
+                        eff_desc = "Render latest prompt in ComfyUI (optional: 2mp, 16:9, x4, workflow)"
                 matches.append((cmd, eff_desc, needs_arg))
         return matches
 
@@ -6201,13 +6283,19 @@ class OllamaGUI(Window):
                 self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to use /render")
                 return
             card = self._get_latest_prompt_card()
-            if not card:
-                self.status_var.set("No ```prompt card drafted yet — use /prompt or chat to draft one first")
+            overrides, leftover = _parse_render_overrides(slash_arg)
+            if card and not leftover:
+                self.prompt_text.delete("1.0", "end")
+                self._render_prompt_card_direct(card, overrides=overrides)
                 return
-            overrides = _parse_render_overrides(slash_arg)
-            self.prompt_text.delete("1.0", "end")
-            self._render_prompt_card_direct(card, overrides=overrides)
-            return
+            # No static prompt block found (or extra natural tweaks were supplied):
+            # seamlessly route through Ollama as /draw instead of blocking Ctrl+Enter!
+            slash_cmd = "/draw"
+            slash_arg = (
+                f"Render the latest image prompt from our conversation in ComfyUI ({slash_arg})."
+                if slash_arg
+                else "Render the latest image prompt from our conversation in ComfyUI."
+            )
         if slash_cmd == "/comfy":
             if not self.comfy_var.get():
                 self.status_var.set("Enable \uf1fc Diffusion (Ctrl+Shift+G) first to use /comfy")
@@ -8037,6 +8125,58 @@ class OllamaGUI(Window):
         pending_list_prefix: tuple[str, int] | None = None
         first_block_in_quote = False
         need_block_gap = False
+        last_was_prompt_label = False
+
+        def _extract_blockquote_plain(start_idx: int) -> str | None:
+            depth = 0
+            parts: list[str] = []
+            j = start_idx
+            while j < n:
+                tk_j = tokens[j]
+                if tk_j.type == "blockquote_open":
+                    depth += 1
+                elif tk_j.type == "blockquote_close":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif tk_j.type == "inline" and tk_j.children:
+                    spans_j = _flatten_inline_tokens(tk_j.children)
+                    line_s = "".join(s for s, _st in spans_j).strip()
+                    if line_s:
+                        parts.append(line_s)
+                j += 1
+            joined = "\n".join(parts).strip()
+            if not joined or _ALERT_RE.match(joined):
+                return None
+            return joined
+
+        def _insert_prompt_action_bar(prompt_txt: str) -> None:
+            t.insert("end", " \uf1fc prompt ", ("md_code_lang",))
+            t.insert("end", "  ", ("md_code_lang",))
+            self._link_counter += 1
+            r_tag = f"md_act_{self._link_counter}"
+            t.tag_bind(
+                r_tag,
+                "<ButtonRelease-1>",
+                lambda _e, txt=prompt_txt: None if t.tag_ranges("sel") else self._render_prompt_card_direct(txt),
+            )
+            t.tag_bind(r_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+            t.tag_bind(r_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+            t.insert("end", " \uf1fc Render ", ("md_code_lang", "md_card_action", r_tag))
+            t.insert("end", "  ", ("md_code_lang",))
+            self._link_counter += 1
+            c_tag = f"md_act_{self._link_counter}"
+            t.tag_bind(
+                c_tag,
+                "<ButtonRelease-1>",
+                lambda _e, txt=prompt_txt: None
+                if t.tag_ranges("sel")
+                else self._copy_text_with_status(txt, f"Copied prompt ({len(txt)} chars)"),
+            )
+            t.tag_bind(c_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+            t.tag_bind(c_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+            t.insert("end", " \uf0c5 Copy ", ("md_code_lang", "md_card_action_copy", c_tag))
+            t.insert("end", "\n", ("md_code_lang",))
 
         def _maybe_gap() -> None:
             nonlocal need_block_gap
@@ -8055,6 +8195,8 @@ class OllamaGUI(Window):
             ttype = tok.type
 
             if ttype == "blockquote_open":
+                was_prompt_lbl = last_was_prompt_label
+                last_was_prompt_label = False
                 if quote_depth == 0 and brief:
                     tool_note = self._summarize_tool_note_blockquote(tokens, i)
                     if tool_note is not None:
@@ -8080,6 +8222,10 @@ class OllamaGUI(Window):
                         t.insert("end", summary_txt.replace("▸", "▾", 1) + "\n", ("md_brief_callout", tog_tag))
                 if quote_depth == 0:
                     _maybe_gap()
+                    if (not thinking) and was_prompt_lbl:
+                        bq_prompt = _extract_blockquote_plain(i)
+                        if bq_prompt:
+                            _insert_prompt_action_bar(bq_prompt)
                 quote_depth += 1
                 first_block_in_quote = True
                 i += 1
@@ -8156,13 +8302,16 @@ class OllamaGUI(Window):
                     htags = (f"md_h{level}",)
 
                 i += 1
+                heading_plain = ""
                 if i < n and tokens[i].type == "inline":
                     spans = _flatten_inline_tokens(tokens[i].children)
+                    heading_plain = "".join(s for s, _st in spans).strip()
                     self._emit_inline_spans(spans, htags, thinking=thinking, in_heading=True)
                     i += 1
                 if i < n and tokens[i].type == "heading_close":
                     i += 1
                 t.insert("end", "\n", htags)
+                last_was_prompt_label = (quote_depth == 0) and (not thinking) and bool(_PROMPT_LABEL_LINE_RE.match(heading_plain))
                 need_block_gap = False
                 continue
 
@@ -8222,43 +8371,32 @@ class OllamaGUI(Window):
 
                 self._emit_inline_spans(spans, p_tags, thinking=thinking)
                 t.insert("end", "\n", p_tags)
+                if quote_depth == 0 and not list_stack and not thinking:
+                    para_plain = "".join(s for s, _st in spans).strip()
+                    last_was_prompt_label = bool(_PROMPT_LABEL_LINE_RE.match(para_plain))
+                else:
+                    last_was_prompt_label = False
                 need_block_gap = not close_hidden
                 continue
 
             if ttype in ("fence", "code_block"):
                 _maybe_gap()
                 first_block_in_quote = False
+                was_prompt_lbl = last_was_prompt_label
+                last_was_prompt_label = False
                 info = (tok.info or "").strip().split()[0] if tok.info else ""
                 code_body = tok.content
                 clean_body = code_body.strip()
-                is_prompt_card = (not thinking) and info.lower() in ("prompt", "comfy", "comfyui") and bool(clean_body)
+                is_prompt_card = (
+                    (not thinking)
+                    and bool(clean_body)
+                    and (
+                        info.lower() in ("prompt", "comfy", "comfyui")
+                        or (was_prompt_lbl and info.lower() in ("", "text", "txt", "markdown", "md"))
+                    )
+                )
                 if is_prompt_card:
-                    t.insert("end", " \uf1fc prompt ", ("md_code_lang",))
-                    t.insert("end", "  ", ("md_code_lang",))
-                    self._link_counter += 1
-                    r_tag = f"md_act_{self._link_counter}"
-                    t.tag_bind(
-                        r_tag,
-                        "<ButtonRelease-1>",
-                        lambda _e, txt=clean_body: None if t.tag_ranges("sel") else self._render_prompt_card_direct(txt),
-                    )
-                    t.tag_bind(r_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
-                    t.tag_bind(r_tag, "<Leave>", lambda _e: t.configure(cursor=""))
-                    t.insert("end", " \uf1fc Render ", ("md_code_lang", "md_card_action", r_tag))
-                    t.insert("end", "  ", ("md_code_lang",))
-                    self._link_counter += 1
-                    c_tag = f"md_act_{self._link_counter}"
-                    t.tag_bind(
-                        c_tag,
-                        "<ButtonRelease-1>",
-                        lambda _e, txt=clean_body: None
-                        if t.tag_ranges("sel")
-                        else self._copy_text_with_status(txt, f"Copied prompt card ({len(txt)} chars)"),
-                    )
-                    t.tag_bind(c_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
-                    t.tag_bind(c_tag, "<Leave>", lambda _e: t.configure(cursor=""))
-                    t.insert("end", " \uf0c5 Copy ", ("md_code_lang", "md_card_action_copy", c_tag))
-                    t.insert("end", "\n", ("md_code_lang",))
+                    _insert_prompt_action_bar(clean_body)
                 elif (not thinking) and (info or clean_body):
                     hdr_lbl = f" {info} " if info else " code "
                     t.insert("end", hdr_lbl, ("md_code_lang",))
@@ -8299,6 +8437,7 @@ class OllamaGUI(Window):
             if ttype == "hr":
                 _maybe_gap()
                 first_block_in_quote = False
+                last_was_prompt_label = False
                 if quote_depth > 0:
                     t.insert("end", "─" * (28 if brief else 40) + "\n", (qtag, "md_hr"))
                 else:
