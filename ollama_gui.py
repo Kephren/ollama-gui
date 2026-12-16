@@ -5825,13 +5825,15 @@ class OllamaGUI(Window):
             style="DangerOutline.TButton",
         )
         self.ws_doc_reject_btn.pack(side="right", padx=(4, 4), pady=2)
+        self._attach_tooltip(self.ws_doc_reject_btn, "Reject pending Workspace change (Alt+N)")
         self.ws_doc_approve_btn = ttk.Button(
             self.ws_doc_approval_bar,
-            text="\uf00c Approve & Save",
+            text="\uf00c Approve",
             command=lambda: self._resolve_inline_ws_approval(True),
             style="Accent.TButton",
         )
         self.ws_doc_approve_btn.pack(side="right", padx=(4, 0), pady=2)
+        self._attach_tooltip(self.ws_doc_approve_btn, "Approve & save pending Workspace change (Alt+Y)")
 
         self.ws_doc_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
         self.ws_doc_text = tk.Text(
@@ -6639,6 +6641,8 @@ class OllamaGUI(Window):
         self._bind_main(("<Alt-bracketleft>", "<Alt-Prior>"), lambda: self._cycle_ws_doc(-1), no_shift=True)
         self._bind_main(("<Alt-bracketright>", "<Alt-Next>"), lambda: self._cycle_ws_doc(1), no_shift=True)
         self._bind_main(("<Alt-Shift-E>", "<Alt-Shift-e>"), self._edit_active_ws_doc_in_prompt)
+        self._bind_main(("<Alt-y>", "<Alt-Y>"), lambda: self._on_ws_approval_shortcut(True), no_shift=True)
+        self._bind_main(("<Alt-n>", "<Alt-N>"), lambda: self._on_ws_approval_shortcut(False), no_shift=True)
         self._bind_main(("<Alt-e>", "<Alt-E>"), self._on_edit_last_turn_shortcut, no_shift=True)
 
         # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
@@ -11271,6 +11275,12 @@ class OllamaGUI(Window):
             self._sync_ws_doc_scroll_to_results_diff(diff_txt, new_content)
             return
         self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=(kind == "read"))
+
+    def _on_ws_approval_shortcut(self, approved: bool) -> None:
+        """Keyboard shortcut handler (Alt+Y / Alt+N) for inline Workspace approval."""
+        if self._pending_ws_approval is None:
+            return
+        self._resolve_inline_ws_approval(approved)
 
     def _resolve_inline_ws_approval(self, approved: bool) -> None:
         """Resolve an inline Approval / Diff request displayed in Column 2."""
@@ -19754,6 +19764,7 @@ class OllamaGUI(Window):
                     ("Alt + F", "Open Workspace file switcher dropdown"),
                     ("Alt + [ / ]  (Alt+PgUp/Dn)", "Previous / next file in Workspace"),
                     ("Alt + Shift + E", "Pull active Workspace file into Prompt editor"),
+                    ("Alt + Y / Alt + N", "Approve / Reject pending Workspace diff"),
                     ("Alt + E", "Edit last entry in place (Esc cancels)"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],
