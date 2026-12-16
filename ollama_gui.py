@@ -14,6 +14,7 @@ User-local patched override (~/.local/bin/ollama-gui) featuring:
 
 import atexit
 import base64
+import bisect
 from collections import OrderedDict
 import copy
 import fcntl
@@ -1387,7 +1388,10 @@ class _HunspellChecker:
         self._cache: dict[str, tuple[str, ...] | None] = {}
         self._personal_words: set[str] = set()
         self._ignored_words: set[str] = set()
+        self._vocab_sorted: list[str] = []
+        self._vocab_ready: bool = False
         self._load_personal_words()
+        threading.Thread(target=self._load_completion_vocab, daemon=True).start()
         atexit.register(self.close)
 
     @property
@@ -1415,6 +1419,122 @@ class _HunspellChecker:
                         self._personal_words.add(w.lower())
         except OSError:
             pass
+
+    def _load_completion_vocab(self) -> None:
+        """Load sorted lowercase English words from Hunspell .dic once in a background thread (~35ms)."""
+        words: set[str] = set(_SPELL_TECH_ALLOWLIST) | set(self._personal_words)
+        dic_paths: list[Path] = []
+        if self._dict_name:
+            for base in (Path("/usr/share/hunspell"), Path("/usr/local/share/hunspell")):
+                cand = base / f"{self._dict_name}.dic"
+                if cand.is_file():
+                    dic_paths.append(cand)
+                    break
+        if not dic_paths:
+            for fallback in (Path("/usr/share/dict/words"), Path("/usr/share/dict/cracklib-small")):
+                if fallback.is_file():
+                    dic_paths.append(fallback)
+                    break
+        for dp in dic_paths:
+            try:
+                with dp.open("r", encoding="utf-8", errors="ignore") as f:
+                    for idx, line in enumerate(f):
+                        if idx == 0 and line.strip().isdigit():
+                            continue
+                        raw = line.split("/", 1)[0].strip()
+                        if len(raw) >= 3 and raw.isalpha() and raw[0].islower():
+                            words.add(raw)
+            except OSError:
+                pass
+        sorted_v = sorted(words)
+        with self._lock:
+            self._vocab_sorted = sorted_v
+            self._vocab_ready = True
+
+    def complete_prefix(
+        self,
+        prefix: str,
+        *,
+        session_words: set[str] | None = None,
+        limit: int = 6,
+    ) -> list[tuple[str, str]]:
+        """Return up to `limit` (word, kind) completions for `prefix`.
+
+        `kind` is `"session"`, `"dict"`, or `"fix"` (Hunspell typo fallback).
+        Preserves caller capitalization (`Cin` -> `Cinematic`, `CIN` -> `CINEMATIC`).
+        """
+        if not prefix or len(prefix) < 1:
+            return []
+        low = prefix.lower()
+        is_all_upper = len(prefix) >= 2 and prefix.isupper()
+        is_title = (not is_all_upper) and prefix[0].isupper()
+
+        def _match_case(w: str) -> str:
+            if is_all_upper:
+                return w.upper()
+            if is_title and w and w[0].islower():
+                return w[0].upper() + w[1:]
+            return w
+
+        seen: set[str] = set()
+        results: list[tuple[str, str]] = []
+
+        # 1. Active-session vocabulary first (prompts + recent drafted prompt words!)
+        if session_words:
+            sess_hits = [w for w in session_words if w.lower().startswith(low) and w.lower() != low]
+            sess_hits.sort(key=lambda w: (len(w), w.lower()))
+            for w in sess_hits:
+                wl = w.lower()
+                if wl in seen:
+                    continue
+                seen.add(wl)
+                # Preserve exact token casing for snake_case / custom tokens, otherwise match prefix case
+                disp = w if ("_" in w or "-" in w or any(c.isupper() for c in w[1:])) else _match_case(w)
+                results.append((disp, "session"))
+                if len(results) >= limit:
+                    return results
+
+        # 2. Personal dictionary + tech allowlist next
+        with self._lock:
+            priority_pool = set(self._personal_words) | set(_SPELL_TECH_ALLOWLIST)
+            vocab = self._vocab_sorted
+        prio_hits = [w for w in priority_pool if w.startswith(low) and w != low and w not in seen]
+        prio_hits.sort(key=lambda w: (len(w), w))
+        for w in prio_hits:
+            seen.add(w)
+            results.append((_match_case(w), "dict"))
+            if len(results) >= limit:
+                return results
+
+        # 3. O(log N) prefix scan over Hunspell dictionary
+        if vocab:
+            pos = bisect.bisect_left(vocab, low)
+            dict_hits: list[str] = []
+            scan_cap = min(len(vocab), pos + 400)
+            for idx in range(pos, scan_cap):
+                w = vocab[idx]
+                if not w.startswith(low):
+                    break
+                if w == low or w in seen:
+                    continue
+                dict_hits.append(w)
+            dict_hits.sort(key=lambda w: (len(w), w))
+            for w in dict_hits:
+                seen.add(w)
+                results.append((_match_case(w), "dict"))
+                if len(results) >= limit:
+                    return results
+
+        # 4. Typo fallback: if 4+ letters have zero prefix matches and are misspelled, offer Hunspell fixes!
+        if not results and len(prefix) >= 4 and self.available and prefix.isalpha():
+            chk = self.check_words([prefix])
+            sugs = chk.get(prefix)
+            if sugs:
+                for s in sugs[:limit]:
+                    if s.lower() != low and s.lower() not in seen:
+                        seen.add(s.lower())
+                        results.append((s, "fix"))
+        return results
 
     def _ensure_proc(self) -> subprocess.Popen[str] | None:
         if not self._bin:
@@ -1490,6 +1610,8 @@ class _HunspellChecker:
                         f.write(clean + "\n")
             except OSError:
                 pass
+            if low not in self._vocab_sorted:
+                bisect.insort(self._vocab_sorted, low)
 
     def ignore_word(self, word: str) -> None:
         clean = word.strip()
@@ -3523,6 +3645,11 @@ class OllamaGUI(Window):
         self._prompt_ctx_outside_b1: str | None = None
         self._prompt_ctx_outside_b3: str | None = None
         self._prompt_ctx_focusout_id: str | None = None
+        self._ac_popup: tk.Frame | None = None
+        self._ac_listbox: tk.Listbox | None = None
+        self._ac_items: list[tuple[str, str]] = []
+        self._ac_span: tuple[str, str] | None = None
+        self._ac_after_id: str | None = None
         self._vim_msg: str = ""
         self._vim_cmd_active: bool = False
         self._thinking_block_overrides: dict[str, set[int]] = {}
@@ -4819,7 +4946,11 @@ class OllamaGUI(Window):
         self.prompt_text.bind("<Control-x>", self._on_prompt_cut)
         self.prompt_text.bind("<Control-a>", self._on_prompt_select_all)
         self.prompt_text.bind("<Button-3>", self._on_prompt_context_menu)
+        self.prompt_text.bind("<ButtonPress-1>", lambda _e: self._close_ac_popup(), add="+")
         self.prompt_text.bind("<ButtonRelease-1>", lambda _e: self._update_vim_bar(), add="+")
+        self.prompt_text.bind("<Control-space>", self._on_prompt_ac_trigger)
+        self.prompt_text.bind("<Control-n>", lambda _e: self._move_ac_selection(1) if self._ac_popup is not None else None)
+        self.prompt_text.bind("<Control-p>", lambda _e: self._move_ac_selection(-1) if self._ac_popup is not None else None)
         self.prompt_text.bind("<KeyPress>", self._on_prompt_key_press)
         self.prompt_text.bind("<KeyRelease>", self._on_prompt_key_release, add="+")
         self.prompt_text.bind("<Up>", self._on_prompt_up_key)
@@ -5231,6 +5362,8 @@ class OllamaGUI(Window):
             return "break"
         if self._close_slash_popup():
             return "break"
+        if self._close_ac_popup():
+            return "break"
         if ThemedDropdown.close_any():
             return "break"
         if self.vim_mode_var.get() and self.focus_get() is self.prompt_text:
@@ -5314,11 +5447,13 @@ class OllamaGUI(Window):
     def _maybe_close_slash_popup(self) -> None:
         try:
             focused = self.focus_get()
-            if focused in (self.prompt_text, self._slash_listbox, self._slash_popup):
-                return
+            if focused not in (self.prompt_text, self._slash_listbox, self._slash_popup):
+                self._close_slash_popup()
+            if focused not in (self.prompt_text, self._ac_listbox, self._ac_popup):
+                self._close_ac_popup()
         except Exception:
-            pass
-        self._close_slash_popup()
+            self._close_slash_popup()
+            self._close_ac_popup()
 
     def _slash_matches_for_input(self, raw: str) -> list[tuple[str, str, bool]]:
         """Return matching (insert_text, description, needs_arg) rows for the live `/` popup."""
@@ -5367,16 +5502,23 @@ class OllamaGUI(Window):
         if ks in ("Up", "Down", "Return", "KP_Enter", "Escape", "Tab"):
             return
         if self.vim_mode_var.get() and self._vim_mode != "insert":
+            self._close_ac_popup()
             return
         try:
             raw = self.prompt_text.get("1.0", "end-1c")
         except Exception:
             return
         matches = self._slash_matches_for_input(raw)
-        if not matches:
-            self._close_slash_popup()
+        if matches:
+            self._close_ac_popup()
+            self._show_slash_popup(matches)
             return
-        self._show_slash_popup(matches)
+        self._close_slash_popup()
+        if ks in ("Left", "Right", "Home", "End", "Prior", "Next", "space", "comma", "period", "semicolon", "colon"):
+            self._close_ac_popup()
+            return
+        if self.spellcheck_var.get():
+            self._schedule_autocomplete()
 
     def _show_slash_popup(self, items: list[tuple[str, str, bool]]) -> None:
         self._slash_items = list(items)
@@ -5471,12 +5613,17 @@ class OllamaGUI(Window):
         if self._slash_popup is not None:
             self._accept_slash_selection(execute_if_complete=False)
             return "break"
+        if self._ac_popup is not None:
+            self._accept_ac_selection()
+            return "break"
         return None
 
     def _on_prompt_slash_return(self, _e: tk.Event) -> str | None:
         if self._slash_popup is not None:
             self._accept_slash_selection(execute_if_complete=True)
             return "break"
+        if self._ac_popup is not None:
+            self._close_ac_popup()
         return None
 
     def _accept_slash_selection(self, execute_if_complete: bool = False) -> None:
@@ -5525,9 +5672,9 @@ class OllamaGUI(Window):
 
     def _spell_rail_tooltip(self) -> str:
         if not self._spell_checker.available:
-            return "Spellcheck unavailable (install hunspell + hunspell-en_us)"
+            return "Spellcheck & Autocomplete unavailable (install hunspell + hunspell-en_us)"
         state = f"ON ({self._spell_checker.dictionary_label})" if self.spellcheck_var.get() else "OFF"
-        return f"Spellcheck: {state} — right-click underlined words for fixes (click or /spell to toggle)"
+        return f"Spellcheck & Autocomplete: {state} — Tab accepts suggestions, Ctrl+Space triggers (click or /spell)"
 
     def _rail_btn_base_colors(self, btn: tk.Label) -> tuple[str, str]:
         panel = self._theme["panel"]
@@ -5634,10 +5781,11 @@ class OllamaGUI(Window):
         self._update_prompt_rail_styles()
         if new_val:
             self._run_spellcheck()
-            self.status_var.set(f"\ueb7e  Spellcheck ON ({self._spell_checker.dictionary_label}) — saved")
+            self.status_var.set(f"\ueb7e  Spellcheck & Autocomplete ON ({self._spell_checker.dictionary_label}) — saved")
         else:
+            self._close_ac_popup()
             self.prompt_text.tag_remove("spell_error", "1.0", "end")
-            self.status_var.set("\ueb7e  Spellcheck OFF — saved")
+            self.status_var.set("\ueb7e  Spellcheck & Autocomplete OFF — saved")
         self._schedule_save_config()
 
     def _schedule_spellcheck(self, delay_ms: int = 240) -> None:
@@ -5844,6 +5992,8 @@ class OllamaGUI(Window):
     def _on_prompt_up_key(self, _e: tk.Event) -> str | None:
         if self._slash_popup is not None:
             return self._move_slash_selection(-1)
+        if self._ac_popup is not None:
+            return self._move_ac_selection(-1)
         if self.vim_mode_var.get() and self._vim_mode != "insert":
             return self._vim_move_cursor("k")
         return self._history_step(-1, force=False)
@@ -5851,9 +6001,230 @@ class OllamaGUI(Window):
     def _on_prompt_down_key(self, _e: tk.Event) -> str | None:
         if self._slash_popup is not None:
             return self._move_slash_selection(1)
+        if self._ac_popup is not None:
+            return self._move_ac_selection(1)
         if self.vim_mode_var.get() and self._vim_mode != "insert":
             return self._vim_move_cursor("j")
         return self._history_step(1, force=False)
+
+    # --- Word Autocomplete Popup (Tab / click to accept; Ctrl+Space manual; never hijacks Enter) ---
+
+    def _close_ac_popup(self) -> bool:
+        if self._ac_after_id is not None:
+            try:
+                self.after_cancel(self._ac_after_id)
+            except Exception:
+                pass
+            self._ac_after_id = None
+        was_open = self._ac_popup is not None
+        if self._ac_popup is not None:
+            try:
+                self._ac_popup.destroy()
+            except Exception:
+                pass
+        self._ac_popup = None
+        self._ac_listbox = None
+        self._ac_items = []
+        self._ac_span = None
+        return was_open
+
+    def _active_session_vocab(self) -> set[str]:
+        """Collect distinctive words from the active session's sent prompts & drafted prompt cards."""
+        sess = self.session_var.get()
+        if not sess:
+            return set()
+        vocab: set[str] = set()
+        tok_re = re.compile(r"[A-Za-z][A-Za-z0-9_-]{3,}")
+        for p in self._get_session_prompt_history(sess)[-30:]:
+            for m in tok_re.finditer(p):
+                vocab.add(m.group(0))
+        cards = _extract_prompt_cards(self.sessions.get(sess, ""))[-10:]
+        for c in cards:
+            for m in tok_re.finditer(c):
+                vocab.add(m.group(0))
+        return vocab
+
+    def _ac_prefix_at_cursor(self) -> tuple[str, str, str] | None:
+        """If cursor sits right at the end of a partial word, return (prefix, start_idx, end_idx)."""
+        t = self.prompt_text
+        try:
+            ins = t.index("insert")
+            line_no = ins.split(".")[0]
+            line_before = t.get(f"{line_no}.0", ins)
+            char_after = t.get(ins, f"{ins}+1c")
+        except Exception:
+            return None
+        # Don't complete mid-word when cursor is before more letters
+        if char_after and (char_after.isalnum() or char_after in ("_", "'")):
+            return None
+        # Don't trigger inside /slash commands on line 1
+        if line_no == "1" and line_before.lstrip().startswith("/") and " " not in line_before.lstrip():
+            return None
+        # Don't trigger inside URLs
+        if _SPELL_URL_RE.search(line_before.split()[-1]) if line_before.split() else False:
+            return None
+        m = re.search(r"([A-Za-z][A-Za-z_'-]*)$", line_before)
+        if not m:
+            return None
+        prefix = m.group(1)
+        start_col = m.start(1)
+        return prefix, f"{line_no}.{start_col}", ins
+
+    def _schedule_autocomplete(self, delay_ms: int = 120) -> None:
+        if self._ac_after_id is not None:
+            try:
+                self.after_cancel(self._ac_after_id)
+            except Exception:
+                pass
+            self._ac_after_id = None
+        self._ac_after_id = self.after(delay_ms, lambda: self._update_autocomplete(min_len=3))
+
+    def _on_prompt_ac_trigger(self, _e: tk.Event | None = None) -> str:
+        self._update_autocomplete(min_len=1, manual=True)
+        return "break"
+
+    def _update_autocomplete(self, *, min_len: int = 3, manual: bool = False) -> None:
+        self._ac_after_id = None
+        if self._slash_popup is not None or self._hist_popup is not None or self._prompt_context_menu is not None:
+            self._close_ac_popup()
+            return
+        if not manual and not self.spellcheck_var.get():
+            self._close_ac_popup()
+            return
+        if self.vim_mode_var.get() and self._vim_mode != "insert":
+            self._close_ac_popup()
+            return
+        found = self._ac_prefix_at_cursor()
+        if found is None:
+            self._close_ac_popup()
+            return
+        prefix, start_idx, end_idx = found
+        if len(prefix) < min_len:
+            self._close_ac_popup()
+            return
+        items = self._spell_checker.complete_prefix(
+            prefix,
+            session_words=self._active_session_vocab(),
+            limit=6,
+        )
+        if not items:
+            self._close_ac_popup()
+            return
+        self._ac_span = (start_idx, end_idx)
+        self._show_ac_popup(items, start_idx)
+
+    def _show_ac_popup(self, items: list[tuple[str, str]], anchor_idx: str) -> None:
+        self._ac_items = list(items)
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        dark_fg = self._computed_colors["dark_fg"]
+        border = self._computed_colors["border_subtle"]
+        small_sz = max(MIN_FONT_SIZE, self._font_size - 1)
+
+        if self._ac_popup is None or self._ac_listbox is None:
+            popup = tk.Frame(
+                self.body_host,
+                bg=border,
+                bd=1,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=accent,
+            )
+            lb = tk.Listbox(
+                popup,
+                bg=panel,
+                fg=text,
+                selectbackground=accent,
+                selectforeground=dark_fg,
+                activestyle="none",
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                exportselection=False,
+                font=("monospace", small_sz),
+            )
+            lb.pack(fill="both", expand=True, padx=1, pady=1)
+            lb.bind("<ButtonRelease-1>", lambda _e: self._accept_ac_selection())
+            self._ac_popup = popup
+            self._ac_listbox = lb
+
+        lb = self._ac_listbox
+        lb.configure(font=("monospace", small_sz))
+        lb.delete(0, "end")
+        formatted: list[str] = []
+        for word, kind in items:
+            if kind == "fix":
+                row = f" ✓ {word} "
+            elif kind == "session":
+                row = f" ✦ {word} "
+            else:
+                row = f"   {word} "
+            formatted.append(row)
+            lb.insert("end", row)
+        lb.configure(height=len(items))
+        lb.selection_clear(0, "end")
+        lb.selection_set(0)
+        lb.activate(0)
+
+        try:
+            bbox = self.prompt_text.bbox(anchor_idx) or self.prompt_text.bbox("insert")
+            pt_x = self.prompt_text.winfo_x()
+            pt_y = self.prompt_text.winfo_y()
+            bx = bbox[0] if bbox else 8
+            by = bbox[1] if bbox else 4
+            try:
+                mono_fnt = tkfont.Font(root=self, family="monospace", size=small_sz)
+                max_w = max((mono_fnt.measure(s) for s in formatted), default=140) + 22
+                line_h = max(19, int(mono_fnt.metrics("linespace")) + 3)
+            except Exception:
+                max_w = max((len(s) for s in formatted), default=14) * max(8, small_sz) + 22
+                line_h = max(19, int(small_sz * 2.2))
+            host_w = self.body_host.winfo_width()
+            pw = min(max(150, max_w), max(180, self.prompt_text.winfo_width()))
+            ph = len(items) * line_h + 6
+            px = pt_x + bx
+            if host_w > 1 and px + pw > host_w - 6:
+                px = max(4, host_w - pw - 6)
+            pop_y = max(ph + 4, pt_y + by - 2)
+            self._ac_popup.place(x=px, y=pop_y, width=pw, height=ph, anchor="sw")
+            self._ac_popup.lift()
+        except Exception:
+            pass
+
+    def _move_ac_selection(self, delta: int) -> str:
+        if self._ac_listbox is None or not self._ac_items:
+            return ""
+        sel = self._ac_listbox.curselection()
+        idx = int(sel[0]) if sel else 0
+        nxt = (idx + delta) % len(self._ac_items)
+        self._ac_listbox.selection_clear(0, "end")
+        self._ac_listbox.selection_set(nxt)
+        self._ac_listbox.activate(nxt)
+        self._ac_listbox.see(nxt)
+        return "break"
+
+    def _accept_ac_selection(self) -> None:
+        if self._ac_listbox is None or not self._ac_items or self._ac_span is None:
+            self._close_ac_popup()
+            return
+        sel = self._ac_listbox.curselection()
+        idx = int(sel[0]) if sel else 0
+        idx = max(0, min(len(self._ac_items) - 1, idx))
+        chosen_word = self._ac_items[idx][0]
+        start_idx, end_idx = self._ac_span
+        self._close_ac_popup()
+        try:
+            self.prompt_text.edit_separator()
+            self.prompt_text.delete(start_idx, end_idx)
+            self.prompt_text.insert(start_idx, chosen_word)
+            self.prompt_text.edit_separator()
+            self.prompt_text.mark_set("insert", f"{start_idx}+{len(chosen_word)}c")
+            self.prompt_text.focus_set()
+            self._schedule_spellcheck(delay_ms=60)
+            self._update_vim_bar()
+        except Exception:
+            pass
 
     # --- Ctrl+R Reverse Prompt History Lookup (active session, Hyprland-safe in-window popup) ---
 
@@ -5880,6 +6251,7 @@ class OllamaGUI(Window):
             self._move_history_selection(1)
             return "break"
         self._close_slash_popup()
+        self._close_ac_popup()
         ThemedDropdown.close_any()
         hist = self._get_session_prompt_history()
         if not hist:
@@ -6190,6 +6562,7 @@ class OllamaGUI(Window):
 
     def _on_prompt_context_menu(self, event: tk.Event) -> str:
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         ThemedDropdown.close_any()
@@ -6348,6 +6721,8 @@ class OllamaGUI(Window):
     def _set_vim_mode(self, mode: str, announce: bool = True) -> None:
         self._vim_mode = mode
         self._vim_pending = ""
+        if mode != "insert":
+            self._close_ac_popup()
         if mode in ("insert", "normal"):
             try:
                 self.prompt_text.tag_remove("sel", "1.0", "end")
@@ -7478,6 +7853,7 @@ class OllamaGUI(Window):
         self._last_body_h = h
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -7503,6 +7879,7 @@ class OllamaGUI(Window):
     def _toggle_sidebar(self) -> str:
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -8350,6 +8727,7 @@ class OllamaGUI(Window):
     def _on_generate(self, direct_web_search: bool = False) -> None:
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._on_ctx_changed(announce=False)
         self._on_temp_changed(announce=False)
@@ -11582,6 +11960,7 @@ class OllamaGUI(Window):
             self._stash_session_draft(prev_session)
         self._close_history_popup()
         self._close_slash_popup()
+        self._close_ac_popup()
         prev_api = self.api_base
         self._reload_session_from_disk(target)
         self._claim_session(target)
@@ -11859,6 +12238,7 @@ class OllamaGUI(Window):
         self._lock_dialog_open = True
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -12119,6 +12499,7 @@ class OllamaGUI(Window):
     def _duplicate_session(self) -> None:
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -12331,6 +12712,7 @@ class OllamaGUI(Window):
     def _delete_session(self) -> None:
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -12981,6 +13363,7 @@ class OllamaGUI(Window):
         """Open a per-session ComfyUI server, workflow, and initial parameter settings modal (Alt+G)."""
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -13499,6 +13882,7 @@ class OllamaGUI(Window):
         """Open a themed 3-plane Keyboard Shortcuts cheat sheet (Ctrl+/)."""
         ThemedDropdown.close_any()
         self._close_slash_popup()
+        self._close_ac_popup()
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._hide_tooltip()
@@ -13624,6 +14008,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Z / Ctrl+Shift+Z", "Undo / Redo in Prompt (Vim: u / U)"),
                     ("Ctrl + BkSp / Del", "Delete word left / right"),
                     ("Ctrl+C/V/X & Ctrl+Shift+V", "Copy / Paste / Cut (works in all Vim modes)"),
+                    ("Tab / Ctrl + Space", "Accept word autocomplete / trigger manually (Ctrl+N/P cycle)"),
                     ("Right-click (in Prompt)", "Spell suggestions, dictionary & edit menu"),
                     ("Prompt rail ( /  / )", "Toggle Vim mode (/vim), Spellcheck (/spell), History"),
                     ("Vim Normal / Visual", "hjkl w/b/e 0/^/$ gg/G f/t i/a/o dd/yy/p diw/ciw v/V"),
