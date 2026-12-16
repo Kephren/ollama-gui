@@ -6238,7 +6238,7 @@ class OllamaGUI(Window):
         )
         self._attach_tooltip(
             self.ws_cancel_btn,
-            "Cancel editing & return to LLM chat (Esc / Vim :q; :q! forces discard)",
+            "Cancel editing & return to LLM chat (Esc / :q; Ctrl+L / :q! forces discard)",
         )
         self.submit_btn = ttk.Button(
             self.body_host, text="\uf1d8  Send", command=self._on_generate, style="Accent.TButton", width=9
@@ -8196,6 +8196,9 @@ class OllamaGUI(Window):
         self._close_history_popup()
         self._close_prompt_context_menu()
         self._clear_ghost_text()
+        if self._editing_workspace_file is not None:
+            self._close_workspace_file_editor(force=True, announce=True)
+            return "break"
         self._hist_idx = None
         self._hist_draft_backup = ""
         sess = self.session_var.get()
@@ -11360,7 +11363,7 @@ class OllamaGUI(Window):
         self._set_busy_ui(False)
         self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=True)
         self.prompt_text.focus_set()
-        self.status_var.set(f"\uf040  Editing {rel} — Ctrl+Enter/:wq commits & returns to chat • :w saves • Esc/:q cancels")
+        self.status_var.set(f"\uf040  Editing {rel} — Ctrl+Enter/:wq commits • :w saves • Esc/:q cancels • Ctrl+L/:q! discards")
         return True
 
     def _save_workspace_file_from_prompt(self, *, close_after: bool = False) -> bool:
@@ -19650,7 +19653,7 @@ class OllamaGUI(Window):
                 "Prompt Editor, History & Vim",
                 [
                     ("Ctrl + R", "Reverse prompt history search (active session)"),
-                    ("Ctrl + L", "Clear Prompt (saved to history; Ctrl+Z or ↑ restores)"),
+                    ("Ctrl + L", "Clear Prompt (or force-discard :q! when editing a doc)"),
                     ("Up / Down  (Ctrl+↑/↓)", "Recall previous / next prompt in session"),
                     ("Ctrl + Z / Ctrl+Shift+Z", "Undo / Redo in Prompt (Vim: u / U)"),
                     ("Ctrl + BkSp / Del", "Delete word left / right"),
