@@ -42,7 +42,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
 │ [»] API: [http://192.168.1.50:11434] [  Save API] [  Theme] [  Skills (1)] [  ComfyUI]      │
 ├─────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ [] [gemma4:26b                            ▾] [][65,536 ✦ ▾] [][1 ✦ ▾] [][1.15 ▾] [↻]        │
-│ [●] Formatted                                    [] Ctx: 9.8k/65.5k [██░] GPU 100% 39.8 tk/s   │
+│ [●]   Formatted   [○]   Collapse Thinking      [] Ctx: 9.8k/65.5k [██░] GPU 100% 39.8 tk/s   │
 │ ┌───────────────────────────────────────────────────────────────────────────────────────────┬─┐ │
 │ │ > Draft a Qwen-Image 2.1 edit prompt keeping the original lighting intact                 │█│ │
 │ │                                                                                           │ │ │
@@ -106,7 +106,7 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **Blockquotes:** Full nested AST rendering inside `> ` blocks — nested quotes (`> >`), headings, lists, horizontal rules, GitHub callout alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), and fenced code blocks.
   - **LaTeX math to Unicode:** Integrated into the `markdown-it-py` block & inline parser — converts inline `$...$`, `\(...\)`, and display `$$...$$` / `\[...\]` into Unicode (arrows like `$\rightarrow$` → `→`, Greek alphabet, fractions, roots, operators/relations, superscripts/subscripts) while leaving currency (`$5 and $10`, `$5-$10`) and code spans strictly untouched.
   - **Thinking toggle & formatted `[thinking]` blocks (` Thinking` / `Ctrl+Shift+T`):** Capability-aware `round-toggle` switch (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter and persists per `(session → API URL → model)`; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
-  - **Formatted / Raw toggle (`● Formatted` / `Ctrl+Shift+F`):** Default-on `round-toggle` above the Response pane to switch between formatted Markdown and untouched raw monospace text while keeping your scroll position.
+  - **Formatted / Raw & Collapse Thinking toggles (` Formatted` `Ctrl+Shift+F` & ` Collapse Thinking` `Ctrl+Shift+H`):** Default-on ` Formatted` toggle above Response switches between formatted Markdown and raw monospace text while keeping scroll position; **` Collapse Thinking`** right next to it collapses `[thinking]` traces down to a 1-line clickable header (`▸  Thinking (N words — click to expand)`) without ever hiding them completely — click any individual thinking header to expand or collapse it in place.
 
 ### Context Management & Real Auto-Compression
 - **Multi-turn `/api/chat` history** stored per session with accurate token tracking (`prompt_eval_count + eval_count`).
@@ -226,7 +226,8 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+G` | Toggle **` Diffusion`** (ComfyUI image generation, private LAN) |
 | `Ctrl+Shift+W` | Toggle **` Online`** mode (saved per session) |
 | `Ctrl+Shift+I` | Toggle **` Images`** inline thumbnails (saved per session, requires `Online`) |
-| `Ctrl+Shift+F` | Toggle **F**ormatted / Raw Markdown view |
+| `Ctrl+Shift+F` | Toggle **` Formatted`** / Raw Markdown view |
+| `Ctrl+Shift+H` | Toggle **` Collapse Thinking`** blocks (click any header to expand/collapse) |
 
 ---
 

@@ -2813,7 +2813,9 @@ class OllamaGUI(Window):
         self.comfy_var = tk.BooleanVar(value=False)
         self.auto_compress_var = tk.BooleanVar(value=True)
         self.formatted_mode_var = tk.BooleanVar(value=True)
+        self.collapse_thinking_var = tk.BooleanVar(value=False)
         self.thinking_var = tk.BooleanVar(value=True)
+        self._thinking_block_overrides: dict[str, set[int]] = {}
         self._image_photo_cache: OrderedDict[str, tk.PhotoImage] = OrderedDict()
         self._rendered_images: list[tk.PhotoImage] = []
         self._image_loading: set[str] = set()
@@ -3704,16 +3706,31 @@ class OllamaGUI(Window):
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
-        # Response header strip: Formatted toggle (left) + live telemetry (right)
+        # Response header strip: Formatted + Collapse Thinking toggles (left) + live telemetry (right)
+        self.response_toggles = ttk.Frame(self.body_host)
         self.formatted_cb = ttk.Checkbutton(
-            self.body_host,
-            text="Formatted",
+            self.response_toggles,
+            text="\uf15c  Formatted",
             variable=self.formatted_mode_var,
             command=self._on_formatted_mode_changed,
             style=self._toggle_style,
             cursor="hand2",
         )
+        self.formatted_cb.pack(side="left")
         self._attach_tooltip(self.formatted_cb, "Render formatted Markdown (turn off for raw text — Ctrl+Shift+F)")
+        self.collapse_thinking_cb = ttk.Checkbutton(
+            self.response_toggles,
+            text="\uf066  Collapse Thinking",
+            variable=self.collapse_thinking_var,
+            command=self._on_collapse_thinking_changed,
+            style=self._toggle_style,
+            cursor="hand2",
+        )
+        self.collapse_thinking_cb.pack(side="left", padx=(14, 0))
+        self._attach_tooltip(
+            self.collapse_thinking_cb,
+            "Collapse thinking traces to a 1-line clickable header (Ctrl+Shift+H — click any header to expand/collapse individually)",
+        )
 
         self.telemetry_frame = ttk.Frame(self.body_host)
         self.compact_btn = ttk.Button(
@@ -4293,6 +4310,7 @@ class OllamaGUI(Window):
         self._bind_main(("<Control-Shift-W>", "<Control-Shift-w>"), self._toggle_search_shortcut)
         self._bind_main(("<Control-Shift-I>", "<Control-Shift-i>"), self._toggle_images_shortcut)
         self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._toggle_raw_mode)
+        self._bind_main(("<Control-Shift-H>", "<Control-Shift-h>"), self._toggle_collapse_thinking_shortcut)
 
     def _focus_dropdown(self, dd: ThemedDropdown, open_list: bool = False) -> str:
         dd.focus_input(open_list=open_list)
@@ -4502,14 +4520,55 @@ class OllamaGUI(Window):
             self.status_var.set("Inline Images disabled (text & links only) — saved")
 
     def _on_formatted_mode_changed(self) -> None:
+        formatted = bool(self.formatted_mode_var.get())
+        if hasattr(self, "collapse_thinking_cb"):
+            self.collapse_thinking_cb.configure(
+                state="normal" if formatted else "disabled",
+                cursor="hand2" if formatted else "",
+            )
         self._schedule_render(immediate=True)
-        mode_name = "Formatted Markdown" if self.formatted_mode_var.get() else "Raw text"
+        mode_name = "Formatted Markdown" if formatted else "Raw text"
         self.status_var.set(f"View: {mode_name}")
 
     def _toggle_raw_mode(self) -> str:
         self.formatted_mode_var.set(not self.formatted_mode_var.get())
         self._on_formatted_mode_changed()
         return "break"
+
+    def _on_collapse_thinking_changed(self) -> None:
+        session = self.session_var.get()
+        if session:
+            self._thinking_block_overrides.pop(session, None)
+        self._save_config()
+        self._schedule_render(immediate=True)
+        state = "collapsed (click any header to expand)" if self.collapse_thinking_var.get() else "expanded"
+        self.status_var.set(f"\uf066  Thinking blocks {state} — saved")
+
+    def _toggle_collapse_thinking_shortcut(self) -> str:
+        if not self.formatted_mode_var.get():
+            self.status_var.set("Enable \uf15c Formatted view (Ctrl+Shift+F) to collapse thinking blocks")
+            return "break"
+        self.collapse_thinking_var.set(not self.collapse_thinking_var.get())
+        self._on_collapse_thinking_changed()
+        return "break"
+
+    def _is_thinking_block_collapsed(self, session_name: str, block_idx: int) -> bool:
+        base = bool(self.collapse_thinking_var.get())
+        overrides = self._thinking_block_overrides.get(session_name)
+        if overrides and block_idx in overrides:
+            return not base
+        return base
+
+    def _toggle_thinking_block_override(self, block_idx: int) -> None:
+        session = self.session_var.get()
+        if not session:
+            return
+        overrides = self._thinking_block_overrides.setdefault(session, set())
+        if block_idx in overrides:
+            overrides.remove(block_idx)
+        else:
+            overrides.add(block_idx)
+        self._schedule_render(immediate=True)
 
     def _place_if_changed(
         self,
@@ -4551,7 +4610,7 @@ class OllamaGUI(Window):
             self._place_cache.clear()
 
         sb_w = max(12, self.prompt_scroll.winfo_reqwidth())
-        o_hdr_h = max(28, self.formatted_cb.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
+        o_hdr_h = max(28, self.response_toggles.winfo_reqheight(), self.telemetry_frame.winfo_reqheight())
         p_hdr_h = max(28, self.prompt_toggles.winfo_reqheight(), self.session_combo.winfo_reqheight())
         send_h = max(
             28,
@@ -4658,9 +4717,9 @@ class OllamaGUI(Window):
         sash_y = prompt_top - 7
         self._place_if_changed(self.v_sash, chat_x, sash_y, chat_w, 7)
 
-        # Response header (Formatted toggle left, telemetry right) + Response area
+        # Response header (Formatted + Collapse Thinking left, telemetry right) + Response area
         o_text_h = max(40, (sash_y - 6) - o_text_y)
-        self._place_if_changed(self.formatted_cb, text_left, o_hdr_y, height=o_hdr_h)
+        self._place_if_changed(self.response_toggles, text_left, o_hdr_y, height=o_hdr_h)
         self._place_if_changed(self.telemetry_frame, w - 15, o_hdr_y, height=o_hdr_h, anchor="ne")
         self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
         self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
@@ -7512,9 +7571,9 @@ class OllamaGUI(Window):
         saved_index = t.index("@0,0")
 
         t.configure(state="normal")
-        # Clean up dynamic link & image tags from prior render
+        # Clean up dynamic link, image & thinking-toggle tags from prior render
         for tag in t.tag_names():
-            if tag.startswith(("md_link_", "md_img_")):
+            if tag.startswith(("md_link_", "md_img_", "md_think_tog_")):
                 t.tag_delete(tag)
         self._link_counter = 0
         self._rendered_images.clear()
@@ -7539,28 +7598,84 @@ class OllamaGUI(Window):
             return
 
         segments = _split_transcript_segments(content)
-        for seg_idx, (kind, payload) in enumerate(segments):
+        cur_session = self.session_var.get()
+        think_block_idx = 0
+        s_idx = 0
+        n_segs = len(segments)
+        while s_idx < n_segs:
+            kind, payload = segments[s_idx]
             if kind == "model_hdr":
-                if seg_idx > 0:
+                if s_idx > 0:
                     t.insert("end", "\n", ("md_body",))
                 t.insert("end", payload + "\n", ("md_model_hdr",))
+                s_idx += 1
             elif kind == "user_prompt":
                 t.insert("end", payload + "\n", ("md_user_prompt",))
                 t.insert("end", "\n", ("md_body",))
+                s_idx += 1
             elif kind == "thinking_start":
-                t.insert("end", "Thinking…\n", ("md_think_hdr",))
+                b_idx = think_block_idx
+                think_block_idx += 1
+                s_idx += 1
+                body_parts: list[str] = []
+                has_end = False
+                while s_idx < n_segs and segments[s_idx][0] in ("thinking_md", "thinking_end"):
+                    sk, sp = segments[s_idx]
+                    s_idx += 1
+                    if sk == "thinking_md":
+                        body_parts.append(sp)
+                    elif sk == "thinking_end":
+                        has_end = True
+                        break
+                think_body = "".join(body_parts)
+                collapsed = self._is_thinking_block_collapsed(cur_session, b_idx)
+                tog_tag = f"md_think_tog_{b_idx}"
+                t.tag_bind(
+                    tog_tag,
+                    "<ButtonRelease-1>",
+                    lambda _e, idx=b_idx: None if t.tag_ranges("sel") else self._toggle_thinking_block_override(idx),
+                )
+                t.tag_bind(tog_tag, "<Enter>", lambda _e: t.configure(cursor="hand2"))
+                t.tag_bind(tog_tag, "<Leave>", lambda _e: t.configure(cursor=""))
+                if collapsed:
+                    word_cnt = len(think_body.split())
+                    if not has_end:
+                        hdr_txt = f"▸  \uf0eb  Thinking… ({word_cnt} words, streaming — click to expand)\n"
+                    elif word_cnt > 0:
+                        unit = "word" if word_cnt == 1 else "words"
+                        hdr_txt = f"▸  \uf0eb  Thinking ({word_cnt} {unit} — click to expand)\n"
+                    else:
+                        hdr_txt = "▸  \uf0eb  Thinking (click to expand)\n"
+                    t.insert("end", hdr_txt, ("md_think_hdr", tog_tag))
+                    if has_end:
+                        t.insert("end", "\n", ("md_body",))
+                else:
+                    hdr_txt = "▾  \uf0eb  Thinking…\n" if not has_end else "▾  \uf0eb  Thinking  (click to collapse)\n"
+                    t.insert("end", hdr_txt, ("md_think_hdr", tog_tag))
+                    if think_body:
+                        self._render_md_ast(think_body, thinking=True)
+                    if has_end:
+                        t.insert("end", "\n", ("md_body",))
             elif kind == "thinking_md":
                 self._render_md_ast(payload, thinking=True)
+                s_idx += 1
             elif kind == "thinking_end":
                 t.insert("end", "\n", ("md_body",))
+                s_idx += 1
             elif kind == "error":
                 t.insert("end", payload + "\n", ("md_error",))
+                s_idx += 1
             elif kind == "compressed":
                 t.insert("end", payload.replace("[compressed]", "\uf187", 1).strip() + "\n", ("md_compressed",))
+                s_idx += 1
             elif kind == "stopped":
                 t.insert("end", payload.replace("[stopped]", "■", 1).strip() + "\n", ("md_stopped",))
+                s_idx += 1
             elif kind == "md":
                 self._render_md_ast(payload, thinking=False)
+                s_idx += 1
+            else:
+                s_idx += 1
 
         t.tag_raise("sel")
         if at_bottom:
@@ -7909,6 +8024,7 @@ class OllamaGUI(Window):
                             migrated_any = True
                     self._legacy_model_settings = None if migrated_any else dict(legacy_settings)
                 self.auto_compress_var.set(bool(data.get("auto_compress", True)))
+                self.collapse_thinking_var.set(bool(data.get("collapse_thinking", False)))
             except Exception:
                 self._default_api_base = DEFAULT_API_BASE
                 self.api_base = DEFAULT_API_BASE
@@ -8237,6 +8353,7 @@ class OllamaGUI(Window):
                         "temp_override": self._temp_override,
                         "repeat_penalty_override": self._repeat_penalty_override,
                         "auto_compress": self.auto_compress_var.get(),
+                        "collapse_thinking": self.collapse_thinking_var.get(),
                         "thinking_enabled": self.thinking_var.get(),
                     }
                     tmp_path = CONFIG_PATH.with_name(f".ollama_gui.json.tmp.{_MY_PID}")
@@ -9329,7 +9446,7 @@ class OllamaGUI(Window):
         self._apply_active_session_tag(self.session_var.get())
         for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo, self.session_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
-        for cb in (self.formatted_cb, self.thinking_cb, self.comfy_cb, self.search_cb, self.images_cb):
+        for cb in (self.formatted_cb, self.collapse_thinking_cb, self.thinking_cb, self.comfy_cb, self.search_cb, self.images_cb):
             cb.configure(style=self._toggle_style)
         self.api_entry.configure(font=self._fonts["ui"])
         self._update_ctx_display()
@@ -10352,6 +10469,7 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + W", "Toggle Online mode (saved per session)"),
                     ("Ctrl + Shift + I", "Toggle Inline Images (requires Online)"),
                     ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
+                    ("Ctrl + Shift + H", "Toggle Collapse Thinking blocks"),
                 ],
             ),
         ]
