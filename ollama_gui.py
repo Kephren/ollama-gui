@@ -3421,6 +3421,176 @@ def _flatten_inline_tokens(children: list[object] | None) -> list[tuple[str, dic
     return spans
 
 
+def _parse_transcript_turns(raw_text: str) -> list[dict[str, object]]:
+    """Parse a session transcript into chronological turn records matching _split_transcript_segments.
+
+    Each turn starts at a top-level `[model: ...]` line (outside fences and `[thinking]`)
+    and spans until the next `[model: ...]` line (or end of transcript).
+    """
+    content = raw_text.lstrip("\n")
+    if not content:
+        return []
+    lines = content.splitlines()
+    n = len(lines)
+    in_thinking = False
+    fence_char = ""
+    fence_len = 0
+    turn_starts: list[tuple[int, str]] = []
+
+    def _update_fence(raw_line: str) -> None:
+        nonlocal fence_char, fence_len
+        s = re.sub(r"^\s*(?:>\s?)*", "", raw_line)
+        fm = re.match(r"^\s{0,3}(`{3,}|~{3,})", s)
+        if not fm:
+            return
+        run = fm.group(1)
+        ch = run[0]
+        if not fence_char:
+            rest = s[fm.end() :]
+            if ch == "`" and "`" in rest:
+                return
+            fence_char = ch
+            fence_len = len(run)
+        elif ch == fence_char and len(run) >= fence_len and not s[fm.end() :].strip():
+            fence_char = ""
+            fence_len = 0
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not fence_char:
+            if stripped == "[thinking]":
+                in_thinking = True
+                continue
+            if stripped == "[/thinking]":
+                in_thinking = False
+                continue
+            if not in_thinking and stripped.startswith("[model:") and stripped.endswith("]"):
+                turn_starts.append((i, stripped))
+                continue
+        _update_fence(line)
+
+    if not turn_starts:
+        return []
+
+    file_uri_re = re.compile(r"file://[^\s)\]>\"']+")
+    turns: list[dict[str, object]] = []
+    for idx, (start_ln, hdr) in enumerate(turn_starts):
+        end_ln = turn_starts[idx + 1][0] if (idx + 1) < len(turn_starts) else n
+        # Trim trailing blank lines inside turn body for clean snippet/matching while keeping end_ln exact
+        j = start_ln + 1
+        prompt_lines: list[str] = []
+        while j < end_ln and not lines[j].strip():
+            j += 1
+        while j < end_ln and lines[j].lstrip().startswith(">"):
+            prompt_lines.append(re.sub(r"^\s*>\s?", "", lines[j]))
+            j += 1
+        prompt_txt = "\n".join(prompt_lines).strip()
+        body_txt = "\n".join(lines[start_ln:end_ln])
+        seen_uris: list[str] = []
+        for m in file_uri_re.finditer(body_txt):
+            u = m.group(0).rstrip(".,;:")
+            if u not in seen_uris:
+                seen_uris.append(u)
+        turns.append(
+            {
+                "index": idx,
+                "start_line": start_ln,
+                "end_line": end_ln,
+                "model_hdr": hdr,
+                "is_comfy_direct": hdr.lower().startswith("[model: comfyui"),
+                "prompt": prompt_txt,
+                "body": body_txt,
+                "file_uris": seen_uris,
+            }
+        )
+    return turns
+
+
+def _remove_transcript_turn(raw_text: str, turn_idx: int) -> str | None:
+    """Remove turn `turn_idx` from a session transcript cleanly without leaving excess blank lines."""
+    content = raw_text.lstrip("\n")
+    turns = _parse_transcript_turns(content)
+    if not (0 <= turn_idx < len(turns)):
+        return None
+    t = turns[turn_idx]
+    lines = content.splitlines()
+    s_ln = int(t["start_line"])
+    e_ln = int(t["end_line"])
+    before = lines[:s_ln]
+    after = lines[e_ln:]
+    while before and not before[-1].strip():
+        before.pop()
+    while after and not after[0].strip():
+        after.pop(0)
+    if before and after:
+        merged = before + ["", ""] + after
+    else:
+        merged = before or after
+    return "\n".join(merged).strip("\n")
+
+
+def _user_msg_matches_turn_prompt(msg_content: str, turn_prompt: str) -> bool:
+    mc = msg_content.strip()
+    tp = turn_prompt.strip()
+    if not mc or not tp:
+        return False
+    if mc == tp:
+        return True
+    # Direct Web Search wraps snippets + "User request:\n<prompt>"
+    marker = "User request:\n"
+    if marker in mc and mc.rsplit(marker, 1)[-1].strip() == tp:
+        return True
+    return False
+
+
+def _find_session_message_span_for_turn(
+    msgs: list[dict[str, str]],
+    turns: list[dict[str, object]],
+    turn_idx: int,
+) -> tuple[int, int] | None:
+    """Locate the (start_idx, end_idx_exclusive) slice in `session_messages` for `turns[turn_idx]`.
+
+    Handles duplicate prompts and already-compressed older turns by counting matching
+    non-ComfyUI turns after `turn_idx` and indexing from the newest end of `msgs`.
+    """
+    if not msgs or not (0 <= turn_idx < len(turns)):
+        return None
+    target = turns[turn_idx]
+    if target.get("is_comfy_direct"):
+        return None
+    prompt_txt = str(target.get("prompt") or "").strip()
+    if not prompt_txt:
+        return None
+
+    # Count how many later non-ComfyUI turns share the exact same prompt text
+    later_same = 0
+    for later in turns[turn_idx + 1 :]:
+        if later.get("is_comfy_direct"):
+            continue
+        if str(later.get("prompt") or "").strip() == prompt_txt:
+            later_same += 1
+
+    # Collect all matching user (+ following assistant) spans in msgs
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(msgs)
+    while i < n:
+        m = msgs[i]
+        if m.get("role") == "user" and _user_msg_matches_turn_prompt(str(m.get("content") or ""), prompt_txt):
+            end_i = i + 1
+            if end_i < n and msgs[end_i].get("role") == "assistant":
+                end_i += 1
+            spans.append((i, end_i))
+            i = end_i
+        else:
+            i += 1
+
+    if later_same >= len(spans):
+        # This turn was already rolled into an older compressed summary (or never saved to context)
+        return None
+    return spans[len(spans) - 1 - later_same]
+
+
 def _split_transcript_segments(content: str) -> list[tuple[str, str]]:
     """Split a session transcript into UI control markers and CommonMark/thinking chunks.
 
@@ -4259,6 +4429,13 @@ class OllamaGUI(Window):
         t.tag_configure(
             "md_model_hdr",
             font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1), "bold"),
+            foreground=muted,
+            spacing1=4 if brief else 8,
+            spacing3=1 if brief else 2,
+        )
+        t.tag_configure(
+            "md_turn_action",
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 1)),
             foreground=muted,
             spacing1=4 if brief else 8,
             spacing3=1 if brief else 2,
@@ -8003,6 +8180,268 @@ class OllamaGUI(Window):
             return not base
         return base
 
+    def _open_delete_turn_dialog(self, turn_idx: int, *, edit_after: bool = False) -> None:
+        """Open a themed confirmation modal to delete an individual turn (and optionally load its prompt to edit)."""
+        if self._busy:
+            self.status_var.set("Wait for current generation to finish before deleting a turn")
+            return
+        sess = self.session_var.get()
+        if not sess or sess not in self.sessions:
+            return
+        raw_tr = self.sessions.get(sess, "")
+        turns = _parse_transcript_turns(raw_tr)
+        if not (0 <= turn_idx < len(turns)):
+            return
+        turn = turns[turn_idx]
+        msgs = self.session_messages.get(sess, [])
+        msg_span = _find_session_message_span_for_turn(msgs, turns, turn_idx)
+        is_comfy = bool(turn.get("is_comfy_direct"))
+        prompt_txt = str(turn.get("prompt") or "").strip()
+
+        # Collect validated local ComfyUI image files belonging to this turn
+        safe_files: list[tuple[str, Path]] = []
+        seen_paths: set[Path] = set()
+        for uri in turn.get("file_uris") or []:  # type: ignore[union-attr]
+            p = self._is_safe_local_image_uri(str(uri))
+            if p is not None and p.is_file() and p not in seen_paths:
+                seen_paths.add(p)
+                safe_files.append((str(uri), p))
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        danger = self._computed_colors["danger"]
+        border = self._computed_colors["border_subtle"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+
+        win = tk.Toplevel(self)
+        win.title("Edit & Replace Turn" if edit_after else "Delete Turn")
+        win.configure(bg=bg)
+        win.resizable(False, False)
+        win.transient(self)
+
+        outer = tk.Frame(win, bg=bg)
+        outer.pack(fill="both", expand=True, padx=18, pady=16)
+
+        hdr = tk.Frame(outer, bg=bg)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text="\uf040" if edit_after else "\uf1f8",
+            bg=bg,
+            fg=accent if edit_after else danger,
+            font=("monospace", ui_sz + 3, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        tk.Label(
+            hdr,
+            text="Delete turn & edit prompt?" if edit_after else "Delete this turn?",
+            bg=bg,
+            fg=text,
+            font=("sans-serif", ui_sz + 1, "bold"),
+        ).pack(side="left")
+
+        preview_flat = " ".join(prompt_txt.split()) if prompt_txt else "(empty prompt)"
+        if len(preview_flat) > 120:
+            preview_flat = preview_flat[:117].rstrip() + "…"
+        card = tk.Frame(outer, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
+        card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            card,
+            text=str(turn.get("model_hdr") or ""),
+            bg=panel,
+            fg=muted,
+            font=("monospace", small_sz, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=10, pady=(8, 2))
+        tk.Label(
+            card,
+            text=f'"{preview_flat}"',
+            bg=panel,
+            fg=text,
+            font=("sans-serif", small_sz),
+            anchor="w",
+            justify="left",
+            wraplength=440,
+        ).pack(fill="x", padx=10, pady=(0, 8))
+
+        if msg_span is not None:
+            removed_chars = sum(len(str(m.get("content") or "")) for m in msgs[msg_span[0] : msg_span[1]])
+            est_tok = max(1, removed_chars // 4)
+            ctx_note = f"Removes from Results + active LLM context (~{est_tok:,} tok)"
+            ctx_col = accent
+        elif is_comfy:
+            ctx_note = "Removes Direct ComfyUI turn from Results (not in LLM context)"
+            ctx_col = muted
+        else:
+            ctx_note = "Removes from Results only (older turn already compressed or not in active context)"
+            ctx_col = muted
+        tk.Label(
+            outer,
+            text=ctx_note,
+            bg=bg,
+            fg=ctx_col,
+            font=("sans-serif", small_sz),
+            anchor="w",
+            justify="left",
+            wraplength=460,
+        ).pack(fill="x", pady=(0, 8))
+
+        if edit_after:
+            tk.Label(
+                outer,
+                text="The prompt text will be loaded back into the Prompt box so you can fix and resend it.",
+                bg=bg,
+                fg=muted,
+                font=("sans-serif", small_sz),
+                anchor="w",
+                justify="left",
+                wraplength=460,
+            ).pack(fill="x", pady=(0, 8))
+
+        del_files_var = tk.BooleanVar(value=True)
+        if safe_files:
+            f_cnt = len(safe_files)
+            f_lbl = f"Also delete {f_cnt} saved ComfyUI {'file' if f_cnt == 1 else 'files'} from disk"
+            cb = ttk.Checkbutton(outer, text=f_lbl, variable=del_files_var, cursor="hand2")
+            cb.pack(anchor="w", pady=(2, 2))
+            names_preview = ", ".join(p.name for _u, p in safe_files[:3])
+            if f_cnt > 3:
+                names_preview += f" (+{f_cnt - 3} more)"
+            tk.Label(
+                outer,
+                text=names_preview,
+                bg=bg,
+                fg=muted,
+                font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+                anchor="w",
+                wraplength=450,
+            ).pack(fill="x", padx=(22, 0), pady=(0, 8))
+
+        btn_row = tk.Frame(outer, bg=bg)
+        btn_row.pack(fill="x", pady=(6, 0))
+
+        def _confirm() -> None:
+            should_del_files = bool(del_files_var.get()) if safe_files else False
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._execute_delete_turn(
+                sess,
+                turn_idx,
+                edit_after=edit_after,
+                delete_files=should_del_files,
+                safe_files=safe_files,
+            )
+
+        ttk.Button(btn_row, text="Cancel", command=win.destroy, style="TButton").pack(side="right", padx=(8, 0))
+        ttk.Button(
+            btn_row,
+            text="\uf040  Delete & Edit" if edit_after else "\uf1f8  Delete Turn",
+            command=_confirm,
+            style="Accent.TButton" if edit_after else "DangerOutline.TButton",
+        ).pack(side="right")
+
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.bind("<Return>", lambda _e: _confirm())
+        win.bind("<KP_Enter>", lambda _e: _confirm())
+        self._center_dialog(win)
+        win.grab_set()
+        win.focus_force()
+
+    def _execute_delete_turn(
+        self,
+        session_name: str,
+        turn_idx: int,
+        *,
+        edit_after: bool = False,
+        delete_files: bool = False,
+        safe_files: list[tuple[str, Path]] | None = None,
+    ) -> None:
+        if session_name not in self.sessions:
+            return
+        raw_tr = self.sessions.get(session_name, "")
+        turns = _parse_transcript_turns(raw_tr)
+        if not (0 <= turn_idx < len(turns)):
+            return
+        turn = turns[turn_idx]
+        prompt_txt = str(turn.get("prompt") or "").strip()
+
+        new_tr = _remove_transcript_turn(raw_tr, turn_idx)
+        if new_tr is None:
+            return
+        self.sessions[session_name] = new_tr
+
+        # Sync active LLM context (uncompressed turns)
+        msgs = self.session_messages.get(session_name, [])
+        msg_span = _find_session_message_span_for_turn(msgs, turns, turn_idx)
+        removed_from_ctx = False
+        if msg_span is not None:
+            removed_chars = sum(len(str(m.get("content") or "")) for m in msgs[msg_span[0] : msg_span[1]])
+            del msgs[msg_span[0] : msg_span[1]]
+            removed_from_ctx = True
+            if not msgs:
+                self.session_ctx_used[session_name] = 0
+            else:
+                est_tok = max(1, removed_chars // 4)
+                cur_ctx = int(self.session_ctx_used.get(session_name, 0))
+                self.session_ctx_used[session_name] = max(0, cur_ctx - est_tok)
+
+        # Remove matching prompt from active session's prompt history (latest matching occurrence)
+        if prompt_txt:
+            phist = self._get_session_prompt_history(session_name)
+            for idx_h in range(len(phist) - 1, -1, -1):
+                if phist[idx_h].strip() == prompt_txt:
+                    phist.pop(idx_h)
+                    break
+
+        # Delete validated ComfyUI output files if user kept checkbox checked
+        deleted_files_count = 0
+        if delete_files and safe_files:
+            for uri, path in safe_files:
+                try:
+                    # Double-check safety before unlinking
+                    if self._is_safe_local_image_uri(uri) == path and path.is_file():
+                        path.unlink(missing_ok=True)
+                        deleted_files_count += 1
+                except OSError:
+                    pass
+                self._image_photo_cache.pop(uri, None)
+                self._image_failed.discard(uri)
+                try:
+                    self._image_disk_cache_path(uri, is_local_comfy=True).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        self._thinking_block_overrides.pop(session_name, None)
+        self._brief_callout_overrides.pop(session_name, None)
+        self._session_vocab_cache = None
+        self._dirty_sessions.add(session_name)
+        self._save_config()
+
+        if session_name == self.session_var.get():
+            self._render_markdown(new_tr, scroll_to_end=False)
+            self._update_ctx_display()
+            if edit_after and prompt_txt:
+                self._set_prompt_content(prompt_txt)
+                if self.vim_mode_var.get():
+                    self._set_vim_mode("insert", announce=False)
+                self.prompt_text.focus_set()
+
+        parts: list[str] = ["Turn deleted & loaded into Prompt" if edit_after else "Turn deleted"]
+        if removed_from_ctx:
+            parts.append("removed from LLM context")
+        elif turn.get("is_comfy_direct"):
+            parts.append("Direct ComfyUI")
+        else:
+            parts.append("view only — older turn compressed")
+        if deleted_files_count:
+            parts.append(f"{deleted_files_count} ComfyUI {'file' if deleted_files_count == 1 else 'files'} removed")
+        self.status_var.set(" • ".join(parts) + " — saved")
+
     def _toggle_thinking_block_override(self, block_idx: int) -> None:
         session = self.session_var.get()
         if not session:
@@ -11463,9 +11902,9 @@ class OllamaGUI(Window):
         saved_index = t.index("@0,0")
 
         t.configure(state="normal")
-        # Clean up dynamic link, image, action, callout & thinking-toggle tags from prior render
+        # Clean up dynamic link, image, action, callout, turn & thinking-toggle tags from prior render
         for tag in t.tag_names():
-            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_", "md_callout_tog_")):
+            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_", "md_callout_tog_", "md_turn_")):
                 t.tag_delete(tag)
         self._link_counter = 0
         self._callout_block_counter = 0
@@ -11494,14 +11933,61 @@ class OllamaGUI(Window):
         cur_session = self.session_var.get()
         brief_mode = bool(self.collapse_thinking_var.get())
         think_block_idx = 0
+        turn_idx = 0
         s_idx = 0
         n_segs = len(segments)
+        accent_col = self._theme["accent"]
+        danger_col = self._computed_colors["danger"]
+        muted_col = self._theme["muted"]
         while s_idx < n_segs:
             kind, payload = segments[s_idx]
             if kind == "model_hdr":
+                cur_turn = turn_idx
+                turn_idx += 1
                 if s_idx > 0 and not brief_mode:
                     t.insert("end", "\n", ("md_body",))
-                t.insert("end", payload + "\n", ("md_model_hdr",))
+                t.insert("end", payload, ("md_model_hdr",))
+                t.insert("end", "   ", ("md_turn_action",))
+                e_tag = f"md_turn_edit_{cur_turn}"
+                t.tag_bind(
+                    e_tag,
+                    "<ButtonRelease-1>",
+                    lambda _e, idx=cur_turn: None
+                    if t.tag_ranges("sel")
+                    else self._open_delete_turn_dialog(idx, edit_after=True),
+                )
+                t.tag_bind(
+                    e_tag,
+                    "<Enter>",
+                    lambda _e, tg=e_tag, c=accent_col: (t.configure(cursor="hand2"), t.tag_configure(tg, foreground=c)),
+                )
+                t.tag_bind(
+                    e_tag,
+                    "<Leave>",
+                    lambda _e, tg=e_tag, c=muted_col: (t.configure(cursor=""), t.tag_configure(tg, foreground=c)),
+                )
+                t.insert("end", " \uf040 ", ("md_turn_action", e_tag))
+                t.insert("end", " ", ("md_turn_action",))
+                d_tag = f"md_turn_del_{cur_turn}"
+                t.tag_bind(
+                    d_tag,
+                    "<ButtonRelease-1>",
+                    lambda _e, idx=cur_turn: None
+                    if t.tag_ranges("sel")
+                    else self._open_delete_turn_dialog(idx, edit_after=False),
+                )
+                t.tag_bind(
+                    d_tag,
+                    "<Enter>",
+                    lambda _e, tg=d_tag, c=danger_col: (t.configure(cursor="hand2"), t.tag_configure(tg, foreground=c)),
+                )
+                t.tag_bind(
+                    d_tag,
+                    "<Leave>",
+                    lambda _e, tg=d_tag, c=muted_col: (t.configure(cursor=""), t.tag_configure(tg, foreground=c)),
+                )
+                t.insert("end", " \uf1f8 ", ("md_turn_action", d_tag))
+                t.insert("end", "\n", ("md_model_hdr",))
                 s_idx += 1
             elif kind == "user_prompt":
                 t.insert("end", payload + "\n", ("md_user_prompt",))
