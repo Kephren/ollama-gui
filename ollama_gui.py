@@ -4707,10 +4707,14 @@ class OllamaGUI(Window):
             self._slash_listbox = lb
 
         lb = self._slash_listbox
+        lb.configure(font=("monospace", small_sz))
         lb.delete(0, "end")
         max_cmd_w = max((len(c) for c, _d, _a in items), default=8)
+        formatted_lines: list[str] = []
         for cmd, desc, _needs_arg in items:
-            lb.insert("end", f" {cmd:<{max_cmd_w}}  —  {desc}")
+            line_txt = f" {cmd:<{max_cmd_w}}  —  {desc} "
+            formatted_lines.append(line_txt)
+            lb.insert("end", line_txt)
         lb.configure(height=min(9, len(items)))
         lb.selection_clear(0, "end")
         lb.selection_set(0)
@@ -4719,8 +4723,17 @@ class OllamaGUI(Window):
         try:
             px = self.prompt_text.winfo_x()
             py = self.prompt_text.winfo_y()
-            pw = max(360, min(self.prompt_text.winfo_width(), 780))
-            line_h = max(20, int(small_sz * 2.1))
+            try:
+                mono_fnt = tkfont.Font(root=self, family="monospace", size=small_sz)
+                max_line_px = max((mono_fnt.measure(s) for s in formatted_lines), default=360) + 24
+                line_h = max(20, int(mono_fnt.metrics("linespace")) + 4)
+            except Exception:
+                max_chars = max((len(s) for s in formatted_lines), default=48)
+                max_line_px = int(max_chars * max(8, small_sz * 1.15)) + 24
+                line_h = max(20, int(small_sz * 2.4))
+            host_w = self.body_host.winfo_width()
+            avail_w = max(260, host_w - px - 4) if host_w > 1 else max(420, self.prompt_text.winfo_width())
+            pw = min(avail_w, max(420, max_line_px))
             ph = min(9, len(items)) * line_h + 10
             pop_y = max(4, py - 4)
             self._slash_popup.place(x=px, y=pop_y, width=pw, height=ph, anchor="sw")
