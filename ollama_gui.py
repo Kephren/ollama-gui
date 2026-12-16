@@ -5714,7 +5714,7 @@ class OllamaGUI(Window):
             min_popup_width=240,
         )
         self.ws_doc_combo.pack(side="left", fill="x", expand=True, padx=(4, 6), pady=2)
-        self._attach_tooltip(self.ws_doc_combo, "Switch Workspace document shown in this column")
+        self._attach_tooltip(self.ws_doc_combo, "Switch Workspace document (Alt+F • cycle: Alt+[/] or Alt+PgUp/PgDn)")
 
         self.ws_doc_close_btn = ttk.Button(
             self.ws_doc_header,
@@ -5744,7 +5744,7 @@ class OllamaGUI(Window):
             width=2,
         )
         self.ws_doc_edit_btn.pack(side="right", padx=(2, 2), pady=2)
-        self._attach_tooltip(self.ws_doc_edit_btn, "Pull this document into Prompt editor (Vim / Spellcheck + live preview)")
+        self._attach_tooltip(self.ws_doc_edit_btn, "Pull this document into Prompt editor (Alt+Shift+E — Vim / Spellcheck + live preview)")
 
         self.ws_doc_diff_btn = ttk.Button(
             self.ws_doc_header,
@@ -6591,6 +6591,10 @@ class OllamaGUI(Window):
         self._bind_main("<Alt-g>", self._open_comfy_dialog)
         self._bind_main("<Alt-w>", self._open_workspace_dialog)
         self._bind_main("<Alt-d>", self._toggle_ws_doc_pane)
+        self._bind_main("<Alt-f>", self._open_ws_doc_picker, no_shift=True)
+        self._bind_main(("<Alt-bracketleft>", "<Alt-Prior>"), lambda: self._cycle_ws_doc(-1), no_shift=True)
+        self._bind_main(("<Alt-bracketright>", "<Alt-Next>"), lambda: self._cycle_ws_doc(1), no_shift=True)
+        self._bind_main(("<Alt-Shift-E>", "<Alt-Shift-e>"), self._edit_active_ws_doc_in_prompt)
         self._bind_main(("<Alt-e>", "<Alt-E>"), self._on_edit_last_turn_shortcut, no_shift=True)
 
         # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
@@ -10771,6 +10775,43 @@ class OllamaGUI(Window):
         cur = bool(self._session_workspace_config().get("pane_open", False))
         self._set_ws_doc_pane_open(not cur, save=True)
         self.status_var.set(f"\uf15c  Workspace document pane {'opened' if not cur else 'hidden'} — saved")
+        return "break"
+
+    def _open_ws_doc_picker(self) -> str:
+        """Open the Workspace Document dropdown switcher (Alt+F), opening the Document column if hidden."""
+        root = self._active_workspace_root()
+        if root is None:
+            self._open_workspace_dialog()
+            return "break"
+        files = _list_workspace_files(root)
+        if not files:
+            self.status_var.set("Workspace has no documents yet — use /new <file.md> or Alt+W")
+            return "break"
+        if not self._is_ws_doc_pane_visible():
+            self._set_ws_doc_pane_open(True, save=True)
+        else:
+            self._refresh_ws_doc_controls()
+        self.after_idle(lambda: self._focus_dropdown(self.ws_doc_combo, open_list=True))
+        return "break"
+
+    def _cycle_ws_doc(self, delta: int) -> str:
+        """Cycle to previous/next document in the active session's Workspace (Alt+[/] or Alt+PgUp/PgDn)."""
+        root = self._active_workspace_root()
+        if root is None:
+            self.status_var.set("Attach a Workspace folder first (Alt+W)")
+            return "break"
+        files = _list_workspace_files(root)
+        if not files:
+            self.status_var.set("Workspace has no documents yet")
+            return "break"
+        rels = [str(f["rel"]) for f in files]
+        cur = self.ws_doc_var.get().strip()
+        if cur in rels:
+            nxt = rels[(rels.index(cur) + delta) % len(rels)]
+        else:
+            nxt = rels[0] if delta >= 0 else rels[-1]
+        self._show_ws_doc(nxt, open_pane=True, show_diff=False, save=True, scroll_top=True)
+        self.status_var.set(f"\uf15c  Workspace doc: {nxt} ({rels.index(nxt) + 1}/{len(rels)})")
         return "break"
 
     def _on_ws_doc_selected(self, chosen: str) -> None:
@@ -19598,6 +19639,9 @@ class OllamaGUI(Window):
                     ("Alt + G", "Open ComfyUI settings modal"),
                     ("Alt + W", "Open Session Workspace modal & file browser"),
                     ("Alt + D", "Toggle Workspace Document column next to Results"),
+                    ("Alt + F", "Open Workspace file switcher dropdown"),
+                    ("Alt + [ / ]  (Alt+PgUp/Dn)", "Previous / next file in Workspace"),
+                    ("Alt + Shift + E", "Pull active Workspace file into Prompt editor"),
                     ("Alt + E", "Edit last entry in place (Esc cancels)"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],

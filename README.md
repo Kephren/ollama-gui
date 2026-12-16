@@ -254,6 +254,9 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Alt+G` | Open ComfyUI settings modal (``) |
 | `Alt+W` | Open Session **W**orkspace modal & file browser (``) |
 | `Alt+D` | Toggle Workspace **D**ocument column side-by-side next to Results (``) |
+| `Alt+F` | Open Workspace **F**ile switcher dropdown (opens Document column if hidden) |
+| `Alt+[` / `Alt+]` (`Alt+PgUp`/`PgDn`) | Cycle to previous / next file in the active session's Workspace |
+| `Alt+Shift+E` | Pull the active Workspace file into Prompt editor (Vim / Spellcheck + live preview) |
 | `Alt+E` | **E**dit last entry in place (`Ctrl+Enter` updates, `Esc` cancels) |
 | `Alt+Up` / `Alt+Down` | Move selected session up / down (when Sessions sidebar is focused) |
 
