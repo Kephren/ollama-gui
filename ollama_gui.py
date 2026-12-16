@@ -1051,7 +1051,15 @@ def _sanitize_workspace_config(raw: object) -> dict[str, object]:
     if mode not in ("confirm", "yolo"):
         mode = "confirm"
     enabled = bool(d.get("enabled", bool(raw_dir))) if raw_dir else False
-    return {"dir": raw_dir, "mode": mode, "enabled": enabled}
+    pane_open = bool(d.get("pane_open", False)) if enabled else False
+    active_doc = str(d.get("active_doc") or "").strip() if enabled else ""
+    return {
+        "dir": raw_dir,
+        "mode": mode,
+        "enabled": enabled,
+        "pane_open": pane_open,
+        "active_doc": active_doc,
+    }
 
 
 def _workspace_file_uri(canonical_path: Path) -> str:
@@ -4376,6 +4384,11 @@ class OllamaGUI(Window):
         self._editing_workspace_file: dict[str, object] | None = None
         self._workspace_win: tk.Toplevel | None = None
         self._pending_ws_approval: dict[str, object] | None = None
+        self._md_target: tk.Text | None = None
+        self._doc_pane_ratio: float = 0.48
+        self._ws_doc_show_diff: bool = False
+        self._ws_doc_last_diffs: dict[str, dict[str, object]] = {}
+        self._ws_doc_preview_after_id: str | None = None
         self._comfy_default_url: str = DEFAULT_COMFY_URL
         self._comfy_output_dir: str = str(COMFY_OUTPUT_DIR)
         self._comfy_thumb_px: int = DEFAULT_COMFY_THUMB_PX
@@ -4934,8 +4947,13 @@ class OllamaGUI(Window):
             "user_bg": _blend_hex(panel, accent, 0.12),
         }
 
-    def _configure_markdown_tags(self) -> None:
-        t = self.output_text
+    def _configure_markdown_tags(self, target_text: tk.Text | None = None) -> None:
+        if target_text is None:
+            self._configure_markdown_tags(self.output_text)
+            if hasattr(self, "ws_doc_text"):
+                self._configure_markdown_tags(self.ws_doc_text)
+            return
+        t = target_text
         ui_sz = self._font_size
         mono_sz = max(MIN_FONT_SIZE, self._font_size - 1)
         think_sz = max(MIN_FONT_SIZE, self._font_size - 1)
@@ -5220,6 +5238,14 @@ class OllamaGUI(Window):
             background=warn_col,
             foreground=self._computed_colors["dark_fg"],
         )
+        # Diff tags for inline Workspace Approval / Diff preview
+        succ_col = self._computed_colors["success"]
+        dang_col = self._computed_colors["danger"]
+        t.tag_configure("diff_add", font=("monospace", mono_sz), foreground=succ_col, background=_blend_hex(panel, succ_col, 0.14))
+        t.tag_configure("diff_del", font=("monospace", mono_sz), foreground=dang_col, background=_blend_hex(panel, dang_col, 0.14))
+        t.tag_configure("diff_hunk", font=("monospace", mono_sz, "bold"), foreground=accent, spacing1=4)
+        t.tag_configure("diff_hdr", font=("monospace", mono_sz, "bold"), foreground=muted)
+        t.tag_configure("diff_ctx", font=("monospace", mono_sz), foreground=text)
         # Keep the selection highlight ABOVE every Markdown tag with crisp dark text on accent highlight.
         t.tag_configure("sel", background=accent, foreground=self._computed_colors["dark_fg"])
         t.tag_raise("search_hit")
@@ -5296,6 +5322,9 @@ class OllamaGUI(Window):
         self._sidebar_width = max(110, int(saved_sidebar)) if isinstance(saved_sidebar, int) else 220
         saved_prompt = self._pane_positions.get("composer_height")
         self._prompt_height = max(72, int(saved_prompt)) if isinstance(saved_prompt, int) else None
+        saved_doc_ratio = self._pane_positions.get("doc_pane_ratio")
+        if isinstance(saved_doc_ratio, (int, float)) and 0.25 <= float(saved_doc_ratio) <= 0.72:
+            self._doc_pane_ratio = float(saved_doc_ratio)
         self._applied_sidebar_w = 0 if self._sidebar_collapsed else self._sidebar_width
         self._applied_prompt_h = self._prompt_height or 0
 
@@ -5433,6 +5462,17 @@ class OllamaGUI(Window):
         )
 
         self.telemetry_frame = ttk.Frame(self.body_host)
+        self.ws_doc_toggle_btn = ttk.Button(
+            self.telemetry_frame,
+            text="\uf15c",
+            command=self._toggle_ws_doc_pane,
+            style="SymbolOutline.TButton",
+            width=2,
+        )
+        self._attach_tooltip(
+            self.ws_doc_toggle_btn,
+            "Toggle Workspace Document column next to Results (Alt+D)",
+        )
         self.find_results_btn = ttk.Button(
             self.telemetry_frame,
             text="\uf002",
@@ -5628,6 +5668,150 @@ class OllamaGUI(Window):
             cursor="hand2",
         )
         self._attach_tooltip(self.scroll_bottom_btn, "Jump to newest message & resume auto-scroll")
+
+        # Second column next to Results: draggable doc_sash + Workspace Document Pane (live Markdown/Raw + inline Diff Approval)
+        self.doc_sash = tk.Frame(
+            self.body_host,
+            width=7,
+            bg=bg,
+            cursor="sb_h_double_arrow",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.doc_sash_line = tk.Frame(
+            self.doc_sash,
+            width=2,
+            bg=sash_color,
+            cursor="sb_h_double_arrow",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.doc_sash_line.place(relx=0.5, rely=0.01, width=2, relheight=0.98, anchor="n")
+        self._bind_sash_events(self.doc_sash, self.doc_sash_line, "doc")
+
+        self.ws_doc_var = tk.StringVar(value="")
+        self.ws_doc_header = tk.Frame(
+            self.body_host,
+            bg=self._computed_colors["code_bg"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+        )
+        self.ws_doc_combo = ThemedDropdown(
+            self.ws_doc_header,
+            textvariable=self.ws_doc_var,
+            readonly=True,
+            width=18,
+            font=self._fonts["ui"],
+            theme=self._theme,
+            computed=self._computed_colors,
+            on_select=self._on_ws_doc_selected,
+            max_visible=14,
+            min_popup_width=240,
+        )
+        self.ws_doc_combo.pack(side="left", fill="x", expand=True, padx=(4, 6), pady=2)
+        self._attach_tooltip(self.ws_doc_combo, "Switch Workspace document shown in this column")
+
+        self.ws_doc_close_btn = ttk.Button(
+            self.ws_doc_header,
+            text="×",
+            command=lambda: self._set_ws_doc_pane_open(False),
+            style="Arrow.TButton",
+            width=2,
+        )
+        self.ws_doc_close_btn.pack(side="right", padx=(2, 4), pady=2)
+        self._attach_tooltip(self.ws_doc_close_btn, "Hide Document column (Alt+D to reopen)")
+
+        self.ws_doc_open_btn = ttk.Button(
+            self.ws_doc_header,
+            text="\uf08e",
+            command=self._open_active_ws_doc_external,
+            style="SymbolOutline.TButton",
+            width=2,
+        )
+        self.ws_doc_open_btn.pack(side="right", padx=(2, 2), pady=2)
+        self._attach_tooltip(self.ws_doc_open_btn, "Open canonical file in your default OS editor")
+
+        self.ws_doc_edit_btn = ttk.Button(
+            self.ws_doc_header,
+            text="\uf040",
+            command=self._edit_active_ws_doc_in_prompt,
+            style="SymbolOutline.TButton",
+            width=2,
+        )
+        self.ws_doc_edit_btn.pack(side="right", padx=(2, 2), pady=2)
+        self._attach_tooltip(self.ws_doc_edit_btn, "Pull this document into Prompt editor (Vim / Spellcheck + live preview)")
+
+        self.ws_doc_diff_btn = ttk.Button(
+            self.ws_doc_header,
+            text="Diff",
+            command=self._toggle_ws_doc_last_diff,
+            style="TButton",
+            width=5,
+        )
+        self._attach_tooltip(self.ws_doc_diff_btn, "Toggle view between latest diff and formatted document")
+
+        # Inline Approval / Diff action bar (shown inside column 2 whenever an AI write needs approval)
+        self.ws_doc_approval_bar = tk.Frame(
+            self.body_host,
+            bg=self._computed_colors["code_bg"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=accent,
+        )
+        ap_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        self.ws_doc_approval_lbl = tk.Label(
+            self.ws_doc_approval_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=accent,
+            font=ap_font,
+            anchor="w",
+            padx=8,
+        )
+        self.ws_doc_approval_lbl.pack(side="left", fill="x", expand=True, pady=3)
+        self.ws_doc_reject_btn = ttk.Button(
+            self.ws_doc_approval_bar,
+            text="\uf00d Reject",
+            command=lambda: self._resolve_inline_ws_approval(False),
+            style="DangerOutline.TButton",
+        )
+        self.ws_doc_reject_btn.pack(side="right", padx=(4, 4), pady=2)
+        self.ws_doc_approve_btn = ttk.Button(
+            self.ws_doc_approval_bar,
+            text="\uf00c Approve & Save",
+            command=lambda: self._resolve_inline_ws_approval(True),
+            style="Accent.TButton",
+        )
+        self.ws_doc_approve_btn.pack(side="right", padx=(4, 0), pady=2)
+
+        self.ws_doc_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
+        self.ws_doc_text = tk.Text(
+            self.body_host,
+            width=1,
+            height=1,
+            wrap="word",
+            state="disabled",
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=self._computed_colors["dark_fg"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
+            padx=8,
+            pady=6,
+            yscrollcommand=self.ws_doc_scroll.set,
+            font=self._fonts["ui"],
+        )
+        self.ws_doc_scroll.configure(command=self.ws_doc_text.yview)
+        self.ws_doc_text.bind("<ButtonPress-1>", lambda _e: self._on_text_press(is_output=False), add="+")
+        self.ws_doc_text.bind(
+            "<ButtonRelease-1>", lambda _e: self._on_text_release(self.ws_doc_text, is_output=False), add="+"
+        )
+
         self._configure_markdown_tags()
 
         # Vertical sash between Response (top) and Prompt (bottom)
@@ -6364,6 +6548,7 @@ class OllamaGUI(Window):
         self._bind_main("<Alt-k>", self._open_skills_dialog)
         self._bind_main("<Alt-g>", self._open_comfy_dialog)
         self._bind_main("<Alt-w>", self._open_workspace_dialog)
+        self._bind_main("<Alt-d>", self._toggle_ws_doc_pane)
         self._bind_main(("<Alt-e>", "<Alt-E>"), self._on_edit_last_turn_shortcut, no_shift=True)
 
         # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
@@ -6592,6 +6777,7 @@ class OllamaGUI(Window):
         self._hist_idx = None
         if self._editing_workspace_file is not None:
             self._refresh_ws_edit_dirty_indicator()
+            self._schedule_ws_doc_live_preview()
         if self.vim_mode_var.get():
             self._update_vim_bar()
             if self._vim_mode != "insert":
@@ -10327,7 +10513,357 @@ class OllamaGUI(Window):
             )
         else:
             self.workspace_btn.configure(text="\uf07b  Workspace", style="TButton")
+        self._refresh_ws_doc_controls()
         self._update_skills_button()
+
+    # ---------------------------
+    # Second Column: Live Workspace Document & Inline Approval/Diff Pane
+    # ---------------------------
+
+    def _is_ws_doc_pane_visible(self) -> bool:
+        if self._pending_ws_approval is not None:
+            return True
+        if self._active_workspace_root() is None:
+            return False
+        return bool(self._session_workspace_config().get("pane_open", False))
+
+    def _update_ws_doc_pane_theme(self) -> None:
+        if not hasattr(self, "ws_doc_header"):
+            return
+        code_bg = self._computed_colors["code_bg"]
+        border = self._computed_colors["border_subtle"]
+        accent = self._theme["accent"]
+        ap_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        self.ws_doc_header.configure(bg=code_bg, highlightbackground=border)
+        if hasattr(self, "ws_doc_approval_bar"):
+            self.ws_doc_approval_bar.configure(bg=code_bg, highlightbackground=accent)
+            self.ws_doc_approval_lbl.configure(bg=code_bg, fg=accent, font=ap_font)
+
+    def _refresh_ws_doc_controls(self) -> None:
+        sess = self.session_var.get()
+        root = self._active_workspace_root(sess)
+        cfg = self._session_workspace_config(sess)
+        if hasattr(self, "ws_doc_toggle_btn"):
+            if root is not None:
+                if not self.ws_doc_toggle_btn.winfo_manager():
+                    self.ws_doc_toggle_btn.pack(side="left", padx=(0, 6), before=self.find_results_btn)
+                is_open = bool(cfg.get("pane_open", False)) or (self._pending_ws_approval is not None)
+                self.ws_doc_toggle_btn.configure(style="AccentOutline.TButton" if is_open else "SymbolOutline.TButton")
+            else:
+                if self.ws_doc_toggle_btn.winfo_manager():
+                    self.ws_doc_toggle_btn.pack_forget()
+
+        if not hasattr(self, "ws_doc_combo"):
+            return
+        if root is None:
+            self.ws_doc_combo.set_values([])
+            self.ws_doc_var.set("")
+            if hasattr(self, "ws_doc_diff_btn") and self.ws_doc_diff_btn.winfo_manager():
+                self.ws_doc_diff_btn.pack_forget()
+            return
+
+        files = _list_workspace_files(root)
+        rels = [str(f["rel"]) for f in files]
+        self.ws_doc_combo.set_values(rels)
+        active_doc = str(cfg.get("active_doc") or "").strip()
+        if active_doc and active_doc not in rels:
+            # Allow newly created file currently in Prompt or pending approval
+            ed = self._editing_workspace_file
+            pend = self._pending_ws_approval
+            if not (
+                (ed is not None and str(ed.get("rel") or "") == active_doc)
+                or (pend is not None and str(pend.get("rel") or "") == active_doc)
+            ):
+                active_doc = rels[0] if rels else ""
+        elif not active_doc and rels:
+            active_doc = rels[0]
+            if sess in self.session_workspaces:
+                self.session_workspaces[sess]["active_doc"] = active_doc
+        self.ws_doc_var.set(active_doc if active_doc else "(no documents)")
+
+        # Show "Diff" toggle pill if this document has a recent recorded edit diff
+        has_last_diff = bool(active_doc and f"{sess}::{active_doc}" in self._ws_doc_last_diffs and self._pending_ws_approval is None)
+        if hasattr(self, "ws_doc_diff_btn"):
+            if has_last_diff:
+                if not self.ws_doc_diff_btn.winfo_manager():
+                    self.ws_doc_diff_btn.pack(side="right", padx=(2, 2), pady=2, before=self.ws_doc_edit_btn)
+                self.ws_doc_diff_btn.configure(
+                    text="Doc" if self._ws_doc_show_diff else "Diff",
+                    style="AccentOutline.TButton" if self._ws_doc_show_diff else "TButton",
+                )
+            elif self.ws_doc_diff_btn.winfo_manager():
+                self.ws_doc_diff_btn.pack_forget()
+
+    def _set_ws_doc_pane_open(self, open_flag: bool, *, save: bool = True) -> None:
+        sess = self.session_var.get()
+        if not sess:
+            return
+        if self._active_workspace_root(sess) is None:
+            if open_flag:
+                self._open_workspace_dialog()
+            return
+        cfg = self._session_workspace_config(sess)
+        cfg["pane_open"] = bool(open_flag)
+        if open_flag and not cfg.get("active_doc"):
+            root = self._active_workspace_root(sess)
+            if root is not None:
+                files = _list_workspace_files(root)
+                if files:
+                    cfg["active_doc"] = str(files[0]["rel"])
+        self.session_workspaces[sess] = cfg
+        self._dirty_sessions.add(sess)
+        if not open_flag:
+            self._ws_doc_show_diff = False
+        self._refresh_ws_doc_controls()
+        if open_flag:
+            self._render_ws_doc_pane()
+        self._layout_body(force=True)
+        if save:
+            self._schedule_save_config()
+
+    def _toggle_ws_doc_pane(self) -> str:
+        if self._active_workspace_root() is None:
+            self._open_workspace_dialog()
+            return "break"
+        cur = bool(self._session_workspace_config().get("pane_open", False))
+        self._set_ws_doc_pane_open(not cur, save=True)
+        self.status_var.set(f"\uf15c  Workspace document pane {'opened' if not cur else 'hidden'} — saved")
+        return "break"
+
+    def _on_ws_doc_selected(self, chosen: str) -> None:
+        if not chosen or chosen == "(no documents)":
+            return
+        self._show_ws_doc(chosen, open_pane=True, show_diff=False, save=True)
+
+    def _show_ws_doc(
+        self,
+        rel_path: str,
+        *,
+        open_pane: bool = True,
+        show_diff: bool = False,
+        save: bool = True,
+        scroll_top: bool = False,
+    ) -> None:
+        sess = self.session_var.get()
+        if not sess or self._active_workspace_root(sess) is None:
+            return
+        cfg = self._session_workspace_config(sess)
+        cfg["active_doc"] = rel_path.strip()
+        if open_pane:
+            cfg["pane_open"] = True
+        self.session_workspaces[sess] = cfg
+        self._dirty_sessions.add(sess)
+        self._ws_doc_show_diff = bool(show_diff)
+        self._refresh_ws_doc_controls()
+        self._render_ws_doc_pane(scroll_top=scroll_top)
+        self._layout_body(force=True)
+        if save:
+            self._schedule_save_config()
+
+    def _toggle_ws_doc_last_diff(self) -> None:
+        self._ws_doc_show_diff = not self._ws_doc_show_diff
+        self._refresh_ws_doc_controls()
+        self._render_ws_doc_pane(scroll_top=True)
+
+    def _open_active_ws_doc_external(self) -> None:
+        root = self._active_workspace_root()
+        rel = self.ws_doc_var.get().strip()
+        if root is None or not rel or rel == "(no documents)":
+            return
+        target, _r, _err = _resolve_workspace_path(root, rel, must_exist=True)
+        if target is not None:
+            _open_url_in_default_browser(target.as_uri())
+
+    def _edit_active_ws_doc_in_prompt(self) -> None:
+        rel = self.ws_doc_var.get().strip()
+        if not rel or rel == "(no documents)":
+            self._open_workspace_dialog()
+            return
+        self._open_workspace_file_in_prompt(rel, create_if_missing=False)
+
+    def _schedule_ws_doc_live_preview(self) -> None:
+        if self._ws_doc_preview_after_id is not None:
+            try:
+                self.after_cancel(self._ws_doc_preview_after_id)
+            except Exception:
+                pass
+            self._ws_doc_preview_after_id = None
+        if self._editing_workspace_file is None or not self._is_ws_doc_pane_visible():
+            return
+        if self._pending_ws_approval is not None:
+            return
+        self._ws_doc_preview_after_id = self.after(180, self._flush_ws_doc_live_preview)
+
+    def _flush_ws_doc_live_preview(self) -> None:
+        self._ws_doc_preview_after_id = None
+        ed = self._editing_workspace_file
+        if ed is None or not self._is_ws_doc_pane_visible() or self._pending_ws_approval is not None:
+            return
+        rel = str(ed.get("rel") or "")
+        if rel and self.ws_doc_var.get().strip() == rel:
+            self._ws_doc_show_diff = False
+            self._render_ws_doc_pane(override_content=self.prompt_text.get("1.0", "end-1c"))
+
+    def _insert_diff_into_text(self, t: tk.Text, diff_txt: str, new_content: str) -> None:
+        if diff_txt.strip():
+            for ln in diff_txt.splitlines(keepends=True):
+                if ln.startswith(("+++", "---")):
+                    t.insert("end", ln, ("diff_hdr",))
+                elif ln.startswith("@@"):
+                    t.insert("end", ln, ("diff_hunk",))
+                elif ln.startswith("+"):
+                    t.insert("end", ln, ("diff_add",))
+                elif ln.startswith("-"):
+                    t.insert("end", ln, ("diff_del",))
+                else:
+                    t.insert("end", ln, ("diff_ctx",))
+        else:
+            for ln in new_content.splitlines(keepends=True):
+                t.insert("end", f"+ {ln}", ("diff_add",))
+
+    def _render_ws_doc_pane(
+        self,
+        *,
+        override_content: str | None = None,
+        scroll_top: bool = False,
+    ) -> None:
+        """Render the 2nd-column Workspace Document (or inline Approval/Diff) using the same Markdown/Raw mode as Results."""
+        if not hasattr(self, "ws_doc_text"):
+            return
+        t = self.ws_doc_text
+        try:
+            prev_y = 0.0 if scroll_top else float(t.yview()[0])
+        except Exception:
+            prev_y = 0.0
+
+        t.configure(state="normal")
+        for tag in list(t.tag_names()):
+            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_ws_edit_")):
+                try:
+                    t.tag_delete(tag)
+                except Exception:
+                    pass
+        t.delete("1.0", "end")
+
+        pend = self._pending_ws_approval
+        if pend is not None:
+            self._insert_diff_into_text(
+                t,
+                str(pend.get("diff") or ""),
+                str(pend.get("new_content") or ""),
+            )
+            t.configure(state="disabled")
+            t.yview_moveto(0.0)
+            return
+
+        sess = self.session_var.get()
+        root = self._active_workspace_root(sess)
+        rel = self.ws_doc_var.get().strip()
+        if root is None or not rel or rel == "(no documents)":
+            t.insert("end", "No Workspace document selected.\n\nUse Alt+W to attach a folder or create a document, or ask Ollama to create one.", ("md_raw",))
+            t.configure(state="disabled")
+            return
+
+        diff_key = f"{sess}::{rel}"
+        if self._ws_doc_show_diff and diff_key in self._ws_doc_last_diffs:
+            info = self._ws_doc_last_diffs[diff_key]
+            self._insert_diff_into_text(
+                t,
+                str(info.get("diff") or ""),
+                str(info.get("new_content") or ""),
+            )
+            t.configure(state="disabled")
+            t.yview_moveto(0.0)
+            return
+
+        content: str | None = override_content
+        if content is None:
+            ed = self._editing_workspace_file
+            if ed is not None and str(ed.get("rel") or "") == rel and ed.get("session") == sess:
+                content = self.prompt_text.get("1.0", "end-1c")
+            else:
+                target, _r, err = _resolve_workspace_path(root, rel, must_exist=True)
+                if target is None:
+                    t.insert("end", f"Document unavailable: {err}", ("md_error",))
+                    t.configure(state="disabled")
+                    return
+                try:
+                    content = target.read_text(encoding="utf-8", errors="replace")
+                except Exception as exc:
+                    t.insert("end", f"Could not read {rel}: {exc}", ("md_error",))
+                    t.configure(state="disabled")
+                    return
+
+        if not content:
+            t.insert("end", f"(Empty document: {rel})", ("md_raw",))
+            t.configure(state="disabled")
+            return
+
+        if not self.formatted_mode_var.get():
+            t.insert("end", content, ("md_raw",))
+        else:
+            ext = Path(rel).suffix.lower()
+            data_exts = {".json", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".ini", ".conf", ".xml"}
+            if ext in data_exts:
+                lang = ext.lstrip(".")
+                render_src = f"```{lang}\n{content.rstrip()}\n```\n"
+            else:
+                render_src = content
+            self._md_target = t
+            try:
+                self._render_md_ast(render_src, thinking=False)
+            finally:
+                self._md_target = None
+
+        t.configure(state="disabled")
+        try:
+            t.yview_moveto(max(0.0, min(1.0, prev_y)))
+        except Exception:
+            pass
+
+    def _on_workspace_doc_event(self, info: dict[str, object]) -> None:
+        """Handle real-time document read/write events from worker thread in Column 2."""
+        sess = str(info.get("session") or "")
+        if sess and sess != self.session_var.get():
+            return
+        rel = str(info.get("rel") or "").strip()
+        kind = str(info.get("kind") or "")
+        if not rel:
+            return
+        if kind == "updated":
+            diff_txt = str(info.get("diff") or "")
+            new_content = str(info.get("new_content") or "")
+            self._ws_doc_last_diffs[f"{self.session_var.get()}::{rel}"] = {
+                "diff": diff_txt,
+                "new_content": new_content,
+                "added": int(info.get("added") or 0),
+                "removed": int(info.get("removed") or 0),
+            }
+            # If user had this exact file open in Prompt, keep it synced only if unmodified
+            ed = self._editing_workspace_file
+            if ed is not None and str(ed.get("rel") or "") == rel and ed.get("session") == self.session_var.get():
+                cur_p = self.prompt_text.get("1.0", "end-1c")
+                if cur_p == str(ed.get("orig_content", "")):
+                    ed["orig_content"] = new_content
+                    self._set_prompt_content(new_content)
+        self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=(kind == "read"))
+
+    def _resolve_inline_ws_approval(self, approved: bool) -> None:
+        """Resolve an inline Approval / Diff request displayed in Column 2."""
+        req = self._pending_ws_approval
+        if req is None:
+            return
+        self._pending_ws_approval = None
+        req["approved"] = approved
+        ev = req.get("event")
+        if isinstance(ev, threading.Event):
+            ev.set()
+        cb = req.get("on_done")
+        if callable(cb):
+            cb(approved)
+        self._refresh_ws_doc_controls()
+        self._render_ws_doc_pane()
+        self._layout_body(force=True)
 
     def _workspace_tooltip_text(self) -> str:
         cfg = self._session_workspace_config()
@@ -10441,7 +10977,7 @@ class OllamaGUI(Window):
         self.ws_edit_label.configure(text=f"\uf15c  {rel}{tag_new}")
         self.ws_edit_dirty_lbl.configure(text="")
         self._set_busy_ui(False)
-        self._layout_body(force=True)
+        self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=True)
         self.prompt_text.focus_set()
         self.status_var.set(f"\uf040  Editing {rel} in Prompt — Ctrl+Enter or :w to save (Esc / :q to close)")
         return True
@@ -10471,6 +11007,8 @@ class OllamaGUI(Window):
         self.ws_edit_label.configure(text=f"\uf15c  {rel}")
         self._refresh_ws_edit_dirty_indicator()
         self._update_workspace_button()
+        if self._is_ws_doc_pane_visible():
+            self._render_ws_doc_pane()
         self.status_var.set(f"\uf0c7  Saved {rel} ({len(content.splitlines())} lines) — {target}")
         if self.vim_mode_var.get():
             self._vim_msg = f'"{rel}" {len(content.splitlines())}L written'
@@ -10578,9 +11116,21 @@ class OllamaGUI(Window):
                 return
             uri = _workspace_file_uri(target)
             verb = "Updated" if existed else "Created"
+            diff_txt_s, added_s, removed_s = _build_workspace_diff(old_content, new_content, rel)
             note = f"\n\n> [!NOTE]\n> **\uf0c7 {verb}:** [{rel}]({uri}) ({len(new_content.splitlines())} lines)\n"
             self._append_output(note)
             self._update_workspace_button()
+            self._on_workspace_doc_event(
+                {
+                    "session": sess,
+                    "rel": rel,
+                    "kind": "updated",
+                    "diff": diff_txt_s,
+                    "new_content": new_content,
+                    "added": added_s,
+                    "removed": removed_s,
+                }
+            )
             self.status_var.set(f"\uf0c7  {verb} {rel} — {target}")
 
         if mode == "confirm":
@@ -10632,154 +11182,33 @@ class OllamaGUI(Window):
         return bool(req.get("approved", False))
 
     def _open_workspace_approval_dialog(self, req: dict[str, object]) -> None:
-        """Themed Diff & Approval review modal for Workspace writes (default focus on Reject for safety)."""
+        """Display the Approval / Diff review inline inside the 2nd Workspace Document column next to Results."""
         ThemedDropdown.close_any()
         self._hide_tooltip()
 
-        bg = self._theme["bg"]
-        panel = self._theme["panel"]
-        text = self._theme["text"]
-        accent = self._theme["accent"]
-        muted = self._theme["muted"]
-        success = self._computed_colors["success"]
-        danger = self._computed_colors["danger"]
-        border = self._computed_colors["border_subtle"]
-        ui_sz = self._font_size
-        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
-        mono_font = ("monospace", small_sz)
-
         action = str(req.get("action") or "Write")
         rel = str(req.get("rel") or "")
-        target = req.get("path")
         added = int(req.get("added") or 0)
         removed = int(req.get("removed") or 0)
-        diff_txt = str(req.get("diff") or "")
         new_content = str(req.get("new_content") or "")
+        delta_txt = f"+{added}/-{removed}L" if (added or removed) else f"{len(new_content.splitlines())}L"
 
-        win = tk.Toplevel(self)
-        win.title(f"Review Workspace Change — {rel}")
-        win.configure(bg=bg)
-        win.geometry("760x500")
-        win.minsize(540, 340)
-        win.transient(self)
-        req["win"] = win
         self._pending_ws_approval = req
-
-        resolved = [False]
-
-        def _finish(approved: bool) -> None:
-            if resolved[0]:
-                return
-            resolved[0] = True
-            req["approved"] = approved
-            if self._pending_ws_approval is req:
-                self._pending_ws_approval = None
-            ev = req.get("event")
-            if isinstance(ev, threading.Event):
-                ev.set()
-            try:
-                win.destroy()
-            except Exception:
-                pass
-            cb = req.get("on_done")
-            if callable(cb):
-                cb(approved)
-
-        win.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
-
-        outer = tk.Frame(win, bg=bg)
-        outer.pack(fill="both", expand=True, padx=16, pady=14)
-
-        hdr = tk.Frame(outer, bg=bg)
-        hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(
-            hdr,
-            text="\uf0c7",
-            bg=bg,
-            fg=accent,
-            font=("monospace", ui_sz + 4, "bold"),
-        ).pack(side="left", padx=(0, 8))
-        hdr_info = tk.Frame(hdr, bg=bg)
-        hdr_info.pack(side="left", fill="x", expand=True)
-        delta_txt = f"+{added} / -{removed} lines" if (added or removed) else f"{len(new_content.splitlines())} lines"
-        tk.Label(
-            hdr_info,
-            text=f"{action}  {rel}   ({delta_txt})",
-            bg=bg,
-            fg=text,
-            font=("sans-serif", ui_sz + 1, "bold"),
-            anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            hdr_info,
-            text=str(target or ""),
-            bg=bg,
-            fg=muted,
-            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
-            anchor="w",
-        ).pack(fill="x", pady=(2, 0))
-
-        box = tk.Frame(outer, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
-        box.pack(fill="both", expand=True, pady=(0, 10))
-        sb = ttk.Scrollbar(box, orient="vertical", style="Vertical.TScrollbar")
-        diff_view = tk.Text(
-            box,
-            wrap="none",
-            bg=panel,
-            fg=text,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=6,
-            font=mono_font,
-            yscrollcommand=sb.set,
-        )
-        sb.configure(command=diff_view.yview)
-        diff_view.tag_configure("diff_add", foreground=success, background=_blend_hex(panel, success, 0.14))
-        diff_view.tag_configure("diff_del", foreground=danger, background=_blend_hex(panel, danger, 0.14))
-        diff_view.tag_configure("diff_hunk", foreground=accent, font=("monospace", small_sz, "bold"))
-        diff_view.tag_configure("diff_hdr", foreground=muted, font=("monospace", small_sz, "bold"))
-
-        display_text = diff_txt if diff_txt.strip() else new_content
-        if diff_txt.strip():
-            for ln in display_text.splitlines(keepends=True):
-                if ln.startswith(("+++", "---")):
-                    diff_view.insert("end", ln, ("diff_hdr",))
-                elif ln.startswith("@@"):
-                    diff_view.insert("end", ln, ("diff_hunk",))
-                elif ln.startswith("+"):
-                    diff_view.insert("end", ln, ("diff_add",))
-                elif ln.startswith("-"):
-                    diff_view.insert("end", ln, ("diff_del",))
-                else:
-                    diff_view.insert("end", ln)
-        else:
-            for ln in display_text.splitlines(keepends=True):
-                diff_view.insert("end", f"+ {ln}", ("diff_add",))
-        diff_view.configure(state="disabled")
-        diff_view.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-        bot = tk.Frame(outer, bg=bg)
-        bot.pack(fill="x")
-        tk.Label(
-            bot,
-            text="Existing files are also backed up automatically in .ollama-gui-backups/",
-            bg=bg,
-            fg=muted,
-            font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 2)),
-        ).pack(side="left")
-        reject_btn = ttk.Button(bot, text="\uf00d  Reject", command=lambda: _finish(False), style="Secondary.TButton")
-        reject_btn.pack(side="right", padx=(8, 0))
-        ttk.Button(bot, text="\uf00c  Approve & Save", command=lambda: _finish(True), style="Accent.TButton").pack(
-            side="right"
-        )
-
-        win.bind("<Escape>", lambda _e: (_finish(False), "break")[1])
-        self._center_dialog(win)
-        win.grab_set()
-        reject_btn.focus_set()
-        win.after_idle(reject_btn.focus_set)
+        sess = self.session_var.get()
+        if sess and self._active_workspace_root(sess) is not None:
+            cfg = self._session_workspace_config(sess)
+            cfg["pane_open"] = True
+            if rel:
+                cfg["active_doc"] = rel
+            self.session_workspaces[sess] = cfg
+        self._update_ws_doc_pane_theme()
+        self.ws_doc_approval_lbl.configure(text=f"\uf0c7 Review {action}: {rel} ({delta_txt})")
+        self._refresh_ws_doc_controls()
+        if rel:
+            self.ws_doc_var.set(rel)
+        self._render_ws_doc_pane(scroll_top=True)
+        self._layout_body(force=True)
+        self.status_var.set(f"\uf0c7  Reviewing {action.lower()} to {rel} in Document column — Approve or Reject")
 
     def _open_workspace_dialog(self) -> str:
         """Open per-session Workspace settings & file browser modal (Alt+W)."""
@@ -10896,6 +11325,7 @@ class OllamaGUI(Window):
                 self._dirty_sessions.add(sess)
                 self._save_config()
                 self._update_workspace_button()
+                self._layout_body(force=True)
                 if announce:
                     self.status_var.set(f"Workspace detached from '{sess}' — saved")
                 return None
@@ -10906,12 +11336,23 @@ class OllamaGUI(Window):
                 return None
             canon = p.resolve()
             dir_var.set(str(canon))
+            prev_cfg = self._session_workspace_config(sess)
+            same_dir = str(prev_cfg.get("dir") or "") == str(canon)
             self.session_workspaces[sess] = _sanitize_workspace_config(
-                {"dir": str(canon), "mode": mode_var.get(), "enabled": enabled_var.get()}
+                {
+                    "dir": str(canon),
+                    "mode": mode_var.get(),
+                    "enabled": enabled_var.get(),
+                    "pane_open": bool(prev_cfg.get("pane_open", False)) if (enabled_var.get() and same_dir) else bool(enabled_var.get()),
+                    "active_doc": str(prev_cfg.get("active_doc") or "") if same_dir else "",
+                }
             )
             self._dirty_sessions.add(sess)
             self._save_config()
             self._update_workspace_button()
+            if self._is_ws_doc_pane_visible():
+                self._render_ws_doc_pane()
+            self._layout_body(force=True)
             if announce:
                 st_lbl = "ON" if enabled_var.get() else "OFF"
                 m_lbl = "YOLO" if mode_var.get() == "yolo" else "Approval / Diff"
@@ -11118,10 +11559,24 @@ class OllamaGUI(Window):
             _close()
             self._open_workspace_file_in_prompt(fname.strip(), create_if_missing=True)
 
+        def _view_selected(_e: object = None) -> None:
+            item = _selected_item()
+            if not item:
+                return
+            if not enabled_var.get():
+                enabled_var.set(True)
+            _persist_ws(announce=False)
+            rel = str(item["rel"])
+            _close()
+            self._show_ws_doc(rel, open_pane=True, show_diff=False, save=True, scroll_top=True)
+
         # Action row
         act_row = tk.Frame(outer, bg=bg)
         act_row.pack(fill="x")
-        ttk.Button(act_row, text="\uf040  Edit in Prompt", command=_edit_selected, style="Accent.TButton").pack(
+        ttk.Button(act_row, text="\uf15c  View Side-by-Side", command=_view_selected, style="Accent.TButton").pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(act_row, text="\uf040  Edit in Prompt", command=_edit_selected, style="TButton").pack(
             side="left", padx=(0, 6)
         )
         ttk.Button(act_row, text="\uf075  Discuss", command=_discuss_selected, style="TButton").pack(
@@ -11137,8 +11592,8 @@ class OllamaGUI(Window):
 
         dir_entry.bind("<Return>", lambda _e: (_persist_ws(announce=True), _refresh_file_list(), "break")[2])
         flt_entry.bind("<KeyRelease>", _refresh_file_list)
-        tree.bind("<Double-Button-1>", _edit_selected)
-        tree.bind("<Return>", _edit_selected)
+        tree.bind("<Double-Button-1>", _view_selected)
+        tree.bind("<Return>", _view_selected)
         win.bind("<Escape>", lambda _e: (_close(), "break")[1])
 
         _refresh_file_list()
@@ -11233,6 +11688,8 @@ class OllamaGUI(Window):
                     cursor="hand2" if formatted else "",
                 )
         self._schedule_render(immediate=True)
+        if self._is_ws_doc_pane_visible():
+            self._render_ws_doc_pane()
         mode_name = "Markdown" if formatted else "Raw text"
         self.status_var.set(f"View: {mode_name}")
 
@@ -11815,24 +12272,86 @@ class OllamaGUI(Window):
         sash_y = prompt_top - 7
         self._place_if_changed(self.v_sash, text_left, sash_y, max(80, right_edge - text_left), 7)
 
-        # Response header (Markdown + Brief + Images left, search & telemetry right) + optional Find bar + Response area
+        # Response header (Markdown + Brief + Images left, search & telemetry right)
         o_text_h = max(40, (sash_y - 6) - o_text_y)
         self._place_if_changed(self.response_toggles, text_left, o_hdr_y, height=o_hdr_h)
         self._place_if_changed(self.telemetry_frame, right_edge, o_hdr_y, height=o_hdr_h, anchor="ne")
-        if self._find_bar_open and hasattr(self, "find_bar"):
-            fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
-            fb_y = o_text_y
-            ot_y = o_text_y + fb_h + 4
-            ot_h = max(40, (sash_y - 6) - ot_y)
-            self._place_if_changed(self.find_bar, text_left, fb_y, max(80, right_edge - text_left), fb_h)
-            self._place_if_changed(self.output_text, text_left, ot_y, text_w, ot_h)
-            self._place_if_changed(self.output_scroll, scroll_x, ot_y, sb_w, ot_h)
+
+        # Multi-column Results area: optional 2nd column (Workspace Document + live Diff/Approval) on the right
+        total_area_w = max(80, right_edge - text_left)
+        show_doc_col = self._is_ws_doc_pane_visible() and total_area_w >= 460
+        if show_doc_col:
+            sash_w = 7
+            min_col = 200
+            doc_col_w = int(round((total_area_w - sash_w) * self._doc_pane_ratio))
+            doc_col_w = max(min_col, min(total_area_w - sash_w - min_col, doc_col_w))
+            left_col_w = max(min_col, total_area_w - sash_w - doc_col_w)
+            left_scroll_x = text_left + left_col_w - sb_w
+            left_text_w = max(80, left_scroll_x - text_left)
+            doc_sash_x = text_left + left_col_w
+            doc_x = doc_sash_x + sash_w
+            doc_scroll_x = right_edge - sb_w
+            doc_text_w = max(80, doc_scroll_x - doc_x)
+            doc_full_w = max(80, right_edge - doc_x)
+
+            # Column 1: Results + optional Find bar
+            if self._find_bar_open and hasattr(self, "find_bar"):
+                fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
+                ot_y = o_text_y + fb_h + 4
+                ot_h = max(40, (sash_y - 6) - ot_y)
+                self._place_if_changed(self.find_bar, text_left, o_text_y, left_col_w, fb_h)
+                self._place_if_changed(self.output_text, text_left, ot_y, left_text_w, ot_h)
+                self._place_if_changed(self.output_scroll, left_scroll_x, ot_y, sb_w, ot_h)
+            else:
+                if hasattr(self, "find_bar"):
+                    self.find_bar.place_forget()
+                    self._place_cache.pop(self.find_bar, None)
+                self._place_if_changed(self.output_text, text_left, o_text_y, left_text_w, o_text_h)
+                self._place_if_changed(self.output_scroll, left_scroll_x, o_text_y, sb_w, o_text_h)
+
+            # Draggable vertical divider between Column 1 & Column 2
+            self._place_if_changed(self.doc_sash, doc_sash_x, o_text_y, sash_w, o_text_h)
+
+            # Column 2: Document header + optional inline Approval bar + Document text + scrollbar
+            dh_h = max(30, self.ws_doc_header.winfo_reqheight(), int(round(28 * self._ui_scaling)))
+            self._place_if_changed(self.ws_doc_header, doc_x, o_text_y, doc_full_w, dh_h)
+            dt_y = o_text_y + dh_h + 3
+            if self._pending_ws_approval is not None and hasattr(self, "ws_doc_approval_bar"):
+                ap_h = max(32, self.ws_doc_approval_bar.winfo_reqheight(), int(round(30 * self._ui_scaling)))
+                self._place_if_changed(self.ws_doc_approval_bar, doc_x, dt_y, doc_full_w, ap_h)
+                dt_y += ap_h + 3
+            else:
+                if hasattr(self, "ws_doc_approval_bar"):
+                    self.ws_doc_approval_bar.place_forget()
+                    self._place_cache.pop(self.ws_doc_approval_bar, None)
+            dt_h = max(40, (sash_y - 6) - dt_y)
+            self._place_if_changed(self.ws_doc_text, doc_x, dt_y, doc_text_w, dt_h)
+            self._place_if_changed(self.ws_doc_scroll, doc_scroll_x, dt_y, sb_w, dt_h)
         else:
-            if hasattr(self, "find_bar"):
-                self.find_bar.place_forget()
-                self._place_cache.pop(self.find_bar, None)
-            self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
-            self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
+            for w_hide in (
+                getattr(self, "doc_sash", None),
+                getattr(self, "ws_doc_header", None),
+                getattr(self, "ws_doc_approval_bar", None),
+                getattr(self, "ws_doc_text", None),
+                getattr(self, "ws_doc_scroll", None),
+            ):
+                if w_hide is not None:
+                    w_hide.place_forget()
+                    self._place_cache.pop(w_hide, None)
+            if self._find_bar_open and hasattr(self, "find_bar"):
+                fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
+                fb_y = o_text_y
+                ot_y = o_text_y + fb_h + 4
+                ot_h = max(40, (sash_y - 6) - ot_y)
+                self._place_if_changed(self.find_bar, text_left, fb_y, total_area_w, fb_h)
+                self._place_if_changed(self.output_text, text_left, ot_y, text_w, ot_h)
+                self._place_if_changed(self.output_scroll, scroll_x, ot_y, sb_w, ot_h)
+            else:
+                if hasattr(self, "find_bar"):
+                    self.find_bar.place_forget()
+                    self._place_cache.pop(self.find_bar, None)
+                self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
+                self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
 
     def _bind_sash_events(self, sash: tk.Frame, line: tk.Frame, axis: str) -> None:
         def _on_enter(_e: tk.Event) -> None:
@@ -11850,6 +12369,9 @@ class OllamaGUI(Window):
             if axis == "h":
                 self._h_drag_start_x = e.x_root
                 self._h_drag_start_w = max(110, self._applied_sidebar_w or self._sidebar_width)
+            elif axis == "doc":
+                self._doc_drag_start_x = e.x_root
+                self._doc_drag_start_ratio = self._doc_pane_ratio
             else:
                 self._v_drag_start_y = e.y_root
                 self._v_drag_start_h = max(72, self._applied_prompt_h or self._default_prompt_height())
@@ -11864,6 +12386,16 @@ class OllamaGUI(Window):
                 new_w = max(110, min(max_w, self._h_drag_start_w + (e.x_root - self._h_drag_start_x)))
                 if new_w != self._applied_sidebar_w:
                     self._sidebar_width = new_w
+                    self._layout_body()
+            elif axis == "doc":
+                avail_w = self.body_host.winfo_width()
+                text_left = 0 if self._sidebar_collapsed else (self._applied_sidebar_w + 13)
+                span_w = max(200, avail_w - text_left - 7)
+                # Dragging sash left (negative delta) grows the right Document column
+                delta_r = (self._doc_drag_start_x - e.x_root) / span_w
+                new_r = max(0.25, min(0.72, self._doc_drag_start_ratio + delta_r))
+                if abs(new_r - self._doc_pane_ratio) >= 0.004:
+                    self._doc_pane_ratio = new_r
                     self._layout_body()
             else:
                 avail_h = self.body_host.winfo_height()
@@ -11889,6 +12421,11 @@ class OllamaGUI(Window):
                 self._pane_positions.pop("composer_height", None)
                 self._layout_body()
                 self._schedule_save_config("Prompt height reset — saved")
+            elif axis == "doc":
+                self._doc_pane_ratio = 0.50
+                self._capture_pane_positions()
+                self._layout_body()
+                self._schedule_save_config("Document split reset to 50/50 — saved")
             return "break"
 
         for w in (sash, line):
@@ -11956,6 +12493,7 @@ class OllamaGUI(Window):
             self._pane_positions["sidebar"] = int(self._sidebar_width)
         if self._prompt_height is not None and self._prompt_height >= 72:
             self._pane_positions["composer_height"] = int(self._prompt_height)
+        self._pane_positions["doc_pane_ratio"] = round(float(self._doc_pane_ratio), 3)
 
     def _save_pane_positions(self) -> None:
         self._capture_pane_positions()
@@ -12111,6 +12649,9 @@ class OllamaGUI(Window):
                     self._open_workspace_approval_dialog(payload)
             elif message_type == "workspace_refresh":
                 self._update_workspace_button()
+            elif message_type == "workspace_doc_event":
+                if isinstance(payload, dict):
+                    self._on_workspace_doc_event(payload)
 
         # Keep processing messages regularly.
         self.after(100, self._process_queue)
@@ -12590,19 +13131,8 @@ class OllamaGUI(Window):
             return "break"
         self._cancel_event.set()
         self.status_var.set("Stopping generation...")
-        pend_ap = self._pending_ws_approval
-        if pend_ap is not None:
-            pend_ap["approved"] = False
-            ev = pend_ap.get("event")
-            if isinstance(ev, threading.Event):
-                ev.set()
-            w = pend_ap.get("win")
-            if w is not None:
-                try:
-                    w.destroy()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-            self._pending_ws_approval = None
+        if self._pending_ws_approval is not None:
+            self._resolve_inline_ws_approval(False)
         resp = self._active_resp
         self._active_resp = None
         if resp is not None:
@@ -13743,6 +14273,10 @@ class OllamaGUI(Window):
                     sliced = sliced[:WORKSPACE_MAX_READ_CHARS]
                     trunc_note = f"\n\n[Truncated at {WORKSPACE_MAX_READ_CHARS:,} chars — use start_line/end_line to read further.]"
                 uri = _workspace_file_uri(target)
+                self._send_to_queue(
+                    "workspace_doc_event",
+                    {"session": session_name, "rel": rel, "kind": "read"},
+                )
                 callout = f"> [!NOTE]\n> **\uf15c Read:** [{rel}]({uri}) ({total_lines} lines)\n\n"
                 header = f"[Workspace file: [{rel}]({uri}) | lines {s_ln}–{e_ln} of {total_lines}]\n"
                 return header + sliced + trunc_note, callout
@@ -13833,7 +14367,19 @@ class OllamaGUI(Window):
 
             self._send_to_queue("workspace_refresh", None)
             uri = _workspace_file_uri(target)
-            _d, added_l, removed_l = _build_workspace_diff(old_content, new_content, rel)
+            diff_txt_w, added_l, removed_l = _build_workspace_diff(old_content, new_content, rel)
+            self._send_to_queue(
+                "workspace_doc_event",
+                {
+                    "session": session_name,
+                    "rel": rel,
+                    "kind": "updated",
+                    "diff": diff_txt_w,
+                    "new_content": new_content,
+                    "added": added_l,
+                    "removed": removed_l,
+                },
+            )
             delta = f"+{added_l}/-{removed_l} lines" if existed else f"{len(new_content.splitlines())} lines"
             past = {"Create": "Created", "Overwrite": "Updated", "Edit": "Edited", "Append": "Appended to"}.get(
                 action_lbl, "Saved"
@@ -14627,7 +15173,7 @@ class OllamaGUI(Window):
         self._schedule_render(immediate=not self._busy)
 
     def _make_ws_edit_pill_tag(self, rel_path: str) -> str:
-        t = self.output_text
+        t = self._md_target or self.output_text
         self._link_counter += 1
         etag = f"md_ws_edit_{self._link_counter}"
         accent_col = self._theme["accent"]
@@ -14651,7 +15197,7 @@ class OllamaGUI(Window):
         return etag
 
     def _make_link_tag(self, url: str) -> str:
-        t = self.output_text
+        t = self._md_target or self.output_text
         self._link_counter += 1
         link_tag = f"md_link_{self._link_counter}"
         t.tag_configure(link_tag, foreground=self._theme["accent"], underline=True)
@@ -14665,7 +15211,7 @@ class OllamaGUI(Window):
         return link_tag
 
     def _make_image_tag(self, click_url: str) -> str:
-        t = self.output_text
+        t = self._md_target or self.output_text
         self._link_counter += 1
         img_tag = f"md_img_{self._link_counter}"
         t.tag_bind(
@@ -14686,7 +15232,7 @@ class OllamaGUI(Window):
         table_header: bool = False,
         in_heading: bool = False,
     ) -> None:
-        t = self.output_text
+        t = self._md_target or self.output_text
         if monospace:
             code_tag = "md_table_code"
             code_bold_tag = "md_table_code"
@@ -14872,7 +15418,7 @@ class OllamaGUI(Window):
 
     def _render_md_table(self, tokens: list[object], start_idx: int, thinking: bool = False) -> int:
         """Consume a table_open..table_close token slice and render an aligned monospace table."""
-        t = self.output_text
+        t = self._md_target or self.output_text
         i = start_idx + 1
         n = len(tokens)
         in_thead = False
@@ -15044,11 +15590,11 @@ class OllamaGUI(Window):
 
     def _render_md_ast(self, md_text: str, thinking: bool = False) -> None:
         """Render a CommonMark + GFM + LaTeX Markdown chunk using markdown-it-py's token AST."""
-        t = self.output_text
+        t = self._md_target or self.output_text
         body_tag = "md_think_body" if thinking else "md_body"
         qtag = "md_think_body" if thinking else "md_quote"
         bullet_tag = "md_think_bullet" if thinking else "md_bullet"
-        brief = (not thinking) and bool(getattr(self, "collapse_thinking_var", None) and self.collapse_thinking_var.get())
+        brief = (self._md_target is None) and (not thinking) and bool(getattr(self, "collapse_thinking_var", None) and self.collapse_thinking_var.get())
         cur_session = self.session_var.get()
 
         if _MD_PARSER is None:
@@ -16647,8 +17193,12 @@ class OllamaGUI(Window):
         self.auto_search_var.set(bool(self.session_online.get(session_name, False)))
         self.images_var.set(bool(self.session_images.get(session_name, True)))
         self.comfy_var.set(bool(self.session_comfy_enabled.get(session_name, False)))
+        self._ws_doc_show_diff = False
         self._update_online_controls()
         self._update_workspace_button()
+        if self._is_ws_doc_pane_visible():
+            self._render_ws_doc_pane(scroll_top=True)
+        self._layout_body(force=True)
 
         content = self.sessions.get(session_name, "").lstrip("\n")
         self._output_autoscroll = True
@@ -17488,9 +18038,9 @@ class OllamaGUI(Window):
         self.configure(bg=bg)
         if self.brand_icon_label is not None:
             self.brand_icon_label.configure(bg=bg)
-        for sash in (self.h_sash, self.v_sash):
+        for sash in (self.h_sash, self.v_sash, self.doc_sash):
             sash.configure(bg=bg)
-        for line in (self.h_sash_line, self.v_sash_line):
+        for line in (self.h_sash_line, self.v_sash_line, self.doc_sash_line):
             line.configure(bg=sash_color)
         self.prompt_text.configure(
             bg=panel,
@@ -17516,8 +18066,21 @@ class OllamaGUI(Window):
             highlightcolor=accent,
             font=self._fonts["ui"],
         )
+        if hasattr(self, "ws_doc_text"):
+            self.ws_doc_text.configure(
+                bg=panel,
+                fg=text,
+                insertbackground=accent,
+                selectbackground=accent,
+                selectforeground=self._computed_colors["dark_fg"],
+                highlightbackground=self._computed_colors["border_subtle"],
+                highlightcolor=accent,
+                font=self._fonts["ui"],
+            )
+            self._update_ws_doc_pane_theme()
         self._configure_markdown_tags()
         self._schedule_render(immediate=True)
+        self._render_ws_doc_pane()
 
         self.session_list.tag_configure(
             "active_session",
@@ -17531,7 +18094,7 @@ class OllamaGUI(Window):
             foreground=self._computed_colors["warn"],
         )
         self._apply_active_session_tag(self.session_var.get())
-        for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo, self.session_combo):
+        for dd in (self.model_combo, self.ctx_combo, self.temp_combo, self.rep_combo, self.session_combo, self.ws_doc_combo):
             dd.apply_theme(self._theme, self._computed_colors, self._fonts["ui"])
         for cb in (self.formatted_cb, self.collapse_thinking_cb, self.thinking_cb, self.comfy_cb, self.search_cb, self.images_cb):
             cb.configure(style=self._toggle_style)
@@ -18590,6 +19153,7 @@ class OllamaGUI(Window):
                     ("Alt + K", "Open Skills picker"),
                     ("Alt + G", "Open ComfyUI settings modal"),
                     ("Alt + W", "Open Session Workspace modal & file browser"),
+                    ("Alt + D", "Toggle Workspace Document column next to Results"),
                     ("Alt + E", "Edit last entry in place (Esc cancels)"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],
