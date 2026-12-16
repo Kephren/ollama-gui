@@ -17,6 +17,7 @@ import base64
 import bisect
 from collections import OrderedDict
 import copy
+import difflib
 import fcntl
 import hashlib
 from io import BytesIO
@@ -75,6 +76,30 @@ BUNDLED_SKILLS_DIR = APP_DIR / "skills"
 BUNDLED_WEB_SEARCH_SKILL = BUNDLED_SKILLS_DIR / "web-search" / "SKILL.md"
 BUNDLED_IMAGE_SEARCH_SKILL = BUNDLED_SKILLS_DIR / "image-search" / "SKILL.md"
 BUNDLED_COMFYUI_SKILL = BUNDLED_SKILLS_DIR / "comfyui" / "SKILL.md"
+BUNDLED_WORKSPACE_SKILL = BUNDLED_SKILLS_DIR / "workspace" / "SKILL.md"
+WORKSPACE_ALLOWED_EXTS: frozenset[str] = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".org",
+        ".log",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".csv",
+        ".tsv",
+        ".ini",
+        ".conf",
+        ".xml",
+    }
+)
+WORKSPACE_BACKUP_DIRNAME = ".ollama-gui-backups"
+WORKSPACE_MAX_READ_CHARS = 48_000
+WORKSPACE_MAX_WRITE_BYTES = 256 * 1024
+WORKSPACE_MAX_LIST_FILES = 200
 COMFY_WORKFLOWS_DIR = Path.home() / ".config/ollama-gui/comfy-workflows"
 COMFY_OUTPUT_DIR = Path.home() / "Pictures/ollama-gui"
 PERSONAL_DICT_PATH = Path.home() / ".config/ollama-gui/dictionary.txt"
@@ -491,9 +516,12 @@ def _auto_feature_skills(
     online_enabled: bool,
     images_enabled: bool = False,
     comfy_enabled: bool = False,
+    workspace_enabled: bool = False,
 ) -> list[tuple[str, Path]]:
     """Return [(feature_label, skill_path), ...] for bundled repo skills auto-enabled by toggles."""
     auto: list[tuple[str, Path]] = []
+    if workspace_enabled and BUNDLED_WORKSPACE_SKILL.is_file():
+        auto.append(("Workspace", BUNDLED_WORKSPACE_SKILL))
     if comfy_enabled and BUNDLED_COMFYUI_SKILL.is_file():
         auto.append(("Diffusion", BUNDLED_COMFYUI_SKILL))
     if online_enabled and BUNDLED_WEB_SEARCH_SKILL.is_file():
@@ -508,6 +536,7 @@ def _merge_effective_skill_paths(
     online_enabled: bool,
     images_enabled: bool,
     comfy_enabled: bool = False,
+    workspace_enabled: bool = False,
 ) -> list[str]:
     """Combine manual session skills with toggle-managed bundled skills without duplicating by name."""
     effective: list[str] = list(manual_paths)
@@ -522,7 +551,9 @@ def _merge_effective_skill_paths(
                 manual_names.add(name.strip().lower())
         except Exception:
             pass
-    for _label, bundled_path in _auto_feature_skills(online_enabled, images_enabled, comfy_enabled):
+    for _label, bundled_path in _auto_feature_skills(
+        online_enabled, images_enabled, comfy_enabled, workspace_enabled
+    ):
         try:
             b_name, _desc, _body, _est = _parse_skill_file(bundled_path)
             if b_name and b_name.strip().lower() in manual_names:
@@ -984,12 +1015,354 @@ SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
     ("/prompt", "Draft/refine a ```prompt card only (ComfyUI locked off)", True),
     ("/pic", "Look up real photos on Wikipedia/Wikimedia (never draws)", True),
     ("/web", "Search the live web & read pages (never draws)", True),
+    ("/ws", "Open session Workspace settings & file browser (Alt+W)", False),
+    ("/read", "Discuss a Workspace document with Ollama (/read <file>)", True),
+    ("/edit", "Load a Workspace document into Prompt editor (/edit <file>)", True),
+    ("/save", "Save latest reply straight to Workspace (/save <file.md>)", True),
+    ("/open", "Open a Workspace document in default OS editor (/open <file>)", True),
     ("/copy", "Copy latest prompt card (or last reply) to clipboard", False),
     ("/workflow", "Switch active session's ComfyUI workflow preset", True),
     ("/compact", "Compact older context messages now", False),
-    ("/vim", "Toggle lightweight Vim mode in Prompt (Esc=Normal, i=Insert)", False),
+    ("/vim", "Toggle Vim mode in Prompt (Esc=Normal, i=Insert, ?=Help)", False),
     ("/spell", "Toggle live Hunspell spellcheck in Prompt", False),
 )
+
+_WORKSPACE_WRITE_TRIGGER_RE = re.compile(
+    r"(?:^|\b)("
+    r"save\s+(?:this|it|that|the\s+\w+|to|as|into|in)|"
+    r"write\s+(?:this|it|that|a\s+|the\s+|to|into|out)|"
+    r"create\s+(?:a\s+|the\s+)?(?:new\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|summary|markdown|md|json|yaml|csv|txt)|"
+    r"create\s+[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml)|"
+    r"update\s+(?:the\s+)?(?:file|doc|document|note|notes|plan|roadmap|spec|outline|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"edit\s+(?:the\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"append\s+(?:this|it|that|to|onto)|"
+    r"add\s+(?:this|it|that|a\s+section|those\s+\w+)\s+to\s+(?:the\s+)?(?:file|doc|document|[\w./-]+\.(?:md|markdown|txt|rst|org|json|ya?ml|toml|csv|tsv|ini|conf|xml))|"
+    r"overwrite\s+|replace\s+in\s+|put\s+(?:this|it|that)\s+in(?:to)?\s+[\w./-]+\.(?:md|markdown|txt|json|ya?ml|toml|csv)|"
+    r"export\s+(?:this|it|that)?\s*(?:to|as)\s+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_workspace_config(raw: object) -> dict[str, object]:
+    d = raw if isinstance(raw, dict) else {}
+    raw_dir = str(d.get("dir") or "").strip()
+    mode = str(d.get("mode") or "confirm").strip().lower()
+    if mode not in ("confirm", "yolo"):
+        mode = "confirm"
+    enabled = bool(d.get("enabled", bool(raw_dir))) if raw_dir else False
+    return {"dir": raw_dir, "mode": mode, "enabled": enabled}
+
+
+def _workspace_file_uri(canonical_path: Path) -> str:
+    return canonical_path.resolve().as_uri()
+
+
+def _resolve_workspace_path(
+    root: Path,
+    rel_path: str,
+    *,
+    must_exist: bool = False,
+    allow_new_default_md: bool = False,
+) -> tuple[Path | None, str, str]:
+    """Strictly validate and resolve `rel_path` inside `root` for allowed Markdown/text/data files.
+
+    Returns `(canonical_path, rel_posix, error_msg)`.
+    """
+    try:
+        root_res = root.expanduser().resolve(strict=True)
+    except Exception:
+        return None, "", "Workspace folder does not exist."
+    if not root_res.is_dir():
+        return None, "", "Workspace path is not a directory."
+
+    cleaned = (rel_path or "").strip().strip('"').strip("'")
+    if cleaned.startswith("file://"):
+        cleaned = parse.unquote(parse.urlparse(cleaned).path)
+    if not cleaned:
+        return None, "", "File path cannot be empty."
+
+    p_in = Path(cleaned)
+    if p_in.is_absolute():
+        candidate = p_in
+    else:
+        if any(part in ("..", "") for part in p_in.parts):
+            return None, "", "Path traversal ('..') is not allowed outside the workspace."
+        candidate = root_res / p_in
+
+    # Default extension to .md when creating a bare filename without an extension
+    if allow_new_default_md and not candidate.suffix:
+        candidate = candidate.with_suffix(".md")
+
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+    except FileNotFoundError:
+        return None, "", f"File not found in workspace: {cleaned}"
+    except Exception as exc:
+        return None, "", f"Invalid path: {exc}"
+
+    try:
+        rel = resolved.relative_to(root_res)
+    except ValueError:
+        return None, "", "Access denied: path resolves outside the session workspace folder."
+
+    if not rel.parts:
+        return None, "", "Target must be a file, not the workspace root folder."
+
+    # Block hidden files/directories (e.g. .git, .env, .ollama-gui-backups)
+    for part in rel.parts:
+        if part.startswith("."):
+            return None, "", f"Hidden paths ('{part}') are blocked in Workspace mode."
+
+    ext = resolved.suffix.lower()
+    if ext not in WORKSPACE_ALLOWED_EXTS:
+        allowed_preview = ", ".join(sorted(WORKSPACE_ALLOWED_EXTS))
+        return None, "", (
+            f"Unsupported file type '{ext or '(none)'}'. "
+            f"Workspace allows Markdown, text, and data files ({allowed_preview})."
+        )
+
+    if resolved.exists() and resolved.is_dir():
+        return None, "", f"'{rel.as_posix()}' is a directory, not a file."
+
+    return resolved, rel.as_posix(), ""
+
+
+def _list_workspace_files(root: Path, subdir: str = "", max_files: int = WORKSPACE_MAX_LIST_FILES) -> list[dict[str, object]]:
+    """List allowed Markdown/text/data files inside `root` (skipping hidden dirs & symlinks outside root)."""
+    try:
+        root_res = root.expanduser().resolve(strict=True)
+    except Exception:
+        return []
+    if not root_res.is_dir():
+        return []
+    start_dir = root_res
+    sub_clean = (subdir or "").strip().strip("/")
+    if sub_clean:
+        cand = (root_res / sub_clean).resolve()
+        try:
+            cand.relative_to(root_res)
+        except ValueError:
+            return []
+        if not cand.is_dir():
+            return []
+        start_dir = cand
+
+    results: list[dict[str, object]] = []
+    for cur_dir, dirnames, filenames in os.walk(start_dir, followlinks=False):
+        cur_p = Path(cur_dir)
+        try:
+            rel_dir = cur_p.relative_to(root_res)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        if len(rel_dir.parts) >= 4:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fp = cur_p / fname
+            if fp.suffix.lower() not in WORKSPACE_ALLOWED_EXTS:
+                continue
+            try:
+                resolved = fp.resolve(strict=True)
+                rel = resolved.relative_to(root_res)
+                if any(part.startswith(".") for part in rel.parts) or not resolved.is_file():
+                    continue
+                st = resolved.stat()
+            except Exception:
+                continue
+            est_tok = max(1, int(st.st_size) // 4)
+            results.append(
+                {
+                    "rel": rel.as_posix(),
+                    "path": resolved,
+                    "uri": resolved.as_uri(),
+                    "size": int(st.st_size),
+                    "mtime": float(st.st_mtime),
+                    "est_tokens": est_tok,
+                }
+            )
+            if len(results) >= max_files:
+                return results
+    results.sort(key=lambda item: str(item["rel"]).lower())
+    return results
+
+
+def _backup_workspace_file(root: Path, target_path: Path, max_keep: int = 20) -> Path | None:
+    """Save a rolling timestamped backup copy in `<root>/.ollama-gui-backups/` before overwriting."""
+    try:
+        if not target_path.is_file():
+            return None
+        root_res = root.expanduser().resolve(strict=True)
+        rel = target_path.resolve(strict=True).relative_to(root_res)
+        bdir = root_res / WORKSPACE_BACKUP_DIRNAME
+        bdir.mkdir(parents=True, exist_ok=True)
+        safe_stem = rel.as_posix().replace("/", "__")
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        bpath = bdir / f"{safe_stem}.{ts}.bak"
+        shutil.copy2(target_path, bpath)
+        # Prune oldest backups for this file
+        existing = sorted(bdir.glob(f"{safe_stem}.*.bak"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in existing[max_keep:]:
+            try:
+                old.unlink()
+            except Exception:
+                pass
+        return bpath
+    except Exception:
+        return None
+
+
+def _build_workspace_diff(old_text: str, new_text: str, rel_path: str) -> tuple[str, int, int]:
+    """Return `(unified_diff_text, added_lines, removed_lines)`."""
+    old_lines = old_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    diff_iter = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+            n=3,
+        )
+    )
+    added = sum(1 for ln in diff_iter if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_iter if ln.startswith("-") and not ln.startswith("---"))
+    return "".join(diff_iter), added, removed
+
+
+OLLAMA_WORKSPACE_READ_TOOLS: list[dict[str, object]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_workspace_files",
+            "description": (
+                "List Markdown, plain-text, and data files (.md, .txt, .json, .yaml, .toml, .csv, etc.) "
+                "inside the active session's local Workspace folder."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subdir": {
+                        "type": "string",
+                        "description": "Optional relative subfolder inside the workspace (omit for root).",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_workspace_file",
+            "description": (
+                "Read a Markdown, plain-text, or data file from the active session's Workspace folder "
+                "so you can discuss, review, or plan from its exact contents."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path inside the workspace (e.g. 'plan.md' or 'notes/roadmap.md').",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based start line (default 1).",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Optional 1-based inclusive end line (omit or 0 for full file).",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+]
+
+OLLAMA_WORKSPACE_WRITE_TOOLS: list[dict[str, object]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write_workspace_file",
+            "description": (
+                "Create a new Markdown/text/data file or replace an existing file's full content inside the "
+                "session Workspace folder. Only call when the user explicitly asks to save, write, or create a file. "
+                "Preserve all untouched sections in full when overwriting."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the workspace (e.g. 'roadmap.md').",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete UTF-8 content to write to the file.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_workspace_file",
+            "description": (
+                "Apply a targeted find-and-replace edit inside an existing Workspace file without rewriting "
+                "untouched sections. Prefer this over write_workspace_file for surgical updates."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the workspace.",
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Exact existing text snippet to replace (include surrounding context so it matches uniquely).",
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text.",
+                    },
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "append_workspace_file",
+            "description": (
+                "Append Markdown/text content to the end of an existing Workspace file (or create it if missing)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the workspace.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Content to append to the end of the file.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+]
 
 _PROMPT_CARD_FENCE_RE = re.compile(
     r"```(?:prompt|comfy|comfyui)[ \t]*\n(.*?)```",
@@ -1142,14 +1515,31 @@ def _route_turn_tools(
     online_enabled: bool,
     images_enabled: bool,
     comfy_enabled: bool,
+    workspace_enabled: bool = False,
 ) -> dict[str, object]:
-    """Stateless per-message tool router so Ollama never confuses chat/drafting, web lookup, and ComfyUI."""
+    """Stateless per-message tool router so Ollama never confuses chat/drafting, web lookup, ComfyUI, and Workspace."""
+    ws_write = bool(workspace_enabled and _WORKSPACE_WRITE_TRIGGER_RE.search(prompt))
+    if slash_cmd == "/read":
+        return {
+            "allow_web": False,
+            "allow_web_images": False,
+            "allow_comfy": False,
+            "require_comfy": False,
+            "allow_ws_read": workspace_enabled,
+            "allow_ws_write": False,
+            "mode_hint": (
+                "The user asked to read and discuss a Workspace document. Call `read_workspace_file` "
+                "for the requested file and respond naturally with insights or answers (do not modify files)."
+            ),
+        }
     if slash_cmd == "/draw":
         return {
             "allow_web": False,
             "allow_web_images": False,
             "allow_comfy": comfy_enabled,
             "require_comfy": comfy_enabled,
+            "allow_ws_read": False,
+            "allow_ws_write": False,
             "mode_hint": (
                 "The user explicitly invoked /draw: craft the image prompt (applying any active prompt skill) "
                 "and invoke `generate_image` once in THIS turn. Never claim a render finished without calling `generate_image`."
@@ -1161,6 +1551,8 @@ def _route_turn_tools(
             "allow_web_images": False,
             "allow_comfy": False,
             "require_comfy": False,
+            "allow_ws_read": workspace_enabled,
+            "allow_ws_write": False,
             "mode_hint": (
                 "The user invoked /prompt (draft-only mode). Do NOT generate or render an image. "
                 "Articulate/refine the image prompt and place the exact ready-to-render prompt inside a fenced ```prompt block."
@@ -1172,6 +1564,8 @@ def _route_turn_tools(
             "allow_web_images": online_enabled and images_enabled,
             "allow_comfy": False,
             "require_comfy": False,
+            "allow_ws_read": False,
+            "allow_ws_write": False,
             "mode_hint": "The user invoked /pic: call `image_search` to show real Wikipedia/Wikimedia photos. Do NOT draw an image.",
         }
     if slash_cmd == "/web":
@@ -1180,6 +1574,8 @@ def _route_turn_tools(
             "allow_web_images": online_enabled and images_enabled,
             "allow_comfy": False,
             "require_comfy": False,
+            "allow_ws_read": workspace_enabled,
+            "allow_ws_write": False,
             "mode_hint": "The user invoked /web: call `web_search` (and `web_fetch` if needed) to answer with clickable citations.",
         }
 
@@ -1187,7 +1583,7 @@ def _route_turn_tools(
     is_lookup = bool(_LOOKUP_PHOTO_RE.search(prompt))
     is_drafting = bool(_PROMPT_DRAFTING_RE.search(prompt)) and not bool(_EXPLICIT_RENDER_ACTION_RE.search(prompt))
     is_meta_q = bool(_META_RENDER_QUESTION_RE.search(prompt))
-    is_render = bool(_RENDER_TRIGGER_RE.search(prompt)) and not is_drafting and not is_meta_q
+    is_render = bool(_RENDER_TRIGGER_RE.search(prompt)) and not is_drafting and not is_meta_q and not ws_write
 
     if is_lookup and not is_render:
         return {
@@ -1195,6 +1591,8 @@ def _route_turn_tools(
             "allow_web_images": online_enabled and images_enabled,
             "allow_comfy": False,
             "require_comfy": False,
+            "allow_ws_read": workspace_enabled,
+            "allow_ws_write": False,
             "mode_hint": "",
         }
     if is_render and comfy_enabled:
@@ -1203,6 +1601,8 @@ def _route_turn_tools(
             "allow_web_images": False,
             "allow_comfy": True,
             "require_comfy": True,
+            "allow_ws_read": False,
+            "allow_ws_write": False,
             "mode_hint": (
                 "The user is explicitly asking you to render an image right now. "
                 "You MUST actually invoke the `generate_image` tool call in THIS turn — NEVER reply 'done', "
@@ -1210,12 +1610,14 @@ def _route_turn_tools(
                 "If the user said 'render it' / 'try it' / 'test it' / 'reroll', pass the exact latest image prompt from the conversation to `generate_image`."
             ),
         }
-    # Default conversational / prompt-drafting turn: withhold generate_image so brainstorming never triggers ComfyUI!
+    # Default conversational / planning turn: withhold generate_image; arm workspace read always & write on explicit directive!
     return {
         "allow_web": online_enabled,
         "allow_web_images": online_enabled and images_enabled,
         "allow_comfy": False,
         "require_comfy": False,
+        "allow_ws_read": workspace_enabled,
+        "allow_ws_write": ws_write,
         "mode_hint": "",
     }
 
@@ -3970,6 +4372,10 @@ class OllamaGUI(Window):
         self.session_images: dict[str, bool] = {}
         self.session_comfy_enabled: dict[str, bool] = {}
         self.session_comfy_settings: dict[str, dict[str, object]] = {}
+        self.session_workspaces: dict[str, dict[str, object]] = {}
+        self._editing_workspace_file: dict[str, object] | None = None
+        self._workspace_win: tk.Toplevel | None = None
+        self._pending_ws_approval: dict[str, object] | None = None
         self._comfy_default_url: str = DEFAULT_COMFY_URL
         self._comfy_output_dir: str = str(COMFY_OUTPUT_DIR)
         self._comfy_thumb_px: int = DEFAULT_COMFY_THUMB_PX
@@ -4862,6 +5268,9 @@ class OllamaGUI(Window):
         self.comfy_btn = ttk.Button(top_frame, text="\uf1fc  ComfyUI", command=self._open_comfy_dialog, style="TButton")
         self.comfy_btn.pack(side="left", padx=(6, 0))
         self._attach_tooltip(self.comfy_btn, self._comfy_tooltip_text)
+        self.workspace_btn = ttk.Button(top_frame, text="\uf07b  Workspace", command=self._open_workspace_dialog, style="TButton")
+        self.workspace_btn.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(self.workspace_btn, self._workspace_tooltip_text)
 
         self.brand_icon_label: tk.Label | None = None
         brand_px = max(24, int(round(19 * self._ui_scaling)))
@@ -5395,6 +5804,62 @@ class OllamaGUI(Window):
 
         # Dedicated slim Vim status & `:` Ex command bar tucked at bottom of Prompt (visible only when Vim is ON)
         vim_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        self.ws_edit_bar = tk.Frame(
+            self.body_host,
+            bg=self._computed_colors["code_bg"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=accent,
+        )
+        ws_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        ws_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        self.ws_edit_label = tk.Label(
+            self.ws_edit_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=accent,
+            font=ws_bold,
+            anchor="w",
+            padx=8,
+            cursor="hand2",
+        )
+        self.ws_edit_label.pack(side="left", fill="x", expand=True, pady=2)
+        self.ws_edit_label.bind("<ButtonRelease-1>", lambda _e: self._open_editing_workspace_file_external())
+        self._attach_tooltip(self.ws_edit_label, self._ws_edit_label_tooltip)
+        self.ws_edit_close_btn = ttk.Button(
+            self.ws_edit_bar,
+            text="\uf00d Close",
+            command=self._close_workspace_file_editor,
+            style="TButton",
+        )
+        self.ws_edit_close_btn.pack(side="right", padx=(4, 4), pady=2)
+        self._attach_tooltip(self.ws_edit_close_btn, "Close file editor & restore chat draft (Esc / :q)")
+        self.ws_edit_discuss_btn = ttk.Button(
+            self.ws_edit_bar,
+            text="\uf075 Save & Discuss",
+            command=self._save_and_discuss_workspace_file,
+            style="TButton",
+        )
+        self.ws_edit_discuss_btn.pack(side="right", padx=(4, 0), pady=2)
+        self._attach_tooltip(self.ws_edit_discuss_btn, "Save changes to disk and return to chat referencing this file")
+        self.ws_edit_save_btn = ttk.Button(
+            self.ws_edit_bar,
+            text="\uf0c7 Save",
+            command=lambda: self._save_workspace_file_from_prompt(close_after=False),
+            style="AccentOutline.TButton",
+        )
+        self.ws_edit_save_btn.pack(side="right", padx=(4, 0), pady=2)
+        self._attach_tooltip(self.ws_edit_save_btn, "Save file to disk (Ctrl+Enter or Vim :w)")
+        self.ws_edit_dirty_lbl = tk.Label(
+            self.ws_edit_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=self._computed_colors["warn"],
+            font=ws_font,
+            padx=4,
+        )
+        self.ws_edit_dirty_lbl.pack(side="right", pady=2)
+
         vim_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
         self.vim_bar = tk.Frame(
             self.body_host,
@@ -5898,6 +6363,7 @@ class OllamaGUI(Window):
         self._bind_main("<Alt-s>", lambda: self._focus_dropdown(self.session_combo, open_list=True))
         self._bind_main("<Alt-k>", self._open_skills_dialog)
         self._bind_main("<Alt-g>", self._open_comfy_dialog)
+        self._bind_main("<Alt-w>", self._open_workspace_dialog)
         self._bind_main(("<Alt-e>", "<Alt-E>"), self._on_edit_last_turn_shortcut, no_shift=True)
 
         # Plane 3: Ctrl + Shift + <First Letter> = Session Lifecycle & Mode Toggles
@@ -5970,6 +6436,9 @@ class OllamaGUI(Window):
                 self._vim_msg = ""
                 self._update_vim_bar()
                 return "break"
+        if self._editing_workspace_file is not None:
+            self._close_workspace_file_editor(force=False)
+            return "break"
         if self._pending_edit_turn is not None:
             self._cancel_edit_turn(restore_draft=True)
             return "break"
@@ -6059,6 +6528,26 @@ class OllamaGUI(Window):
                     items.append((f"/workflow {p.stem}", f"Switch ComfyUI workflow to {p.name}", False))
             return items
 
+        for ws_cmd, ws_verb in (
+            ("/read", "Discuss in chat"),
+            ("/edit", "Edit in Prompt"),
+            ("/open", "Open in default editor"),
+            ("/save", "Save latest reply to"),
+        ):
+            if low.startswith(ws_cmd + " "):
+                f_prefix = raw[len(ws_cmd) + 1 :].strip().lower()
+                root = self._active_workspace_root()
+                if root is None:
+                    return []
+                items = []
+                for f in _list_workspace_files(root):
+                    rel = str(f["rel"])
+                    if not f_prefix or f_prefix in rel.lower():
+                        items.append((f"{ws_cmd} {rel}", f"{ws_verb}: {rel} (~{int(f['est_tokens']):,} tok)", False))
+                    if len(items) >= 24:
+                        break
+                return items
+
         if " " in raw:
             return []
 
@@ -6101,6 +6590,8 @@ class OllamaGUI(Window):
             return
         # Any editing key exits history-browse cursor tracking
         self._hist_idx = None
+        if self._editing_workspace_file is not None:
+            self._refresh_ws_edit_dirty_indicator()
         if self.vim_mode_var.get():
             self._update_vim_bar()
             if self._vim_mode != "insert":
@@ -6117,7 +6608,7 @@ class OllamaGUI(Window):
             raw = self._get_prompt_text_clean()
         except Exception:
             return
-        if raw.startswith("/"):
+        if raw.startswith("/") and self._editing_workspace_file is None:
             matches = self._slash_matches_for_input(raw)
             if matches:
                 if self._ac_popup is not None:
@@ -7758,6 +8249,21 @@ class OllamaGUI(Window):
             self._update_vim_bar()
             return
 
+        # When editing a Workspace file in Prompt, :w / :wq / :x / :q / :q! operate on the file!
+        if self._editing_workspace_file is not None:
+            if low == "w":
+                self._save_workspace_file_from_prompt(close_after=False)
+                return
+            if low in ("wq", "x"):
+                self._save_workspace_file_from_prompt(close_after=True)
+                return
+            if low == "q":
+                self._close_workspace_file_editor(force=False)
+                return
+            if low == "q!":
+                self._close_workspace_file_editor(force=True)
+                return
+
         # Send prompt: :w, :wq, :x, :send
         if low in ("w", "wq", "x", "send"):
             self._vim_msg = ""
@@ -9344,6 +9850,12 @@ class OllamaGUI(Window):
             if bits:
                 records.append({"session": session_name, "where": "ComfyUI cfg", "text": "ComfyUI: " + ", ".join(bits), "is_result": False})
 
+        # Session Workspace settings
+        ws_raw = self.session_workspaces.get(session_name)
+        if isinstance(ws_raw, dict) and ws_raw.get("dir"):
+            ws_lbl = f"Workspace: {ws_raw.get('dir')} (enabled={ws_raw.get('enabled')}, mode={ws_raw.get('mode')})"
+            records.append({"session": session_name, "where": "Workspace", "text": ws_lbl, "is_result": False})
+
         # Prompt history & unsent draft
         for h_item in self._get_session_prompt_history(session_name):
             records.append({"session": session_name, "where": "History", "text": h_item, "is_result": False})
@@ -9781,6 +10293,859 @@ class OllamaGUI(Window):
         if ov:
             parts.append("Settings: " + " • ".join(ov))
         return "\n".join(parts)
+
+    # ---------------------------
+    # Session Workspace (local Markdown / text / data folder sandbox)
+    # ---------------------------
+
+    def _session_workspace_config(self, session_name: str | None = None) -> dict[str, object]:
+        sess = session_name if session_name is not None else self.session_var.get()
+        return _sanitize_workspace_config(self.session_workspaces.get(sess, {}))
+
+    def _active_workspace_root(self, session_name: str | None = None) -> Path | None:
+        cfg = self._session_workspace_config(session_name)
+        if not cfg.get("enabled"):
+            return None
+        raw_dir = str(cfg.get("dir") or "").strip()
+        if not raw_dir:
+            return None
+        try:
+            p = Path(raw_dir).expanduser().resolve(strict=True)
+            return p if p.is_dir() else None
+        except Exception:
+            return None
+
+    def _update_workspace_button(self) -> None:
+        if not hasattr(self, "workspace_btn"):
+            return
+        root = self._active_workspace_root()
+        if root is not None:
+            files = _list_workspace_files(root)
+            self.workspace_btn.configure(
+                text=f"\uf07b  Workspace ({len(files)})",
+                style="AccentOutline.TButton",
+            )
+        else:
+            self.workspace_btn.configure(text="\uf07b  Workspace", style="TButton")
+        self._update_skills_button()
+
+    def _workspace_tooltip_text(self) -> str:
+        cfg = self._session_workspace_config()
+        root = self._active_workspace_root()
+        if root is None:
+            return "Session Workspace: OFF (Alt+W) — attach a local folder to read, discuss & save Markdown/data docs"
+        mode_lbl = "YOLO (auto-write + backups)" if cfg.get("mode") == "yolo" else "Approval / Diff"
+        files = _list_workspace_files(root)
+        lines = [
+            f"Session Workspace: ON (Alt+W) — {len(files)} {'doc' if len(files) == 1 else 'docs'}",
+            f"Folder: {root}",
+            f"Save mode: {mode_lbl}",
+        ]
+        if self._editing_workspace_file is not None:
+            lines.append(f"Editing in Prompt: {self._editing_workspace_file.get('rel', '')}")
+        return "\n".join(lines)
+
+    def _ws_edit_label_tooltip(self) -> str:
+        ed = self._editing_workspace_file
+        if not ed:
+            return ""
+        return f"{ed.get('path', '')}\nClick to open in your default external editor"
+
+    def _update_ws_edit_bar_theme(self) -> None:
+        if not hasattr(self, "ws_edit_bar"):
+            return
+        code_bg = self._computed_colors["code_bg"]
+        accent = self._theme["accent"]
+        warn = self._computed_colors["warn"]
+        ws_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        ws_bold = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1), "bold")
+        self.ws_edit_bar.configure(bg=code_bg, highlightbackground=accent)
+        self.ws_edit_label.configure(bg=code_bg, fg=accent, font=ws_bold)
+        self.ws_edit_dirty_lbl.configure(bg=code_bg, fg=warn, font=ws_font)
+
+    def _refresh_ws_edit_dirty_indicator(self) -> None:
+        ed = self._editing_workspace_file
+        if ed is None or not hasattr(self, "ws_edit_dirty_lbl"):
+            return
+        cur = self.prompt_text.get("1.0", "end-1c")
+        is_dirty = cur != str(ed.get("orig_content", ""))
+        self.ws_edit_dirty_lbl.configure(text="● modified" if is_dirty else "")
+
+    def _open_editing_workspace_file_external(self) -> None:
+        ed = self._editing_workspace_file
+        if not ed:
+            return
+        p = ed.get("path")
+        if isinstance(p, Path) and p.is_file():
+            _open_url_in_default_browser(p.as_uri())
+
+    def _open_workspace_file_in_prompt(self, path_or_rel: str, *, create_if_missing: bool = False) -> bool:
+        """Load a Workspace Markdown/text/data file directly into Prompt for Vim/spellcheck editing."""
+        if self._busy:
+            self.status_var.set("Wait for current generation to finish before editing a workspace file")
+            return False
+        sess = self.session_var.get()
+        root = self._active_workspace_root(sess)
+        if root is None:
+            self.status_var.set("Attach a Workspace folder first (Alt+W)")
+            return False
+        target, rel, err = _resolve_workspace_path(
+            root,
+            path_or_rel,
+            must_exist=not create_if_missing,
+            allow_new_default_md=create_if_missing,
+        )
+        if target is None:
+            self.status_var.set(f"Workspace: {err}")
+            return False
+
+        # If switching from another edited workspace file with unsaved edits, confirm first
+        if self._editing_workspace_file is not None:
+            if not self._close_workspace_file_editor(force=False, announce=False):
+                return False
+
+        # Cancel any in-place chat entry edit cleanly
+        if self._pending_edit_turn is not None:
+            self._cancel_edit_turn(restore_draft=True, announce=False)
+
+        if target.is_file():
+            try:
+                content = target.read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                self.status_var.set(f"Could not read {rel}: {exc}")
+                return False
+        else:
+            content = ""
+
+        self._clear_ghost_text()
+        saved_draft = self.prompt_text.get("1.0", "end-1c")
+        self._editing_workspace_file = {
+            "session": sess,
+            "root": root,
+            "path": target,
+            "rel": rel,
+            "orig_content": content,
+            "saved_draft": saved_draft,
+            "is_new": not target.is_file(),
+        }
+        self._set_prompt_content(content)
+        try:
+            self.prompt_text.mark_set("insert", "1.0")
+            self.prompt_text.see("1.0")
+        except Exception:
+            pass
+        if self.vim_mode_var.get():
+            self._set_vim_mode("normal", announce=False)
+        self._update_ws_edit_bar_theme()
+        tag_new = " (new)" if not target.is_file() else ""
+        self.ws_edit_label.configure(text=f"\uf15c  {rel}{tag_new}")
+        self.ws_edit_dirty_lbl.configure(text="")
+        self._set_busy_ui(False)
+        self._layout_body(force=True)
+        self.prompt_text.focus_set()
+        self.status_var.set(f"\uf040  Editing {rel} in Prompt — Ctrl+Enter or :w to save (Esc / :q to close)")
+        return True
+
+    def _save_workspace_file_from_prompt(self, *, close_after: bool = False) -> bool:
+        ed = self._editing_workspace_file
+        if ed is None:
+            return False
+        root = ed["root"]
+        target = ed["path"]
+        rel = str(ed["rel"])
+        assert isinstance(root, Path) and isinstance(target, Path)
+        content = self.prompt_text.get("1.0", "end-1c")
+        if len(content.encode("utf-8")) > WORKSPACE_MAX_WRITE_BYTES:
+            self.status_var.set(f"File exceeds {WORKSPACE_MAX_WRITE_BYTES // 1024} KB safety cap")
+            return False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file():
+                _backup_workspace_file(root, target)
+            target.write_text(content, encoding="utf-8")
+        except Exception as exc:
+            self.status_var.set(f"Failed to save {rel}: {exc}")
+            return False
+        ed["orig_content"] = content
+        ed["is_new"] = False
+        self.ws_edit_label.configure(text=f"\uf15c  {rel}")
+        self._refresh_ws_edit_dirty_indicator()
+        self._update_workspace_button()
+        self.status_var.set(f"\uf0c7  Saved {rel} ({len(content.splitlines())} lines) — {target}")
+        if self.vim_mode_var.get():
+            self._vim_msg = f'"{rel}" {len(content.splitlines())}L written'
+            self._update_vim_bar()
+        if close_after:
+            self._close_workspace_file_editor(force=True, announce=False)
+        return True
+
+    def _save_and_discuss_workspace_file(self) -> None:
+        ed = self._editing_workspace_file
+        if ed is None:
+            return
+        rel = str(ed["rel"])
+        if not self._save_workspace_file_from_prompt(close_after=False):
+            return
+        self._close_workspace_file_editor(force=True, announce=False)
+        self._set_prompt_content(f"I just updated `{rel}` — please read it and ")
+        try:
+            self.prompt_text.mark_set("insert", "end-1c")
+            self.prompt_text.see("end-1c")
+        except Exception:
+            pass
+        if self.vim_mode_var.get():
+            self._set_vim_mode("insert", announce=False)
+        self.prompt_text.focus_set()
+        self.status_var.set(f"\uf0c7  Saved {rel} — continue your prompt to discuss with Ollama")
+
+    def _close_workspace_file_editor(self, *, force: bool = False, announce: bool = True) -> bool:
+        ed = self._editing_workspace_file
+        if ed is None:
+            return True
+        if not force:
+            cur = self.prompt_text.get("1.0", "end-1c")
+            if cur != str(ed.get("orig_content", "")):
+                ans = messagebox.askyesnocancel(
+                    "Unsaved File Changes",
+                    f"Save changes to '{ed['rel']}' before closing?",
+                    parent=self,
+                )
+                if ans is None:
+                    return False
+                if ans is True:
+                    if not self._save_workspace_file_from_prompt(close_after=False):
+                        return False
+        saved_draft = str(ed.get("saved_draft", ""))
+        rel = str(ed.get("rel", ""))
+        self._editing_workspace_file = None
+        self._set_prompt_content(saved_draft)
+        self._set_busy_ui(False)
+        self._layout_body(force=True)
+        if announce:
+            self.status_var.set(f"Closed {rel} — restored chat prompt")
+        self.prompt_text.focus_set()
+        return True
+
+    def _save_latest_reply_to_workspace(self, rel_path: str) -> None:
+        """Save the latest assistant reply directly to `<workspace>/<rel_path>` (respects Approval/Diff vs YOLO)."""
+        sess = self.session_var.get()
+        root = self._active_workspace_root(sess)
+        if root is None:
+            self.status_var.set("Attach a Workspace folder first (Alt+W) to use /save")
+            return
+        if not rel_path.strip():
+            self.status_var.set("Usage: /save <filename.md>")
+            return
+        target, rel, err = _resolve_workspace_path(root, rel_path, must_exist=False, allow_new_default_md=True)
+        if target is None:
+            self.status_var.set(f"/save error: {err}")
+            return
+
+        # Pull latest assistant message cleanly (strip any [thinking] wrapper if present)
+        reply_txt = ""
+        msgs = self.session_messages.get(sess, [])
+        for m in reversed(msgs):
+            if m.get("role") == "assistant" and str(m.get("content") or "").strip():
+                reply_txt = str(m["content"]).strip()
+                break
+        if not reply_txt:
+            raw_tr = self.sessions.get(sess, "")
+            turns = _parse_transcript_turns(raw_tr)
+            if turns:
+                reply_txt = str(turns[-1].get("reply") or "").strip()
+        if not reply_txt:
+            self.status_var.set("No assistant reply found in this session to save")
+            return
+        # Clean leading/trailing blank lines and ensure trailing newline
+        new_content = reply_txt.rstrip() + "\n"
+        if len(new_content.encode("utf-8")) > WORKSPACE_MAX_WRITE_BYTES:
+            self.status_var.set(f"Reply exceeds {WORKSPACE_MAX_WRITE_BYTES // 1024} KB safety cap")
+            return
+
+        existed = target.is_file()
+        old_content = target.read_text(encoding="utf-8", errors="replace") if existed else ""
+        cfg = self._session_workspace_config(sess)
+        mode = str(cfg.get("mode") or "confirm")
+
+        def _commit_save() -> None:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if existed:
+                    _backup_workspace_file(root, target)
+                target.write_text(new_content, encoding="utf-8")
+            except Exception as exc:
+                self.status_var.set(f"Failed to save {rel}: {exc}")
+                return
+            uri = _workspace_file_uri(target)
+            verb = "Updated" if existed else "Created"
+            note = f"\n\n> [!NOTE]\n> **\uf0c7 {verb}:** [{rel}]({uri}) ({len(new_content.splitlines())} lines)\n"
+            self._append_output(note)
+            self._update_workspace_button()
+            self.status_var.set(f"\uf0c7  {verb} {rel} — {target}")
+
+        if mode == "confirm":
+            diff_txt, added, removed = _build_workspace_diff(old_content, new_content, rel)
+            req: dict[str, object] = {
+                "action": "Overwrite" if existed else "Create",
+                "rel": rel,
+                "path": target,
+                "old_content": old_content,
+                "new_content": new_content,
+                "diff": diff_txt,
+                "added": added,
+                "removed": removed,
+                "on_done": lambda ok: _commit_save() if ok else self.status_var.set(f"Cancelled saving {rel}"),
+            }
+            self._open_workspace_approval_dialog(req)
+        else:
+            _commit_save()
+
+    def _request_workspace_write_approval(
+        self,
+        *,
+        action: str,
+        rel: str,
+        target: Path,
+        old_content: str,
+        new_content: str,
+    ) -> bool:
+        """Called from the worker thread in Approval/Diff mode; blocks cleanly until user approves/rejects or stops."""
+        diff_txt, added, removed = _build_workspace_diff(old_content, new_content, rel)
+        ev = threading.Event()
+        req: dict[str, object] = {
+            "action": action,
+            "rel": rel,
+            "path": target,
+            "old_content": old_content,
+            "new_content": new_content,
+            "diff": diff_txt,
+            "added": added,
+            "removed": removed,
+            "event": ev,
+            "approved": False,
+        }
+        self._send_to_queue("workspace_approval", req)
+        while not ev.is_set():
+            if self._cancel_event.is_set():
+                return False
+            ev.wait(0.1)
+        return bool(req.get("approved", False))
+
+    def _open_workspace_approval_dialog(self, req: dict[str, object]) -> None:
+        """Themed Diff & Approval review modal for Workspace writes (default focus on Reject for safety)."""
+        ThemedDropdown.close_any()
+        self._hide_tooltip()
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        success = self._computed_colors["success"]
+        danger = self._computed_colors["danger"]
+        border = self._computed_colors["border_subtle"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+        mono_font = ("monospace", small_sz)
+
+        action = str(req.get("action") or "Write")
+        rel = str(req.get("rel") or "")
+        target = req.get("path")
+        added = int(req.get("added") or 0)
+        removed = int(req.get("removed") or 0)
+        diff_txt = str(req.get("diff") or "")
+        new_content = str(req.get("new_content") or "")
+
+        win = tk.Toplevel(self)
+        win.title(f"Review Workspace Change — {rel}")
+        win.configure(bg=bg)
+        win.geometry("760x500")
+        win.minsize(540, 340)
+        win.transient(self)
+        req["win"] = win
+        self._pending_ws_approval = req
+
+        resolved = [False]
+
+        def _finish(approved: bool) -> None:
+            if resolved[0]:
+                return
+            resolved[0] = True
+            req["approved"] = approved
+            if self._pending_ws_approval is req:
+                self._pending_ws_approval = None
+            ev = req.get("event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            cb = req.get("on_done")
+            if callable(cb):
+                cb(approved)
+
+        win.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+
+        outer = tk.Frame(win, bg=bg)
+        outer.pack(fill="both", expand=True, padx=16, pady=14)
+
+        hdr = tk.Frame(outer, bg=bg)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text="\uf0c7",
+            bg=bg,
+            fg=accent,
+            font=("monospace", ui_sz + 4, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        hdr_info = tk.Frame(hdr, bg=bg)
+        hdr_info.pack(side="left", fill="x", expand=True)
+        delta_txt = f"+{added} / -{removed} lines" if (added or removed) else f"{len(new_content.splitlines())} lines"
+        tk.Label(
+            hdr_info,
+            text=f"{action}  {rel}   ({delta_txt})",
+            bg=bg,
+            fg=text,
+            font=("sans-serif", ui_sz + 1, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            hdr_info,
+            text=str(target or ""),
+            bg=bg,
+            fg=muted,
+            font=("monospace", max(MIN_FONT_SIZE, ui_sz - 2)),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        box = tk.Frame(outer, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
+        box.pack(fill="both", expand=True, pady=(0, 10))
+        sb = ttk.Scrollbar(box, orient="vertical", style="Vertical.TScrollbar")
+        diff_view = tk.Text(
+            box,
+            wrap="none",
+            bg=panel,
+            fg=text,
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=6,
+            font=mono_font,
+            yscrollcommand=sb.set,
+        )
+        sb.configure(command=diff_view.yview)
+        diff_view.tag_configure("diff_add", foreground=success, background=_blend_hex(panel, success, 0.14))
+        diff_view.tag_configure("diff_del", foreground=danger, background=_blend_hex(panel, danger, 0.14))
+        diff_view.tag_configure("diff_hunk", foreground=accent, font=("monospace", small_sz, "bold"))
+        diff_view.tag_configure("diff_hdr", foreground=muted, font=("monospace", small_sz, "bold"))
+
+        display_text = diff_txt if diff_txt.strip() else new_content
+        if diff_txt.strip():
+            for ln in display_text.splitlines(keepends=True):
+                if ln.startswith(("+++", "---")):
+                    diff_view.insert("end", ln, ("diff_hdr",))
+                elif ln.startswith("@@"):
+                    diff_view.insert("end", ln, ("diff_hunk",))
+                elif ln.startswith("+"):
+                    diff_view.insert("end", ln, ("diff_add",))
+                elif ln.startswith("-"):
+                    diff_view.insert("end", ln, ("diff_del",))
+                else:
+                    diff_view.insert("end", ln)
+        else:
+            for ln in display_text.splitlines(keepends=True):
+                diff_view.insert("end", f"+ {ln}", ("diff_add",))
+        diff_view.configure(state="disabled")
+        diff_view.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        bot = tk.Frame(outer, bg=bg)
+        bot.pack(fill="x")
+        tk.Label(
+            bot,
+            text="Existing files are also backed up automatically in .ollama-gui-backups/",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 2)),
+        ).pack(side="left")
+        reject_btn = ttk.Button(bot, text="\uf00d  Reject", command=lambda: _finish(False), style="Secondary.TButton")
+        reject_btn.pack(side="right", padx=(8, 0))
+        ttk.Button(bot, text="\uf00c  Approve & Save", command=lambda: _finish(True), style="Accent.TButton").pack(
+            side="right"
+        )
+
+        win.bind("<Escape>", lambda _e: (_finish(False), "break")[1])
+        self._center_dialog(win)
+        win.grab_set()
+        reject_btn.focus_set()
+        win.after_idle(reject_btn.focus_set)
+
+    def _open_workspace_dialog(self) -> str:
+        """Open per-session Workspace settings & file browser modal (Alt+W)."""
+        ThemedDropdown.close_any()
+        self._close_slash_popup()
+        self._close_ac_popup()
+        self._close_history_popup()
+        self._hide_tooltip()
+
+        if self._workspace_win is not None:
+            try:
+                if self._workspace_win.winfo_exists():
+                    self._workspace_win.lift()
+                    self._workspace_win.focus_force()
+                    return "break"
+            except Exception:
+                self._workspace_win = None
+
+        sess = self.session_var.get()
+        if not sess:
+            self.status_var.set("Select or create a session first")
+            return "break"
+        cfg = self._session_workspace_config(sess)
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        border = self._computed_colors["border_subtle"]
+        dark_fg = self._computed_colors["dark_fg"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+        mono_font = ("monospace", small_sz)
+
+        win = tk.Toplevel(self)
+        self._workspace_win = win
+        win.title(f"Workspace — {sess}")
+        win.configure(bg=bg)
+        win.geometry("760x540")
+        win.minsize(600, 400)
+        win.transient(self)
+
+        def _close() -> None:
+            self._workspace_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+
+        outer = tk.Frame(win, bg=bg)
+        outer.pack(fill="both", expand=True, padx=16, pady=14)
+
+        # Header
+        hdr = tk.Frame(outer, bg=bg)
+        hdr.pack(fill="x", pady=(0, 10))
+        tk.Label(hdr, text="\uf07b", bg=bg, fg=accent, font=("monospace", ui_sz + 5, "bold")).pack(
+            side="left", padx=(0, 8)
+        )
+        hdr_txt = tk.Frame(hdr, bg=bg)
+        hdr_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            hdr_txt,
+            text=f"Session Workspace — {sess}",
+            bg=bg,
+            fg=accent,
+            font=("sans-serif", ui_sz + 1, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            hdr_txt,
+            text="Local sandbox for Markdown, text, and data files (.md, .txt, .json, .yaml, .toml, .csv, etc.)",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 2)),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        dir_var = tk.StringVar(value=str(cfg.get("dir") or ""))
+        enabled_var = tk.BooleanVar(value=bool(cfg.get("enabled", False)))
+        mode_var = tk.StringVar(value=str(cfg.get("mode") or "confirm"))
+        filter_var = tk.StringVar(value="")
+
+        # Folder picker row
+        folder_row = tk.Frame(outer, bg=bg)
+        folder_row.pack(fill="x", pady=(0, 8))
+        tk.Label(folder_row, text="Folder:", bg=bg, fg=text, font=("sans-serif", small_sz, "bold")).pack(
+            side="left", padx=(0, 6)
+        )
+        dir_entry = tk.Entry(
+            folder_row,
+            textvariable=dir_var,
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=dark_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=mono_font,
+        )
+        dir_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+
+        def _persist_ws(*, announce: bool = True) -> Path | None:
+            raw_d = dir_var.get().strip()
+            if not raw_d:
+                enabled_var.set(False)
+                self.session_workspaces.pop(sess, None)
+                self._dirty_sessions.add(sess)
+                self._save_config()
+                self._update_workspace_button()
+                if announce:
+                    self.status_var.set(f"Workspace detached from '{sess}' — saved")
+                return None
+            p = Path(raw_d).expanduser()
+            if not p.is_dir():
+                if announce:
+                    self.status_var.set(f"Folder not found: {p}")
+                return None
+            canon = p.resolve()
+            dir_var.set(str(canon))
+            self.session_workspaces[sess] = _sanitize_workspace_config(
+                {"dir": str(canon), "mode": mode_var.get(), "enabled": enabled_var.get()}
+            )
+            self._dirty_sessions.add(sess)
+            self._save_config()
+            self._update_workspace_button()
+            if announce:
+                st_lbl = "ON" if enabled_var.get() else "OFF"
+                m_lbl = "YOLO" if mode_var.get() == "yolo" else "Approval / Diff"
+                self.status_var.set(f"\uf07b  Workspace {st_lbl} ({canon.name} • {m_lbl}) — saved")
+            return canon
+
+        def _browse_folder() -> None:
+            init_d = dir_var.get().strip() or str(Path.home())
+            if not Path(init_d).expanduser().is_dir():
+                init_d = str(Path.home())
+            chosen = filedialog.askdirectory(parent=win, initialdir=init_d, title=f"Choose Workspace Folder for {sess}")
+            if chosen:
+                dir_var.set(chosen)
+                enabled_var.set(True)
+                _persist_ws(announce=True)
+                _refresh_file_list()
+
+        def _open_folder_external() -> None:
+            raw_d = dir_var.get().strip()
+            if raw_d and Path(raw_d).expanduser().is_dir():
+                _open_url_in_default_browser(Path(raw_d).expanduser().resolve().as_uri())
+
+        def _detach_folder() -> None:
+            if self._editing_workspace_file is not None and self._editing_workspace_file.get("session") == sess:
+                if not self._close_workspace_file_editor(force=False, announce=False):
+                    return
+            dir_var.set("")
+            enabled_var.set(False)
+            _persist_ws(announce=True)
+            _refresh_file_list()
+
+        ttk.Button(folder_row, text="Browse…", command=_browse_folder, style="TButton").pack(side="left", padx=(0, 4))
+        ttk.Button(folder_row, text="\uf08e", command=_open_folder_external, style="TButton", width=3).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(folder_row, text="Detach", command=_detach_folder, style="Secondary.TButton").pack(side="left")
+
+        # Enable + Mode selector row
+        mode_row = tk.Frame(outer, bg=bg)
+        mode_row.pack(fill="x", pady=(0, 10))
+        enable_cb = ttk.Checkbutton(
+            mode_row,
+            text="Enable Workspace for this session",
+            variable=enabled_var,
+            command=lambda: (_persist_ws(announce=True), _refresh_file_list()),
+            cursor="hand2",
+        )
+        enable_cb.pack(side="left", padx=(0, 16))
+        tk.Label(mode_row, text="Write Mode:", bg=bg, fg=muted, font=("sans-serif", small_sz, "bold")).pack(
+            side="left", padx=(0, 6)
+        )
+        rb_confirm = ttk.Radiobutton(
+            mode_row,
+            text="Approval / Diff",
+            variable=mode_var,
+            value="confirm",
+            command=lambda: _persist_ws(announce=True),
+            cursor="hand2",
+        )
+        rb_confirm.pack(side="left", padx=(0, 10))
+        self._attach_tooltip(rb_confirm, "Show a unified diff confirmation modal before Ollama saves or edits any file")
+        rb_yolo = ttk.Radiobutton(
+            mode_row,
+            text="YOLO (auto-save + backups)",
+            variable=mode_var,
+            value="yolo",
+            command=lambda: _persist_ws(announce=True),
+            cursor="hand2",
+        )
+        rb_yolo.pack(side="left")
+        self._attach_tooltip(rb_yolo, "Write immediately on explicit save directive (still saves rolling backups in .ollama-gui-backups/)")
+
+        # Filter + File count bar
+        flt_row = tk.Frame(outer, bg=bg)
+        flt_row.pack(fill="x", pady=(0, 6))
+        tk.Label(flt_row, text="\uf002", bg=bg, fg=accent, font=mono_font).pack(side="left", padx=(0, 6))
+        flt_entry = tk.Entry(
+            flt_row,
+            textvariable=filter_var,
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=dark_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=mono_font,
+            width=28,
+        )
+        flt_entry.pack(side="left", ipady=2, padx=(0, 10))
+        file_count_lbl = tk.Label(flt_row, text="", bg=bg, fg=muted, font=("sans-serif", small_sz))
+        file_count_lbl.pack(side="right")
+
+        # File Browser Treeview
+        tree_wrap = tk.Frame(outer, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
+        tree_wrap.pack(fill="both", expand=True, pady=(0, 10))
+        tree_sb = ttk.Scrollbar(tree_wrap, orient="vertical", style="Vertical.TScrollbar")
+        tree = ttk.Treeview(
+            tree_wrap,
+            columns=("file", "size", "tokens"),
+            show="headings",
+            selectmode="browse",
+            yscrollcommand=tree_sb.set,
+        )
+        tree_sb.configure(command=tree.yview)
+        tree.heading("file", text="Document", anchor="w")
+        tree.heading("size", text="Size", anchor="e")
+        tree.heading("tokens", text="~Tokens", anchor="e")
+        tree.column("file", width=470, minwidth=200, stretch=True)
+        tree.column("size", width=90, minwidth=65, stretch=False, anchor="e")
+        tree.column("tokens", width=90, minwidth=65, stretch=False, anchor="e")
+        tree.pack(side="left", fill="both", expand=True)
+        tree_sb.pack(side="right", fill="y")
+
+        iid_to_file: dict[str, dict[str, object]] = {}
+
+        def _fmt_size(n: int) -> str:
+            if n < 1024:
+                return f"{n} B"
+            if n < 1024 * 1024:
+                return f"{n / 1024:.1f} KB"
+            return f"{n / (1024 * 1024):.1f} MB"
+
+        def _refresh_file_list(_e: object = None) -> None:
+            tree.delete(*tree.get_children())
+            iid_to_file.clear()
+            raw_d = dir_var.get().strip()
+            if not raw_d or not Path(raw_d).expanduser().is_dir():
+                file_count_lbl.configure(text="No folder attached")
+                return
+            all_files = _list_workspace_files(Path(raw_d).expanduser())
+            q = filter_var.get().strip().lower()
+            shown = [f for f in all_files if (not q or q in str(f["rel"]).lower())]
+            for idx, item in enumerate(shown):
+                iid = f"wsf_{idx}"
+                iid_to_file[iid] = item
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(str(item["rel"]), _fmt_size(int(item["size"])), f"~{int(item['est_tokens']):,}"),
+                )
+            file_count_lbl.configure(text=f"{len(shown)} of {len(all_files)} docs")
+
+        def _selected_item() -> dict[str, object] | None:
+            sel = tree.selection()
+            return iid_to_file.get(sel[0]) if sel else None
+
+        def _edit_selected(_e: object = None) -> None:
+            item = _selected_item()
+            if not item:
+                return
+            if not enabled_var.get():
+                enabled_var.set(True)
+            _persist_ws(announce=False)
+            rel = str(item["rel"])
+            _close()
+            self._open_workspace_file_in_prompt(rel, create_if_missing=False)
+
+        def _open_selected_external() -> None:
+            item = _selected_item()
+            if not item:
+                return
+            _open_url_in_default_browser(str(item["uri"]))
+
+        def _discuss_selected() -> None:
+            item = _selected_item()
+            if not item:
+                return
+            if not enabled_var.get():
+                enabled_var.set(True)
+            _persist_ws(announce=False)
+            rel = str(item["rel"])
+            _close()
+            self._set_prompt_content(f"/read {rel} ")
+            try:
+                self.prompt_text.mark_set("insert", "end-1c")
+            except Exception:
+                pass
+            if self.vim_mode_var.get():
+                self._set_vim_mode("insert", announce=False)
+            self.prompt_text.focus_set()
+            self.status_var.set(f"Ready to discuss {rel} — press Ctrl+Enter or add a question")
+
+        def _new_file_in_prompt() -> None:
+            root = _persist_ws(announce=False)
+            if root is None:
+                self.status_var.set("Choose a Workspace folder first")
+                return
+            if not enabled_var.get():
+                enabled_var.set(True)
+                _persist_ws(announce=False)
+            fname = simpledialog.askstring(
+                "New Workspace Document",
+                "Filename (relative to workspace, defaults to .md):",
+                initialvalue="plan.md",
+                parent=win,
+            )
+            if not fname or not fname.strip():
+                return
+            _close()
+            self._open_workspace_file_in_prompt(fname.strip(), create_if_missing=True)
+
+        # Action row
+        act_row = tk.Frame(outer, bg=bg)
+        act_row.pack(fill="x")
+        ttk.Button(act_row, text="\uf040  Edit in Prompt", command=_edit_selected, style="Accent.TButton").pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(act_row, text="\uf075  Discuss", command=_discuss_selected, style="TButton").pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(act_row, text="\uf08e  Open External", command=_open_selected_external, style="TButton").pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(act_row, text="+ New Doc…", command=_new_file_in_prompt, style="TButton").pack(side="left")
+
+        close_btn = ttk.Button(act_row, text="\uf00d  Close", command=_close, style="Secondary.TButton")
+        close_btn.pack(side="right")
+
+        dir_entry.bind("<Return>", lambda _e: (_persist_ws(announce=True), _refresh_file_list(), "break")[2])
+        flt_entry.bind("<KeyRelease>", _refresh_file_list)
+        tree.bind("<Double-Button-1>", _edit_selected)
+        tree.bind("<Return>", _edit_selected)
+        win.bind("<Escape>", lambda _e: (_close(), "break")[1])
+
+        _refresh_file_list()
+        self._center_dialog(win)
+        close_btn.focus_set()
+        win.after_idle(close_btn.focus_set)
+        return "break"
 
     def _on_comfy_toggled(self) -> None:
         enabled = bool(self.comfy_var.get())
@@ -10422,18 +11787,29 @@ class OllamaGUI(Window):
         rail_w = max(26, int(round(24 * self._ui_scaling)))
         rail_x = scroll_x - rail_w
         p_text_w = max(80, rail_x - text_left - 2)
+        pt_top = p_text_y
+        pt_avail_h = p_text_h
+        if self._editing_workspace_file is not None and hasattr(self, "ws_edit_bar"):
+            ws_h = max(28, self.ws_edit_bar.winfo_reqheight(), int(round(26 * self._ui_scaling)))
+            self._place_if_changed(self.ws_edit_bar, text_left, p_text_y, max(80, right_edge - text_left), ws_h)
+            pt_top = p_text_y + ws_h + 3
+            pt_avail_h = max(24, p_text_h - ws_h - 3)
+        else:
+            if hasattr(self, "ws_edit_bar"):
+                self.ws_edit_bar.place_forget()
+                self._place_cache.pop(self.ws_edit_bar, None)
         if self.vim_mode_var.get() and hasattr(self, "vim_bar"):
             vim_h = max(22, int(round(20 * self._ui_scaling)))
-            pt_h = max(20, p_text_h - vim_h - 1)
-            self._place_if_changed(self.prompt_text, text_left, p_text_y, p_text_w, pt_h)
-            self._place_if_changed(self.vim_bar, text_left, p_text_y + pt_h + 1, p_text_w, vim_h)
+            pt_h = max(20, pt_avail_h - vim_h - 1)
+            self._place_if_changed(self.prompt_text, text_left, pt_top, p_text_w, pt_h)
+            self._place_if_changed(self.vim_bar, text_left, pt_top + pt_h + 1, p_text_w, vim_h)
         else:
             if hasattr(self, "vim_bar"):
                 self.vim_bar.place_forget()
                 self._place_cache.pop(self.vim_bar, None)
-            self._place_if_changed(self.prompt_text, text_left, p_text_y, p_text_w, p_text_h)
-        self._place_if_changed(self.prompt_rail, rail_x, p_text_y, rail_w, p_text_h)
-        self._place_if_changed(self.prompt_scroll, scroll_x, p_text_y, sb_w, p_text_h)
+            self._place_if_changed(self.prompt_text, text_left, pt_top, p_text_w, pt_avail_h)
+        self._place_if_changed(self.prompt_rail, rail_x, pt_top, rail_w, pt_avail_h)
+        self._place_if_changed(self.prompt_scroll, scroll_x, pt_top, sb_w, pt_avail_h)
 
         # Vertical sash between Response (top) and Prompt (bottom)
         sash_y = prompt_top - 7
@@ -10730,6 +12106,11 @@ class OllamaGUI(Window):
                     for img_u in payload:
                         if isinstance(img_u, str) and img_u:
                             self._request_image_load(img_u)
+            elif message_type == "workspace_approval":
+                if isinstance(payload, dict):
+                    self._open_workspace_approval_dialog(payload)
+            elif message_type == "workspace_refresh":
+                self._update_workspace_button()
 
         # Keep processing messages regularly.
         self.after(100, self._process_queue)
@@ -11188,6 +12569,12 @@ class OllamaGUI(Window):
         if hasattr(self, "submit_btn"):
             if busy:
                 self.submit_btn.configure(text="\uf04d  Stop", style="Danger.TButton", command=self._on_stop_generation)
+            elif self._editing_workspace_file is not None:
+                self.submit_btn.configure(
+                    text="\uf0c7  Save File",
+                    style="Accent.TButton",
+                    command=lambda: self._save_workspace_file_from_prompt(close_after=False),
+                )
             elif self._pending_edit_turn is not None:
                 self.submit_btn.configure(text="\uf040  Update", style="Accent.TButton", command=self._on_generate)
             else:
@@ -11203,6 +12590,19 @@ class OllamaGUI(Window):
             return "break"
         self._cancel_event.set()
         self.status_var.set("Stopping generation...")
+        pend_ap = self._pending_ws_approval
+        if pend_ap is not None:
+            pend_ap["approved"] = False
+            ev = pend_ap.get("event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+            w = pend_ap.get("win")
+            if w is not None:
+                try:
+                    w.destroy()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            self._pending_ws_approval = None
         resp = self._active_resp
         self._active_resp = None
         if resp is not None:
@@ -11443,6 +12843,11 @@ class OllamaGUI(Window):
         if not self.session_var.get():
             self.status_var.set("Select or create a session first")
             return
+        # If editing a Workspace file in Prompt, Ctrl+Enter saves the file instead of sending it to Ollama!
+        if self._editing_workspace_file is not None and not direct_web_search:
+            self._save_workspace_file_from_prompt(close_after=False)
+            return
+
         raw_prompt = self.prompt_text.get("1.0", "end").strip()
         if not raw_prompt:
             messagebox.showwarning("Prompt required", "Please enter a prompt.")
@@ -11477,6 +12882,41 @@ class OllamaGUI(Window):
         if slash_cmd == "/spell":
             self._clear_prompt_after_send()
             self._toggle_spellcheck()
+            return
+        if slash_cmd == "/ws":
+            self._clear_prompt_after_send()
+            self._open_workspace_dialog()
+            return
+        if slash_cmd == "/edit":
+            if not slash_arg:
+                self._open_workspace_dialog()
+                return
+            self._clear_prompt_after_send()
+            self._open_workspace_file_in_prompt(slash_arg, create_if_missing=True)
+            return
+        if slash_cmd == "/open":
+            root = self._active_workspace_root()
+            if root is None:
+                self.status_var.set("Attach a Workspace folder first (Alt+W) to use /open")
+                return
+            if not slash_arg:
+                _open_url_in_default_browser(root.as_uri())
+                self._clear_prompt_after_send()
+                return
+            target, rel, err = _resolve_workspace_path(root, slash_arg, must_exist=True)
+            if target is None:
+                self.status_var.set(f"/open error: {err}")
+                return
+            self._clear_prompt_after_send()
+            _open_url_in_default_browser(target.as_uri())
+            self.status_var.set(f"\uf08e  Opened {rel} ({target})")
+            return
+        if slash_cmd == "/save":
+            if not slash_arg:
+                self.status_var.set("Usage: /save <filename.md>")
+                return
+            self._clear_prompt_after_send()
+            self._save_latest_reply_to_workspace(slash_arg)
             return
         if slash_cmd == "/workflow":
             if not slash_arg:
@@ -11536,9 +12976,26 @@ class OllamaGUI(Window):
         if slash_cmd == "/web" and not self.auto_search_var.get():
             self.status_var.set("Enable \uf0ac Online (Ctrl+Shift+W) first to use /web")
             return
+        if slash_cmd == "/read":
+            ws_root = self._active_workspace_root()
+            if ws_root is None:
+                self.status_var.set("Attach a Workspace folder first (Alt+W) to use /read")
+                return
+            if not slash_arg:
+                self.status_var.set("Usage: /read <filename.md> [optional question]")
+                return
 
         prompt = slash_arg if (slash_cmd in ("/draw", "/prompt", "/pic", "/web") and slash_arg) else raw_prompt
-        if slash_cmd == "/draw" and not slash_arg:
+        if slash_cmd == "/read":
+            parts_r = slash_arg.split(None, 1)
+            fname_r = parts_r[0]
+            q_r = parts_r[1].strip() if len(parts_r) > 1 else ""
+            prompt = (
+                f"Read `{fname_r}` from our workspace and {q_r}"
+                if q_r
+                else f"Read `{fname_r}` from our workspace and summarize its key points so we can discuss it."
+            )
+        elif slash_cmd == "/draw" and not slash_arg:
             prompt = "Render the image prompt we just discussed in ComfyUI."
         elif slash_cmd in ("/prompt", "/pic", "/web") and not slash_arg:
             self.status_var.set(f"Usage: {slash_cmd} <your request>")
@@ -11553,6 +13010,8 @@ class OllamaGUI(Window):
         # When Online is enabled, Wikimedia photo lookup & og:image extraction are enabled automatically
         images_enabled = online_enabled
         comfy_enabled = bool(self.comfy_var.get())
+        ws_root_active = self._active_workspace_root()
+        ws_enabled = ws_root_active is not None
         if direct_web_search and online_enabled:
             search_mode = "direct"
         elif online_enabled:
@@ -11566,6 +13025,7 @@ class OllamaGUI(Window):
             online_enabled=online_enabled,
             images_enabled=images_enabled,
             comfy_enabled=comfy_enabled,
+            workspace_enabled=ws_enabled,
         )
 
         session_name = self.session_var.get()
@@ -11604,6 +13064,7 @@ class OllamaGUI(Window):
         history = edit_hist_override if edit_hist_override is not None else list(self.session_messages.get(session_name, []))
         skill_paths = list(self.session_skills.get(session_name, []))
         comfy_cfg = self._session_comfy_config(session_name) if comfy_enabled else None
+        ws_cfg = self._session_workspace_config(session_name) if ws_enabled else None
         last_ctx_used = int(self.session_ctx_used.get(session_name, 0))
         ctx_limit = self._active_ctx_limit()
         self.prompt_text.focus_set()
@@ -11617,6 +13078,7 @@ class OllamaGUI(Window):
                 images_enabled,
                 comfy_enabled,
                 comfy_cfg,
+                ws_cfg,
                 tool_route,
                 self._model_supports_tools,
                 session_name,
@@ -11862,9 +13324,11 @@ class OllamaGUI(Window):
         images_enabled: bool = False,
         comfy_enabled: bool = False,
         comfy_cfg: dict[str, object] | None = None,
+        ws_cfg: dict[str, object] | None = None,
+        allow_ws_write: bool = False,
         session_name: str = "",
     ) -> tuple[str, str]:
-        """Execute web search, page fetch, Wikimedia image search, or ComfyUI image generation."""
+        """Execute web search, page fetch, Wikimedia image search, ComfyUI image generation, or Workspace doc tools."""
         if isinstance(raw_args, str):
             try:
                 args = json.loads(raw_args)
@@ -12219,6 +13683,169 @@ class OllamaGUI(Window):
                 callout = f"> [!WARNING]\n> **Could not read {host} ({err_short})**.\n\n"
                 return f"Could not fetch {target_url}: {err_short}. Use available search snippets instead.", callout
 
+        # Workspace document tools (strictly jailed to session workspace folder & allowed Markdown/text/data extensions)
+        is_ws_list = norm_fn in ("list_workspace_files", "list_files", "workspace_list", "ls_workspace")
+        is_ws_read = norm_fn in ("read_workspace_file", "read_file", "read_doc", "open_file")
+        is_ws_write = norm_fn in ("write_workspace_file", "write_file", "save_file", "create_file", "save_workspace_file")
+        is_ws_edit = norm_fn in ("edit_workspace_file", "edit_file", "update_file", "replace_in_file")
+        is_ws_append = norm_fn in ("append_workspace_file", "append_file", "append_to_file")
+
+        if is_ws_list or is_ws_read or is_ws_write or is_ws_edit or is_ws_append:
+            ws_dir_raw = str((ws_cfg or {}).get("dir") or "").strip() if isinstance(ws_cfg, dict) else ""
+            if not (ws_cfg and ws_cfg.get("enabled") and ws_dir_raw):
+                return "Session Workspace is not enabled. Ask the user to attach a Workspace folder (Alt+W).", ""
+            ws_root = Path(ws_dir_raw).expanduser()
+            ws_mode = str(ws_cfg.get("mode") or "confirm").strip().lower()
+
+            if is_ws_list:
+                subdir = str(args.get("subdir") or "").strip()
+                self._send_to_queue("status", "\uf07b  Listing workspace documents...")
+                files = _list_workspace_files(ws_root, subdir=subdir)
+                if not files:
+                    return (
+                        f"Workspace ({ws_root.name}) currently has 0 allowed Markdown/text/data files"
+                        + (f" under '{subdir}'." if subdir else "."),
+                        "",
+                    )
+                lines = [f"[Workspace files in {ws_root.name} ({len(files)} docs)]"]
+                for idx, item in enumerate(files, start=1):
+                    lines.append(
+                        f"{idx}. [{item['rel']}]({item['uri']}) — {int(item['size']):,} B (~{int(item['est_tokens']):,} tok)"
+                    )
+                callout = f"> [!NOTE]\n> **\uf07b Workspace:** Listed {len(files)} {'document' if len(files) == 1 else 'documents'}\n\n"
+                return "\n".join(lines), callout
+
+            if is_ws_read:
+                rel_in = str(args.get("path") or args.get("file") or args.get("filename") or "").strip()
+                target, rel, err = _resolve_workspace_path(ws_root, rel_in, must_exist=True)
+                if target is None:
+                    return f"Cannot read workspace file: {err}", f"> [!WARNING]\n> **Workspace read blocked:** {err}\n\n"
+                self._send_to_queue("status", f"\uf15c  Reading {rel}...")
+                try:
+                    raw_txt = target.read_text(encoding="utf-8", errors="replace")
+                except Exception as exc:
+                    return f"Failed to read {rel}: {exc}", f"> [!WARNING]\n> **Could not read {rel}:** {exc}\n\n"
+                all_lines = raw_txt.splitlines()
+                total_lines = len(all_lines)
+                try:
+                    s_ln = max(1, int(args.get("start_line") or 1))
+                except (TypeError, ValueError):
+                    s_ln = 1
+                try:
+                    e_ln = int(args.get("end_line") or 0)
+                except (TypeError, ValueError):
+                    e_ln = 0
+                if e_ln <= 0 or e_ln > total_lines:
+                    e_ln = total_lines
+                sliced = "\n".join(all_lines[s_ln - 1 : e_ln])
+                trunc_note = ""
+                if len(sliced) > WORKSPACE_MAX_READ_CHARS:
+                    sliced = sliced[:WORKSPACE_MAX_READ_CHARS]
+                    trunc_note = f"\n\n[Truncated at {WORKSPACE_MAX_READ_CHARS:,} chars — use start_line/end_line to read further.]"
+                uri = _workspace_file_uri(target)
+                callout = f"> [!NOTE]\n> **\uf15c Read:** [{rel}]({uri}) ({total_lines} lines)\n\n"
+                header = f"[Workspace file: [{rel}]({uri}) | lines {s_ln}–{e_ln} of {total_lines}]\n"
+                return header + sliced + trunc_note, callout
+
+            # Write / Edit / Append tools require write arming on this turn
+            if not allow_ws_write:
+                return (
+                    "File writes are read-only during general discussion. Do not modify files until the user "
+                    "explicitly asks to save, write, create, update, or append to a document.",
+                    "",
+                )
+
+            rel_in = str(args.get("path") or args.get("file") or args.get("filename") or "").strip()
+            target, rel, err = _resolve_workspace_path(
+                ws_root,
+                rel_in,
+                must_exist=is_ws_edit,
+                allow_new_default_md=(is_ws_write or is_ws_append),
+            )
+            if target is None:
+                return f"Cannot write workspace file: {err}", f"> [!WARNING]\n> **Workspace write blocked:** {err}\n\n"
+
+            existed = target.is_file()
+            old_content = ""
+            if existed:
+                try:
+                    old_content = target.read_text(encoding="utf-8", errors="replace")
+                except Exception as exc:
+                    return f"Failed to read existing {rel}: {exc}", ""
+
+            if is_ws_write:
+                new_content = str(args.get("content") if args.get("content") is not None else "")
+                action_lbl = "Overwrite" if existed else "Create"
+            elif is_ws_append:
+                add_txt = str(args.get("content") if args.get("content") is not None else "")
+                if not add_txt:
+                    return "append_workspace_file requires non-empty `content`.", ""
+                sep = "" if (not old_content or old_content.endswith("\n")) else "\n"
+                new_content = old_content + sep + add_txt
+                action_lbl = "Append" if existed else "Create"
+            else:  # is_ws_edit
+                old_snip = str(args.get("old_text") if args.get("old_text") is not None else "")
+                new_snip = str(args.get("new_text") if args.get("new_text") is not None else "")
+                if not old_snip:
+                    return "edit_workspace_file requires non-empty `old_text`.", ""
+                occ = old_content.count(old_snip)
+                if occ == 0:
+                    return (
+                        f"Could not find `old_text` in {rel}. Read the file first and copy the exact surrounding text.",
+                        f"> [!WARNING]\n> **Edit failed on {rel}:** snippet not found.\n\n",
+                    )
+                if occ > 1:
+                    return (
+                        f"`old_text` matched {occ} places in {rel}. Include more surrounding lines so it matches uniquely.",
+                        f"> [!WARNING]\n> **Edit failed on {rel}:** snippet matched {occ} places.\n\n",
+                    )
+                new_content = old_content.replace(old_snip, new_snip, 1)
+                action_lbl = "Edit"
+
+            if len(new_content.encode("utf-8")) > WORKSPACE_MAX_WRITE_BYTES:
+                return f"Write rejected: content exceeds {WORKSPACE_MAX_WRITE_BYTES // 1024} KB safety limit.", ""
+
+            if ws_mode == "confirm":
+                self._send_to_queue("status", f"\uf0c7  Waiting for approval to {action_lbl.lower()} {rel}...")
+                approved = self._request_workspace_write_approval(
+                    action=action_lbl,
+                    rel=rel,
+                    target=target,
+                    old_content=old_content,
+                    new_content=new_content,
+                )
+                if not approved:
+                    self._send_to_queue("status", f"Rejected {action_lbl.lower()} on {rel}")
+                    callout = f"> [!WARNING]\n> **\uf00d Skipped {action_lbl.lower()}:** `{rel}` (rejected by user)\n\n"
+                    return (
+                        f"User rejected the proposed {action_lbl.lower()} to {rel}. "
+                        "Do not retry immediately — acknowledge cleanly and ask how they want to adjust it.",
+                        callout,
+                    )
+
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if existed:
+                    _backup_workspace_file(ws_root, target)
+                target.write_text(new_content, encoding="utf-8")
+            except Exception as exc:
+                return f"Failed to write {rel}: {exc}", f"> [!WARNING]\n> **Write failed ({rel}):** {exc}\n\n"
+
+            self._send_to_queue("workspace_refresh", None)
+            uri = _workspace_file_uri(target)
+            _d, added_l, removed_l = _build_workspace_diff(old_content, new_content, rel)
+            delta = f"+{added_l}/-{removed_l} lines" if existed else f"{len(new_content.splitlines())} lines"
+            past = {"Create": "Created", "Overwrite": "Updated", "Edit": "Edited", "Append": "Appended to"}.get(
+                action_lbl, "Saved"
+            )
+            self._send_to_queue("status", f"\uf0c7  {past} {rel} ({delta})")
+            callout = f"> [!NOTE]\n> **\uf0c7 {past}:** [{rel}]({uri}) ({delta})\n\n"
+            return (
+                f"{past} [{rel}]({uri}) successfully ({delta}). "
+                f"Reference it in your reply using the exact link [{rel}]({uri}).",
+                callout,
+            )
+
         return f"Unknown tool: {fn_name}", ""
 
     def _generate_with_optional_search(
@@ -12230,6 +13857,7 @@ class OllamaGUI(Window):
         images_enabled: bool,
         comfy_enabled: bool,
         comfy_cfg: dict[str, object] | None,
+        ws_cfg: dict[str, object] | None,
         tool_route: dict[str, object] | None,
         model_supports_tools: bool,
         session_name: str,
@@ -12321,11 +13949,13 @@ class OllamaGUI(Window):
             self._send_to_queue("done", "cancelled")
             return
 
+        ws_enabled_turn = bool(ws_cfg and ws_cfg.get("enabled") and str(ws_cfg.get("dir") or "").strip())
         effective_skill_paths = _merge_effective_skill_paths(
             skill_paths,
             online_enabled=(search_mode != "off"),
             images_enabled=images_enabled,
             comfy_enabled=comfy_enabled,
+            workspace_enabled=ws_enabled_turn,
         )
         skill_sys_msg, skill_tokens = _build_skill_system_message(effective_skill_paths)
 
@@ -12374,14 +14004,20 @@ class OllamaGUI(Window):
         allow_web_imgs = bool(route.get("allow_web_images", False)) and allow_web and images_enabled
         allow_comfy = bool(route.get("allow_comfy", False)) and comfy_enabled and model_supports_tools
         require_comfy = bool(route.get("require_comfy", False)) and allow_comfy
+        allow_ws_read = bool(route.get("allow_ws_read", False)) and ws_enabled_turn and model_supports_tools
+        allow_ws_write = bool(route.get("allow_ws_write", False)) and allow_ws_read
         route_hint = str(route.get("mode_hint") or "").strip()
 
-        use_any_tools = allow_web or allow_comfy
+        use_any_tools = allow_web or allow_comfy or allow_ws_read
         active_tool_schemas: list[dict[str, object]] = []
         if allow_web:
             active_tool_schemas.extend(OLLAMA_WEB_TOOLS)
             if allow_web_imgs:
                 active_tool_schemas.append(OLLAMA_IMAGE_TOOL)
+        if allow_ws_read:
+            active_tool_schemas.extend(OLLAMA_WORKSPACE_READ_TOOLS)
+            if allow_ws_write:
+                active_tool_schemas.extend(OLLAMA_WORKSPACE_WRITE_TOOLS)
         comfy_wf_names = [p.stem for p in _discover_comfy_workflows()] if allow_comfy else []
         comfy_default_wf = Path(str((comfy_cfg or {}).get("workflow") or "")).stem if comfy_cfg else ""
         if allow_comfy:
@@ -12429,6 +14065,26 @@ class OllamaGUI(Window):
                 "place the exact ready-to-render prompt inside a fenced ```prompt block (prompt text only, no extra commentary inside the block) "
                 "so the user can render or copy it in one click."
             )
+        if allow_ws_read and ws_cfg:
+            ws_root_p = Path(str(ws_cfg.get("dir") or "")).expanduser()
+            ws_files = _list_workspace_files(ws_root_p, max_files=30)
+            if ws_files:
+                file_summary = ", ".join(str(f["rel"]) for f in ws_files[:25])
+                if len(ws_files) > 25:
+                    file_summary += f" (+{len(ws_files) - 25} more)"
+            else:
+                file_summary = "(empty folder)"
+            write_note = (
+                "Write tools (`write_workspace_file`, `edit_workspace_file`, `append_workspace_file`) ARE armed for this turn."
+                if allow_ws_write
+                else "Workspace is read-only on this turn (discussion/planning only; write tools unlock when the user asks to save/write/update a file)."
+            )
+            sys_parts.append(
+                f"[Local Planning Workspace active: '{ws_root_p.name}' — files: {file_summary}]\n"
+                f"{write_note} Never mention internal tool names in your reply."
+            )
+        elif ws_enabled_turn and not model_supports_tools:
+            self._send_to_queue("status", f"{model} lacks tool calling — use /save or /edit for Workspace files")
         if route_hint:
             sys_parts.append(route_hint)
         if sys_parts:
@@ -12668,6 +14324,8 @@ class OllamaGUI(Window):
                             images_enabled=images_enabled,
                             comfy_enabled=comfy_enabled,
                             comfy_cfg=comfy_cfg,
+                            ws_cfg=ws_cfg,
+                            allow_ws_write=allow_ws_write,
                             session_name=session_name,
                         )
                         if callout:
@@ -12968,6 +14626,30 @@ class OllamaGUI(Window):
         self._image_failed.add(url)
         self._schedule_render(immediate=not self._busy)
 
+    def _make_ws_edit_pill_tag(self, rel_path: str) -> str:
+        t = self.output_text
+        self._link_counter += 1
+        etag = f"md_ws_edit_{self._link_counter}"
+        accent_col = self._theme["accent"]
+        muted_col = self._theme["muted"]
+        t.tag_configure(etag, foreground=muted_col)
+        t.tag_bind(
+            etag,
+            "<ButtonRelease-1>",
+            lambda _e, rp=rel_path: None if t.tag_ranges("sel") else self._open_workspace_file_in_prompt(rp),
+        )
+        t.tag_bind(
+            etag,
+            "<Enter>",
+            lambda _e, tg=etag, c=accent_col: (t.configure(cursor="hand2"), t.tag_configure(tg, foreground=c)),
+        )
+        t.tag_bind(
+            etag,
+            "<Leave>",
+            lambda _e, tg=etag, c=muted_col: (t.configure(cursor=""), t.tag_configure(tg, foreground=c)),
+        )
+        return etag
+
     def _make_link_tag(self, url: str) -> str:
         t = self.output_text
         self._link_counter += 1
@@ -13123,14 +14805,28 @@ class OllamaGUI(Window):
             if is_strike:
                 extra.append(strike_tag)
 
+            ws_edit_rel: str | None = None
+            display_text = text
             if isinstance(href, str) and href:
                 ltag = link_tag_cache.get(href)
                 if ltag is None:
                     ltag = self._make_link_tag(href)
                     link_tag_cache[href] = ltag
                 extra.extend((link_base, ltag))
+                if href.startswith("file://") and (not monospace) and (not thinking):
+                    ws_root = self._active_workspace_root()
+                    if ws_root is not None:
+                        res_p, res_rel, _res_err = _resolve_workspace_path(ws_root, href, must_exist=True)
+                        if res_p is not None and res_rel:
+                            ws_edit_rel = res_rel
+                            if display_text.startswith(("file://", "/")) and len(display_text) > len(res_rel):
+                                display_text = res_rel
 
-            t.insert("end", text, base_tags + tuple(extra))
+            t.insert("end", display_text, base_tags + tuple(extra))
+            if ws_edit_rel is not None:
+                etag = self._make_ws_edit_pill_tag(ws_edit_rel)
+                t.insert("end", " ", base_tags)
+                t.insert("end", " \uf040 ", base_tags + ("md_card_action_copy", etag))
 
     @staticmethod
     def _split_spans_into_lines(
@@ -13779,7 +15475,7 @@ class OllamaGUI(Window):
         t.configure(state="normal")
         # Clean up dynamic link, image, action, callout, turn & thinking-toggle tags from prior render
         for tag in t.tag_names():
-            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_", "md_callout_tog_", "md_turn_")):
+            if tag.startswith(("md_link_", "md_img_", "md_act_", "md_think_tog_", "md_callout_tog_", "md_turn_", "md_ws_edit_")):
                 t.tag_delete(tag)
         self._link_counter = 0
         self._callout_block_counter = 0
@@ -14255,6 +15951,13 @@ class OllamaGUI(Window):
                         for k, v in saved_comfy_cfg.items()
                         if isinstance(k, str) and isinstance(v, dict)
                     }
+                saved_ws = data.get("session_workspaces", {})
+                if isinstance(saved_ws, dict):
+                    self.session_workspaces = {
+                        k: _sanitize_workspace_config(v)
+                        for k, v in saved_ws.items()
+                        if isinstance(k, str) and isinstance(v, dict)
+                    }
                 raw_comfy_url = data.get("comfy_url")
                 if isinstance(raw_comfy_url, str) and raw_comfy_url.strip():
                     self._comfy_default_url = raw_comfy_url.strip().rstrip("/")
@@ -14412,6 +16115,12 @@ class OllamaGUI(Window):
         else:
             self.session_comfy_settings.pop(session_name, None)
 
+        disk_ws = data.get("session_workspaces")
+        if isinstance(disk_ws, dict) and isinstance(disk_ws.get(session_name), dict):
+            self.session_workspaces[session_name] = _sanitize_workspace_config(disk_ws[session_name])
+        else:
+            self.session_workspaces.pop(session_name, None)
+
         disk_models = data.get("session_models")
         if isinstance(disk_models, dict) and isinstance(disk_models.get(session_name), str) and disk_models[session_name].strip():
             self.session_models[session_name] = disk_models[session_name]
@@ -14490,6 +16199,7 @@ class OllamaGUI(Window):
             ("session_images", "session_images"),
             ("session_comfy_enabled", "session_comfy_enabled"),
             ("session_comfy_settings", "session_comfy_settings"),
+            ("session_workspaces", "session_workspaces"),
             ("session_models", "session_models"),
             ("session_apis", "session_apis"),
             ("session_model_settings", "session_model_settings"),
@@ -14510,6 +16220,8 @@ class OllamaGUI(Window):
                         local_map[k] = bool(val)
                     elif attr == "session_comfy_settings" and isinstance(val, dict):
                         local_map[k] = _sanitize_comfy_settings(val)
+                    elif attr == "session_workspaces" and isinstance(val, dict):
+                        local_map[k] = _sanitize_workspace_config(val)
                     elif attr == "session_apis" and isinstance(val, str) and val.strip():
                         local_map[k] = val.strip().rstrip("/")
                     elif attr == "session_model_settings" and isinstance(val, dict):
@@ -14562,6 +16274,7 @@ class OllamaGUI(Window):
                     d_images = dict(disk.get("session_images", {})) if isinstance(disk.get("session_images"), dict) else {}
                     d_comfy_on = dict(disk.get("session_comfy_enabled", {})) if isinstance(disk.get("session_comfy_enabled"), dict) else {}
                     d_comfy_cfg = dict(disk.get("session_comfy_settings", {})) if isinstance(disk.get("session_comfy_settings"), dict) else {}
+                    d_ws = dict(disk.get("session_workspaces", {})) if isinstance(disk.get("session_workspaces"), dict) else {}
                     d_models = dict(disk.get("session_models", {})) if isinstance(disk.get("session_models"), dict) else {}
                     d_apis = dict(disk.get("session_apis", {})) if isinstance(disk.get("session_apis"), dict) else {}
                     d_mcfg = dict(disk.get("session_model_settings", {})) if isinstance(disk.get("session_model_settings"), dict) else {}
@@ -14573,13 +16286,13 @@ class OllamaGUI(Window):
                     for old_n, new_n in self._renamed_sessions:
                         if old_n in d_sessions and new_n not in d_sessions:
                             d_sessions = {(new_n if k == old_n else k): v for k, v in d_sessions.items()}
-                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp, d_phist, d_drafts):
+                        for dm in (d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_ws, d_models, d_apis, d_mcfg, d_comp, d_phist, d_drafts):
                             if old_n in dm:
                                 dm[new_n] = dm.pop(old_n)
 
                     # Apply explicit deletions
                     for del_n in self._deleted_sessions:
-                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_models, d_apis, d_mcfg, d_comp, d_phist, d_drafts):
+                        for dm in (d_sessions, d_msgs, d_ctx, d_skills, d_online, d_images, d_comfy_on, d_comfy_cfg, d_ws, d_models, d_apis, d_mcfg, d_comp, d_phist, d_drafts):
                             dm.pop(del_n, None)
 
                     # Write only sessions owned/mutated by this window (or all on first save)
@@ -14621,6 +16334,10 @@ class OllamaGUI(Window):
                             d_comfy_cfg[s] = copy.deepcopy(self.session_comfy_settings[s])
                         else:
                             d_comfy_cfg.pop(s, None)
+                        if s in self.session_workspaces:
+                            d_ws[s] = copy.deepcopy(self.session_workspaces[s])
+                        else:
+                            d_ws.pop(s, None)
                         if s in self.session_models:
                             d_models[s] = self.session_models[s]
                         if s in self.session_apis:
@@ -14663,6 +16380,7 @@ class OllamaGUI(Window):
                         "session_images": d_images,
                         "session_comfy_enabled": d_comfy_on,
                         "session_comfy_settings": d_comfy_cfg,
+                        "session_workspaces": d_ws,
                         "comfy_url": self._comfy_default_url,
                         "comfy_output_dir": self._comfy_output_dir,
                         "comfy_thumb_px": self._comfy_thumb_px,
@@ -14813,6 +16531,9 @@ class OllamaGUI(Window):
         """Reload target from disk, claim it in presence, render, and highlight."""
         prev_session = self.session_var.get()
         if prev_session and prev_session != target:
+            if self._editing_workspace_file is not None:
+                if not self._close_workspace_file_editor(force=False, announce=False):
+                    return
             if self._pending_edit_turn is not None:
                 self._cancel_edit_turn(restore_draft=True, announce=False)
             self._stash_session_draft(prev_session)
@@ -14927,6 +16648,7 @@ class OllamaGUI(Window):
         self.images_var.set(bool(self.session_images.get(session_name, True)))
         self.comfy_var.set(bool(self.session_comfy_enabled.get(session_name, False)))
         self._update_online_controls()
+        self._update_workspace_button()
 
         content = self.sessions.get(session_name, "").lstrip("\n")
         self._output_autoscroll = True
@@ -15056,6 +16778,8 @@ class OllamaGUI(Window):
         self.session_comfy_enabled[new_name] = bool(self.session_comfy_enabled.get(source, False))
         if source in self.session_comfy_settings:
             self.session_comfy_settings[new_name] = copy.deepcopy(self.session_comfy_settings[source])
+        if source in self.session_workspaces:
+            self.session_workspaces[new_name] = copy.deepcopy(self.session_workspaces[source])
         src_api = self._session_api_base(source)
         src_model = self._session_model_for_api(source, src_api) or self.model_var.get().strip()
         if src_model:
@@ -15546,6 +17270,10 @@ class OllamaGUI(Window):
             self.session_comfy_enabled[new_name] = self.session_comfy_enabled.pop(current)
         if current in self.session_comfy_settings:
             self.session_comfy_settings[new_name] = self.session_comfy_settings.pop(current)
+        if current in self.session_workspaces:
+            self.session_workspaces[new_name] = self.session_workspaces.pop(current)
+        if self._editing_workspace_file is not None and self._editing_workspace_file.get("session") == current:
+            self._editing_workspace_file["session"] = new_name
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
@@ -15638,6 +17366,7 @@ class OllamaGUI(Window):
             self.session_images.pop(name, None)
             self.session_comfy_enabled.pop(name, None)
             self.session_comfy_settings.pop(name, None)
+            self.session_workspaces.pop(name, None)
             self.session_models.pop(name, None)
             self.session_apis.pop(name, None)
             self.session_model_settings.pop(name, None)
@@ -15776,6 +17505,7 @@ class OllamaGUI(Window):
         self._configure_prompt_tags()
         self._update_prompt_rail_styles()
         self._update_find_bar_theme()
+        self._update_ws_edit_bar_theme()
         self.output_text.configure(
             bg=panel,
             fg=text,
@@ -15818,7 +17548,8 @@ class OllamaGUI(Window):
     def _active_auto_feature_skills(self) -> list[tuple[str, Path]]:
         online = bool(self.auto_search_var.get())
         comfy = bool(self.comfy_var.get())
-        candidates = _auto_feature_skills(online, online, comfy)
+        ws_on = self._active_workspace_root() is not None
+        candidates = _auto_feature_skills(online, online, comfy, ws_on)
         if not candidates:
             return []
         manual_names: set[str] = set()
@@ -16806,7 +18537,7 @@ class OllamaGUI(Window):
             (
                 "Core Chat & Universal",
                 [
-                    ("Ctrl + Enter", "Send prompt"),
+                    ("Ctrl + Enter", "Send prompt (or Save File when editing a Workspace doc)"),
                     ("Ctrl + Shift + Enter", "Direct web search + AI summary (Online)"),
                     ("Alt + Enter", "Direct ComfyUI render — exact prompt (Diffusion)"),
                     ("Alt + Shift + Enter", "Render latest ```prompt card in ComfyUI (/render)"),
@@ -16858,6 +18589,7 @@ class OllamaGUI(Window):
                     ("Alt + S", "Open Session switcher dropdown"),
                     ("Alt + K", "Open Skills picker"),
                     ("Alt + G", "Open ComfyUI settings modal"),
+                    ("Alt + W", "Open Session Workspace modal & file browser"),
                     ("Alt + E", "Edit last entry in place (Esc cancels)"),
                     ("Alt + Up / Down", "Reorder session (sidebar focused)"),
                 ],
@@ -17102,8 +18834,8 @@ class OllamaGUI(Window):
             (
                 "Ex Commands  (:)",
                 [
-                    (":w / :wq / :send", "Send prompt to Ollama"),
-                    (":q / :clear", "Clear prompt (saves to session history)"),
+                    (":w / :wq / :send", "Send prompt (or Save / Save & Close Workspace file)"),
+                    (":q / :q! / :clear", "Clear prompt (or Close / Force-close Workspace file)"),
                     (":s/a/b/[gi]  :%s/a/b/[gi]", "Regex substitute on current line / whole prompt"),
                     (":<N>  /  :noh", "Jump to line N / clear selection highlight"),
                     (":set spell|nospell|novim", "Toggle spellcheck or disable Vim mode"),
@@ -17516,6 +19248,10 @@ class OllamaGUI(Window):
             self.session_comfy_enabled[new_name] = self.session_comfy_enabled.pop(current)
         if current in self.session_comfy_settings:
             self.session_comfy_settings[new_name] = self.session_comfy_settings.pop(current)
+        if current in self.session_workspaces:
+            self.session_workspaces[new_name] = self.session_workspaces.pop(current)
+        if self._editing_workspace_file is not None and self._editing_workspace_file.get("session") == current:
+            self._editing_workspace_file["session"] = new_name
         if current in self.session_models:
             self.session_models[new_name] = self.session_models.pop(current)
         if current in self.session_apis:
