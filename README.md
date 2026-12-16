@@ -106,10 +106,13 @@ What started as a fork of [mehmetbayoglu/Ollama-gui](https://github.com/mehmetba
   - **Blockquotes:** Full nested AST rendering inside `> ` blocks — nested quotes (`> >`), headings, lists, horizontal rules, GitHub callout alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), and fenced code blocks.
   - **LaTeX math to Unicode:** Integrated into the `markdown-it-py` block & inline parser — converts inline `$...$`, `\(...\)`, and display `$$...$$` / `\[...\]` into Unicode (arrows like `$\rightarrow$` → `→`, Greek alphabet, fractions, roots, operators/relations, superscripts/subscripts) while leaving currency (`$5 and $10`, `$5-$10`) and code spans strictly untouched.
   - **Thinking toggle & formatted `[thinking]` blocks (` Thinking` / `Ctrl+Shift+T`):** Capability-aware `round-toggle` switch (auto-disabled for non-thinking models via `/api/show`) that sends Ollama's `think` parameter and persists per `(session → API URL → model)`; reasoning traces render in a brighter tinted italic card through the same AST Markdown renderer.
-  - **Response Display Controls (` Formatted` `Ctrl+Shift+F`, ` Brief` `Ctrl+Shift+H`, ` Images` `Ctrl+Shift+I`):** Grouped cleanly on the left of the Response header bar:
-    - **` Formatted`** (default ON) toggles between formatted Markdown and raw monospace text while keeping scroll position.
+  - **Response Display Controls (` Markdown` `Ctrl+M`, ` Brief` `Ctrl+Shift+H`, ` Images` `Ctrl+Shift+I`):** Grouped cleanly on the left of the Response header bar:
+    - **` Markdown`** (default ON) toggles between rendered Markdown and raw monospace text while keeping scroll position.
     - **` Brief`** collapses `[thinking]` blocks to a slim 1-line clickable header (`▸  Thinking (142 words)`), folds tool-activity `[!NOTE]` search/lookup boxes into 1-line clickable summaries (`▸  Web search — 5 links`) while keeping `[!WARNING]` errors visible, trims decorative `---` rules, and tightens vertical spacing — click any collapsed header to expand or collapse it individually.
     - **` Images`** (default ON, saved per session) toggles inline image rendering across Response for **both** local ComfyUI/Diffusion renders and web/Wikimedia images — turning it OFF collapses all images to compact clickable `[ caption]` links. Privacy-safe: when `Online` is OFF, local ComfyUI images and disk-cached thumbnails render normally while uncached `http(s)` URLs never hit the network.
+  - **Results Search (`Ctrl+F`) & Global Search (`Ctrl+Shift+F`):**
+    - **Find in Results (`Ctrl+F` or `` button in Response header):** Opens a compact bar above Results defaulting to **lightweight Fuzzy search** (exact phrase, multi-token, typo-tolerant 1-edit, and tight subsequence matching) with **Regex (`.*`)** and **Match case (`Aa`)** toggles, live amber highlights, `Enter`/`Shift+Enter` navigation, and an `All…` button to jump straight into Global Search.
+    - **Global Search across all sessions (`Ctrl+Shift+F`):** Searches Results across every session using Fuzzy (default) or Regex + Case matching, with a live highlighted preview pane and one-click/`Enter` jump directly to that session and matched line (respecting multi-window locks). Includes an optional **`All session data`** checkbox (OFF by default) that expands search to everything inside every session: Results, session name, API URL, active & per-model settings, model names, skills, ComfyUI config, mode toggles, compression info, prompt history, and unsent drafts.
 
 ### Context Management & Real Auto-Compression
 - **Multi-turn `/api/chat` history** stored per session with accurate token tracking (`prompt_eval_count + eval_count`).
@@ -215,6 +218,9 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo in Prompt (Vim Normal: `u` / `U`) |
 | `Ctrl+BackSpace` / `Ctrl+Delete` | Delete word left / right in Prompt |
 | `Ctrl+C`/`V`/`X` & `Ctrl+Shift+V` | Copy / Paste / Cut in Prompt (works in all Vim modes) |
+| `Ctrl+M` | Toggle **` Markdown`** / Raw text view |
+| `Ctrl+F` | Find in Results — active session (Fuzzy default / Regex / Match case) |
+| `Ctrl+Shift+F` | Global Search across all sessions (Fuzzy / Regex / optional All session data) |
 | `Ctrl+.` | Stop active generation or preload |
 | `Esc` | Close open popup / enter Vim Normal mode / focus Prompt |
 | `Ctrl+/` | Open / close in-app Keyboard Shortcuts cheat sheet |
@@ -253,7 +259,6 @@ Organized into **3 conflict-free modifier planes** designed to avoid **Omarchy**
 | `Ctrl+Shift+G` | Toggle **` Diffusion`** (ComfyUI image generation, private LAN) |
 | `Ctrl+Shift+W` | Toggle **` Online`** mode (web search, page reading & Wikimedia photos, saved per session) |
 | `Ctrl+Shift+I` | Toggle **` Images`** inline rendering in Response (default ON, saved per session) |
-| `Ctrl+Shift+F` | Toggle **` Formatted`** / Raw Markdown view |
 | `Ctrl+Shift+H` | Toggle **` Brief`** view (folds thinking & lookup notes, tightens spacing) |
 | `Ctrl+Shift+C` | Copy active selection (or latest prompt card / reply) to clipboard (`/copy`) |
 

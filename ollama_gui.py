@@ -1329,6 +1329,167 @@ _SPELL_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _SPELL_TOKEN_RE = re.compile(r"[A-Za-z0-9_'/:-]+")
 
 
+def _find_line_matches(
+    line: str,
+    query: str,
+    *,
+    use_regex: bool = False,
+    case_sensitive: bool = False,
+    compiled_rx: re.Pattern[str] | None = None,
+) -> tuple[int, list[tuple[int, int]]]:
+    """Return `(score, [(start, end), ...])` for a single line using Regex or lightweight Fuzzy search.
+
+    Higher `score` means stronger match (0 = no match).
+    Lightweight Fuzzy supports:
+      1. Exact phrase substring (score 100)
+      2. All whitespace-separated tokens exact-matched anywhere on the line (score 80)
+      3. Typo-tolerant 1-edit word match (Damerau-Levenshtein <= 1 for tokens >= 4 chars)
+         or tight ordered character-subsequence match (score 45..60).
+    """
+    if not query or not line:
+        return 0, []
+
+    if use_regex:
+        rx = compiled_rx
+        if rx is None:
+            flags = 0 if case_sensitive else re.IGNORECASE
+            rx = re.compile(query, flags)
+        spans: list[tuple[int, int]] = []
+        for m in rx.finditer(line):
+            s, e = m.start(), m.end()
+            if e > s:
+                spans.append((s, e))
+        return (100, spans) if spans else (0, [])
+
+    hay = line if case_sensitive else line.lower()
+    q_cmp = query.strip() if case_sensitive else query.strip().lower()
+    if not q_cmp:
+        return 0, []
+
+    # 1. Exact phrase match (strongest)
+    if q_cmp in hay:
+        spans = []
+        pos = 0
+        qlen = len(q_cmp)
+        while True:
+            idx = hay.find(q_cmp, pos)
+            if idx < 0:
+                break
+            spans.append((idx, idx + qlen))
+            pos = idx + qlen
+        return 100, spans
+
+    tokens = [t for t in q_cmp.split() if t]
+    if not tokens:
+        return 0, []
+
+    # 2. Multi-token exact + fuzzy/typo per token (every token must match the line)
+    word_spans: list[tuple[int, int, str]] | None = None
+    all_spans: list[tuple[int, int]] = []
+    exact_tokens = 0
+
+    for tok in tokens:
+        # 2a. Exact substring for this token
+        idx = hay.find(tok)
+        if idx >= 0:
+            exact_tokens += 1
+            pos = idx
+            tlen = len(tok)
+            while True:
+                found_at = hay.find(tok, pos)
+                if found_at < 0:
+                    break
+                all_spans.append((found_at, found_at + tlen))
+                pos = found_at + tlen
+            continue
+
+        # 2b. Typo-tolerant 1-edit word match (for tokens >= 4 chars)
+        matched_tok = False
+        if len(tok) >= 4:
+            if word_spans is None:
+                word_spans = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"[A-Za-z0-9_'-]{3,}", hay)]
+            tlen = len(tok)
+            best_w: tuple[int, int] | None = None
+            for ws, we, wtxt in word_spans:
+                if abs(len(wtxt) - tlen) > 1:
+                    continue
+                if case_sensitive and tok.lower() == wtxt.lower() and tok != wtxt:
+                    continue
+                if tok[0] != wtxt[0] and tok[-1] != wtxt[-1]:
+                    continue
+                if _damerau_levenshtein(tok, wtxt) <= 1:
+                    best_w = (ws, we)
+                    break
+            if best_w is not None:
+                all_spans.append(best_w)
+                matched_tok = True
+
+        # 2c. Tight ordered character-subsequence match (for tokens >= 3 chars)
+        if not matched_tok and len(tok) >= 3:
+            max_span = int(len(tok) * 2.4) + 3
+            best_sub: tuple[int, int] | None = None
+            search_from = 0
+            first_ch = tok[0]
+            while True:
+                st = hay.find(first_ch, search_from)
+                if st < 0:
+                    break
+                cur = st + 1
+                ok = True
+                limit_end = min(len(hay), st + max_span)
+                for ch in tok[1:]:
+                    nxt = hay.find(ch, cur, limit_end)
+                    if nxt < 0:
+                        ok = False
+                        break
+                    cur = nxt + 1
+                if ok:
+                    cand = (st, cur)
+                    if best_sub is None or (cand[1] - cand[0]) < (best_sub[1] - best_sub[0]):
+                        best_sub = cand
+                search_from = st + 1
+            if best_sub is not None:
+                all_spans.append(best_sub)
+                matched_tok = True
+
+        if not matched_tok:
+            return 0, []
+
+    all_spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in all_spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    score = 80 if exact_tokens == len(tokens) else (55 if exact_tokens > 0 else 45)
+    return score, merged
+
+
+def _make_match_snippet(line: str, spans: list[tuple[int, int]], max_len: int = 110) -> str:
+    """Create a concise single-line preview centered around the first match span."""
+    clean = " ".join(line.split())
+    if len(clean) <= max_len:
+        return clean
+    if not spans:
+        return clean[: max_len - 1].rstrip() + "…"
+    s0 = spans[0][0]
+    lead_spaces = len(line[:s0]) - len(" ".join(line[:s0].split()))
+    adj = max(0, s0 - lead_spaces)
+    half = max_len // 3
+    start = max(0, adj - half)
+    end = min(len(clean), start + max_len)
+    if end - start < max_len:
+        start = max(0, end - max_len)
+    out = clean[start:end].strip()
+    if start > 0:
+        out = "…" + out
+    if end < len(clean):
+        out = out + "…"
+    return out
+
+
 def _damerau_levenshtein(a: str, b: str) -> int:
     la, lb = len(a), len(b)
     if abs(la - lb) > 6:
@@ -3870,6 +4031,14 @@ class OllamaGUI(Window):
         self._brief_callout_overrides: dict[str, set[int]] = {}
         self._pending_edit_turn: dict[str, object] | None = None
         self._edit_splice_ctx: dict[str, object] | None = None
+        self._find_bar_open: bool = False
+        self.find_query_var = tk.StringVar(value="")
+        self.find_regex_var = tk.BooleanVar(value=False)
+        self.find_case_var = tk.BooleanVar(value=False)
+        self._find_matches: list[tuple[str, str]] = []
+        self._find_cur_idx: int = -1
+        self._find_after_id: str | None = None
+        self._global_search_win: tk.Toplevel | None = None
         self._callout_block_counter: int = 0
         self._image_photo_cache: OrderedDict[str, tk.PhotoImage] = OrderedDict()
         self._rendered_images: list[tk.PhotoImage] = []
@@ -4627,8 +4796,22 @@ class OllamaGUI(Window):
             spacing3=6,
         )
         t.tag_configure("md_error", font=("monospace", mono_sz, "bold"), foreground=self._computed_colors["danger"])
+        # Search highlight tags (kept right below selection so dragging to copy still reads cleanly)
+        warn_col = self._computed_colors["warn"]
+        t.tag_configure(
+            "search_hit",
+            background=_blend_hex(warn_col, panel, 0.58),
+            foreground=text,
+        )
+        t.tag_configure(
+            "search_hit_cur",
+            background=warn_col,
+            foreground=self._computed_colors["dark_fg"],
+        )
         # Keep the selection highlight ABOVE every Markdown tag with crisp dark text on accent highlight.
         t.tag_configure("sel", background=accent, foreground=self._computed_colors["dark_fg"])
+        t.tag_raise("search_hit")
+        t.tag_raise("search_hit_cur")
         t.tag_raise("sel")
 
     def _build_layout(self) -> None:
@@ -4795,18 +4978,18 @@ class OllamaGUI(Window):
         self.session_list.bind("<Alt-Up>", lambda _e: self._move_selected_session(-1))
         self.session_list.bind("<Alt-Down>", lambda _e: self._move_selected_session(1))
 
-        # Response header strip: Formatted + Brief + Images display toggles (left) + live telemetry (right)
+        # Response header strip: Markdown + Brief + Images display toggles (left) + search & live telemetry (right)
         self.response_toggles = ttk.Frame(self.body_host)
         self.formatted_cb = ttk.Checkbutton(
             self.response_toggles,
-            text="\uf15c  Formatted",
+            text="\uf15c  Markdown",
             variable=self.formatted_mode_var,
             command=self._on_formatted_mode_changed,
             style=self._toggle_style,
             cursor="hand2",
         )
         self.formatted_cb.pack(side="left")
-        self._attach_tooltip(self.formatted_cb, "Render formatted Markdown (turn off for raw text — Ctrl+Shift+F)")
+        self._attach_tooltip(self.formatted_cb, "Render Markdown (turn off for raw text — Ctrl+M)")
         self.collapse_thinking_cb = ttk.Checkbutton(
             self.response_toggles,
             text="\uf066  Brief",
@@ -4835,6 +5018,18 @@ class OllamaGUI(Window):
         )
 
         self.telemetry_frame = ttk.Frame(self.body_host)
+        self.find_results_btn = ttk.Button(
+            self.telemetry_frame,
+            text="\uf002",
+            command=self._open_results_find_bar,
+            style="SymbolOutline.TButton",
+            width=2,
+        )
+        self.find_results_btn.pack(side="left", padx=(0, 6))
+        self._attach_tooltip(
+            self.find_results_btn,
+            "Find in Results (Ctrl+F — Fuzzy / Regex; Global Search: Ctrl+Shift+F)",
+        )
         self.compact_btn = ttk.Button(
             self.telemetry_frame,
             text="\uf187",
@@ -4870,7 +5065,108 @@ class OllamaGUI(Window):
         self.tps_label = ttk.Label(self.telemetry_frame, textvariable=self.tps_var, style="Speed.TLabel")
         self.tps_label.pack(side="left")
 
-        # Response text area (direct children of body_host)
+        # Response text area + optional Find-in-Results bar (direct children of body_host)
+        find_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        self.find_bar = tk.Frame(
+            self.body_host,
+            bg=self._computed_colors["code_bg"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+        )
+        self.find_icon_lbl = tk.Label(
+            self.find_bar,
+            text="\uf002",
+            bg=self._computed_colors["code_bg"],
+            fg=accent,
+            font=find_font,
+            padx=6,
+        )
+        self.find_icon_lbl.pack(side="left")
+        self.find_entry = tk.Entry(
+            self.find_bar,
+            textvariable=self.find_query_var,
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            insertofftime=300 if self.cursor_blink_var.get() else 0,
+            selectbackground=accent,
+            selectforeground=self._computed_colors["dark_fg"],
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self._computed_colors["border_subtle"],
+            highlightcolor=accent,
+            font=find_font,
+            width=26,
+        )
+        self.find_entry.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=3)
+        self.find_entry.bind("<KeyRelease>", self._on_find_entry_key)
+        self.find_entry.bind("<Return>", lambda _e: (self._step_results_find(1), "break")[1])
+        self.find_entry.bind("<KP_Enter>", lambda _e: (self._step_results_find(1), "break")[1])
+        self.find_entry.bind("<Shift-Return>", lambda _e: (self._step_results_find(-1), "break")[1])
+        self.find_entry.bind("<Shift-KP_Enter>", lambda _e: (self._step_results_find(-1), "break")[1])
+        self.find_entry.bind("<F3>", lambda _e: (self._step_results_find(1), "break")[1])
+        self.find_entry.bind("<Shift-F3>", lambda _e: (self._step_results_find(-1), "break")[1])
+        self.find_entry.bind("<Escape>", lambda _e: (self._close_results_find_bar(), "break")[1])
+
+        self.find_count_lbl = tk.Label(
+            self.find_bar,
+            text="",
+            bg=self._computed_colors["code_bg"],
+            fg=self._theme["muted"],
+            font=find_font,
+            padx=4,
+        )
+        self.find_count_lbl.pack(side="left")
+
+        self.find_regex_cb = ttk.Checkbutton(
+            self.find_bar,
+            text=".*",
+            variable=self.find_regex_var,
+            command=lambda: self._apply_results_find(scroll=True),
+            cursor="hand2",
+        )
+        self.find_regex_cb.pack(side="left", padx=(4, 4))
+        self._attach_tooltip(self.find_regex_cb, "Toggle Regex mode (off = lightweight Fuzzy search)")
+
+        self.find_case_cb = ttk.Checkbutton(
+            self.find_bar,
+            text="Aa",
+            variable=self.find_case_var,
+            command=lambda: self._apply_results_find(scroll=True),
+            cursor="hand2",
+        )
+        self.find_case_cb.pack(side="left", padx=(0, 6))
+        self._attach_tooltip(self.find_case_cb, "Match case")
+
+        self.find_prev_btn = ttk.Button(
+            self.find_bar, text="↑", command=lambda: self._step_results_find(-1), style="Arrow.TButton", width=2
+        )
+        self.find_prev_btn.pack(side="left", padx=(0, 3), pady=2)
+        self._attach_tooltip(self.find_prev_btn, "Previous match (Shift+Enter)")
+        self.find_next_btn = ttk.Button(
+            self.find_bar, text="↓", command=lambda: self._step_results_find(1), style="Arrow.TButton", width=2
+        )
+        self.find_next_btn.pack(side="left", padx=(0, 6), pady=2)
+        self._attach_tooltip(self.find_next_btn, "Next match (Enter)")
+
+        self.find_global_btn = ttk.Button(
+            self.find_bar,
+            text="All…",
+            command=self._open_global_search_dialog,
+            style="TButton",
+            width=5,
+        )
+        self.find_global_btn.pack(side="left", padx=(0, 4), pady=2)
+        self._attach_tooltip(self.find_global_btn, "Search across all sessions (Ctrl+Shift+F)")
+
+        self.find_close_btn = ttk.Button(
+            self.find_bar, text="×", command=self._close_results_find_bar, style="Arrow.TButton", width=2
+        )
+        self.find_close_btn.pack(side="left", padx=(0, 4), pady=2)
+        self._attach_tooltip(self.find_close_btn, "Close Find bar (Esc)")
+
         self.output_scroll = ttk.Scrollbar(self.body_host, orient="vertical", style="Vertical.TScrollbar")
         self.output_text = tk.Text(
             self.body_host,
@@ -5564,6 +5860,8 @@ class OllamaGUI(Window):
         self._bind_main("<Control-Next>", lambda: self._cycle_session(1), no_shift=True)
         self._bind_main("<Control-r>", self._open_history_popup, no_shift=True)
         self._bind_main("<Control-l>", self._on_clear_prompt_shortcut, no_shift=True)
+        self._bind_main("<Control-m>", self._toggle_raw_mode, no_shift=True)
+        self._bind_main("<Control-f>", self._open_results_find_bar, no_shift=True)
         self._bind_main("<Escape>", self._on_global_escape)
 
         # Plane 2: Alt + <First Letter> = Model Bar, Server & Pickers (Alt+Shift resets to Auto ✦)
@@ -5591,7 +5889,7 @@ class OllamaGUI(Window):
         self._bind_main(("<Control-Shift-G>", "<Control-Shift-g>"), self._toggle_comfy_shortcut)
         self._bind_main(("<Control-Shift-W>", "<Control-Shift-w>"), self._toggle_search_shortcut)
         self._bind_main(("<Control-Shift-I>", "<Control-Shift-i>"), self._toggle_images_shortcut)
-        self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._toggle_raw_mode)
+        self._bind_main(("<Control-Shift-F>", "<Control-Shift-f>"), self._open_global_search_dialog)
         self._bind_main(("<Control-Shift-H>", "<Control-Shift-h>"), self._toggle_collapse_thinking_shortcut)
         self._bind_main(("<Control-Shift-C>", "<Control-Shift-c>"), self._on_copy_latest_prompt_shortcut)
         self._bind_main(("<Alt-Shift-Return>", "<Alt-Shift-KP_Enter>"), self._on_render_latest_prompt_shortcut)
@@ -5624,6 +5922,9 @@ class OllamaGUI(Window):
         if self._close_slash_popup():
             return "break"
         if self._close_ac_popup():
+            return "break"
+        if self._find_bar_open:
+            self._close_results_find_bar()
             return "break"
         self._clear_ghost_text()
         if ThemedDropdown.close_any():
@@ -6012,6 +6313,7 @@ class OllamaGUI(Window):
         for w in (
             getattr(self, "prompt_text", None),
             getattr(self, "vim_cmd_entry", None),
+            getattr(self, "find_entry", None),
         ):
             if w is not None:
                 try:
@@ -8006,7 +8308,7 @@ class OllamaGUI(Window):
 
     def _toggle_images_shortcut(self) -> str:
         if not self.formatted_mode_var.get():
-            self.status_var.set("Enable \uf15c Formatted view (Ctrl+Shift+F) to toggle inline images")
+            self.status_var.set("Enable \uf15c Markdown view (Ctrl+M) to toggle inline images")
             return "break"
         self.images_var.set(not self.images_var.get())
         self._on_images_toggled()
@@ -8036,6 +8338,677 @@ class OllamaGUI(Window):
 
     def _change_font_size(self, delta: int) -> str:
         self._set_font_size(self._font_size + delta)
+        return "break"
+
+    # ---------------------------
+    # Results Search (Ctrl+F) & Global Search Across Sessions (Ctrl+Shift+F)
+    # ---------------------------
+
+    def _update_find_bar_theme(self) -> None:
+        if not hasattr(self, "find_bar"):
+            return
+        code_bg = self._computed_colors["code_bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        border = self._computed_colors["border_subtle"]
+        find_font = ("monospace", max(MIN_FONT_SIZE, self._font_size - 1))
+        self.find_bar.configure(bg=code_bg, highlightbackground=border)
+        self.find_icon_lbl.configure(bg=code_bg, fg=accent, font=find_font)
+        self.find_count_lbl.configure(bg=code_bg, fg=muted, font=find_font)
+        self.find_entry.configure(
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            selectbackground=accent,
+            selectforeground=self._computed_colors["dark_fg"],
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=find_font,
+        )
+
+    def _open_results_find_bar(
+        self,
+        *,
+        initial_query: str | None = None,
+        use_regex: bool | None = None,
+        case_sensitive: bool | None = None,
+        target_line_hint: str | None = None,
+    ) -> str:
+        """Open the inline Find-in-Results bar above output_text (Ctrl+F)."""
+        self._close_slash_popup()
+        self._close_ac_popup()
+        self._close_history_popup()
+        self._close_prompt_context_menu()
+        ThemedDropdown.close_any()
+
+        if initial_query is not None:
+            self.find_query_var.set(initial_query)
+        elif not self._find_bar_open:
+            # Pre-fill with active single-line selection if any
+            for w in (self.output_text, self.prompt_text):
+                try:
+                    if w.tag_ranges("sel"):
+                        sel = w.get("sel.first", "sel.last").strip()
+                        if sel and "\n" not in sel and len(sel) <= 80:
+                            self.find_query_var.set(sel)
+                            break
+                except Exception:
+                    pass
+        if use_regex is not None:
+            self.find_regex_var.set(bool(use_regex))
+        if case_sensitive is not None:
+            self.find_case_var.set(bool(case_sensitive))
+
+        if not self._find_bar_open:
+            self._find_bar_open = True
+            self._update_find_bar_theme()
+            self._layout_body(force=True)
+
+        self.find_entry.focus_set()
+        self.find_entry.selection_range(0, "end")
+        self.find_entry.icursor("end")
+        if self.find_query_var.get().strip():
+            self._apply_results_find(scroll=True, target_line_hint=target_line_hint)
+        else:
+            self.find_count_lbl.configure(text="Fuzzy" if not self.find_regex_var.get() else "Regex", fg=self._theme["muted"])
+        return "break"
+
+    def _close_results_find_bar(self) -> None:
+        if self._find_after_id is not None:
+            try:
+                self.after_cancel(self._find_after_id)
+            except Exception:
+                pass
+            self._find_after_id = None
+        if not self._find_bar_open:
+            return
+        self._find_bar_open = False
+        self._find_matches = []
+        self._find_cur_idx = -1
+        try:
+            self.output_text.tag_remove("search_hit", "1.0", "end")
+            self.output_text.tag_remove("search_hit_cur", "1.0", "end")
+        except Exception:
+            pass
+        self._layout_body(force=True)
+        self.prompt_text.focus_set()
+
+    def _on_find_entry_key(self, event: tk.Event) -> None:
+        ks = getattr(event, "keysym", "")
+        if ks in ("Return", "KP_Enter", "Escape", "F3", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R"):
+            return
+        if self._find_after_id is not None:
+            try:
+                self.after_cancel(self._find_after_id)
+            except Exception:
+                pass
+        self._find_after_id = self.after(90, lambda: self._apply_results_find(scroll=True))
+
+    def _apply_results_find(self, *, scroll: bool = True, target_line_hint: str | None = None) -> None:
+        self._find_after_id = None
+        t = self.output_text
+        try:
+            t.tag_remove("search_hit", "1.0", "end")
+            t.tag_remove("search_hit_cur", "1.0", "end")
+        except Exception:
+            return
+        self._find_matches = []
+        self._find_cur_idx = -1
+
+        query = self.find_query_var.get()
+        use_regex = bool(self.find_regex_var.get())
+        case_sens = bool(self.find_case_var.get())
+        if not query.strip():
+            self.find_count_lbl.configure(
+                text="Regex" if use_regex else "Fuzzy",
+                fg=self._theme["muted"],
+            )
+            return
+
+        compiled_rx: re.Pattern[str] | None = None
+        if use_regex:
+            try:
+                compiled_rx = re.compile(query, 0 if case_sens else re.IGNORECASE)
+            except re.error:
+                self.find_count_lbl.configure(text="Invalid regex", fg=self._computed_colors["danger"])
+                return
+
+        full_txt = t.get("1.0", "end-1c")
+        if not full_txt:
+            self.find_count_lbl.configure(text="0 / 0", fg=self._theme["muted"])
+            return
+
+        hint_norm = " ".join(target_line_hint.split()).lower() if target_line_hint else ""
+        hint_match_idx: int | None = None
+
+        matches: list[tuple[str, str]] = []
+        for line_idx, line_txt in enumerate(full_txt.splitlines(), start=1):
+            if not line_txt:
+                continue
+            score, spans = _find_line_matches(
+                line_txt,
+                query,
+                use_regex=use_regex,
+                case_sensitive=case_sens,
+                compiled_rx=compiled_rx,
+            )
+            if score <= 0 or not spans:
+                continue
+            if hint_norm and hint_match_idx is None:
+                norm_ln = " ".join(line_txt.split()).lower()
+                if hint_norm in norm_ln or norm_ln in hint_norm:
+                    hint_match_idx = len(matches)
+            for s, e in spans:
+                st_idx = f"{line_idx}.{s}"
+                en_idx = f"{line_idx}.{e}"
+                matches.append((st_idx, en_idx))
+                t.tag_add("search_hit", st_idx, en_idx)
+
+        self._find_matches = matches
+        if not matches:
+            self.find_count_lbl.configure(text="0 / 0", fg=self._computed_colors["warn"])
+            return
+
+        if hint_match_idx is not None:
+            self._find_cur_idx = hint_match_idx
+        else:
+            self._find_cur_idx = 0
+        self._highlight_current_find_match(scroll=scroll)
+
+    def _highlight_current_find_match(self, *, scroll: bool = True) -> None:
+        t = self.output_text
+        t.tag_remove("search_hit_cur", "1.0", "end")
+        if not self._find_matches or not (0 <= self._find_cur_idx < len(self._find_matches)):
+            return
+        st, en = self._find_matches[self._find_cur_idx]
+        t.tag_add("search_hit_cur", st, en)
+        t.tag_raise("search_hit")
+        t.tag_raise("search_hit_cur")
+        t.tag_raise("sel")
+        mode_tag = "Regex" if self.find_regex_var.get() else "Fuzzy"
+        self.find_count_lbl.configure(
+            text=f"{self._find_cur_idx + 1} / {len(self._find_matches)} ({mode_tag})",
+            fg=self._theme["accent"],
+        )
+        if scroll:
+            self._output_autoscroll = False
+            try:
+                t.see(st)
+                # Nudge view slightly so matched line isn't jammed on the very top/bottom pixel
+                t.update_idletasks()
+                self._update_scroll_bottom_btn()
+            except Exception:
+                pass
+
+    def _step_results_find(self, delta: int) -> None:
+        if not self._find_matches:
+            self._apply_results_find(scroll=True)
+            return
+        self._find_cur_idx = (self._find_cur_idx + delta) % len(self._find_matches)
+        self._highlight_current_find_match(scroll=True)
+
+    def _collect_session_search_records(self, session_name: str, *, include_all: bool = False) -> list[dict[str, object]]:
+        """Collect searchable records for one session (Results only by default; everything when include_all=True)."""
+        records: list[dict[str, object]] = []
+        raw_tr = self.sessions.get(session_name, "")
+        if raw_tr:
+            turns = _parse_transcript_turns(raw_tr)
+            if turns:
+                for t in turns:
+                    t_num = int(t["index"]) + 1
+                    where = f"ComfyUI #{t_num}" if t.get("is_comfy_direct") else f"Turn #{t_num}"
+                    body = str(t.get("body") or "")
+                    for ln in body.splitlines():
+                        s_ln = ln.strip()
+                        if not s_ln or s_ln in ("[thinking]", "[/thinking]"):
+                            continue
+                        records.append(
+                            {
+                                "session": session_name,
+                                "where": where,
+                                "text": ln,
+                                "is_result": True,
+                                "turn_idx": int(t["index"]),
+                            }
+                        )
+            else:
+                for ln in raw_tr.splitlines():
+                    if ln.strip():
+                        records.append(
+                            {
+                                "session": session_name,
+                                "where": "Results",
+                                "text": ln,
+                                "is_result": True,
+                                "turn_idx": -1,
+                            }
+                        )
+
+        if not include_all:
+            return records
+
+        # Include all session metadata, settings, model names, skills, ComfyUI config, history & drafts
+        records.append({"session": session_name, "where": "Session", "text": f"Session name: {session_name}", "is_result": False})
+        api = self._session_api_base(session_name)
+        records.append({"session": session_name, "where": "API", "text": f"API URL: {api}", "is_result": False})
+
+        active_model = self.session_models.get(session_name, "") or self._session_model_for_api(session_name, api)
+        if active_model:
+            records.append({"session": session_name, "where": "Model", "text": f"Active model: {active_model}", "is_result": False})
+
+        # Per-API & per-model saved settings
+        mcfg_map = self.session_model_settings.get(session_name, {})
+        if isinstance(mcfg_map, dict):
+            for api_k, api_entry in mcfg_map.items():
+                if not isinstance(api_entry, dict):
+                    continue
+                sel_m = str(api_entry.get("_selected_model") or "")
+                models_d = api_entry.get("models")
+                if isinstance(models_d, dict):
+                    for m_name, m_set in models_d.items():
+                        if not isinstance(m_set, dict):
+                            continue
+                        bits = [f"{k}={v}" for k, v in m_set.items() if v is not None]
+                        summary = f"Model {m_name} ({api_k}): " + (", ".join(bits) if bits else "defaults")
+                        records.append({"session": session_name, "where": "Settings", "text": summary, "is_result": False})
+                elif sel_m:
+                    records.append({"session": session_name, "where": "Settings", "text": f"Selected model ({api_k}): {sel_m}", "is_result": False})
+
+        # Attached skills
+        for sp in self.session_skills.get(session_name, []):
+            p = Path(sp)
+            records.append({"session": session_name, "where": "Skills", "text": f"Skill: {p.parent.name}/{p.name} ({sp})", "is_result": False})
+
+        # Modes & context info
+        modes_txt = (
+            f"Online={'ON' if self.session_online.get(session_name, False) else 'OFF'}, "
+            f"Images={'ON' if self.session_images.get(session_name, True) else 'OFF'}, "
+            f"Diffusion={'ON' if self.session_comfy_enabled.get(session_name, False) else 'OFF'}"
+        )
+        records.append({"session": session_name, "where": "Modes", "text": modes_txt, "is_result": False})
+
+        ctx_used = int(self.session_ctx_used.get(session_name, 0))
+        comp_info = self.session_compress_info.get(session_name, "")
+        if ctx_used or comp_info:
+            records.append(
+                {
+                    "session": session_name,
+                    "where": "Context",
+                    "text": f"Ctx used: {ctx_used:,} tok" + (f" • {comp_info}" if comp_info else ""),
+                    "is_result": False,
+                }
+            )
+
+        # ComfyUI session settings
+        comfy_raw = self.session_comfy_settings.get(session_name)
+        if isinstance(comfy_raw, dict) and comfy_raw:
+            bits = [f"{k}={v}" for k, v in comfy_raw.items() if v is not None and str(v).strip() != ""]
+            if bits:
+                records.append({"session": session_name, "where": "ComfyUI cfg", "text": "ComfyUI: " + ", ".join(bits), "is_result": False})
+
+        # Prompt history & unsent draft
+        for h_item in self._get_session_prompt_history(session_name):
+            records.append({"session": session_name, "where": "History", "text": h_item, "is_result": False})
+        draft = self._session_drafts.get(session_name, "")
+        if draft:
+            records.append({"session": session_name, "where": "Draft", "text": draft, "is_result": False})
+
+        return records
+
+    def _run_global_search_query(
+        self,
+        query: str,
+        *,
+        use_regex: bool = False,
+        case_sensitive: bool = False,
+        include_all: bool = False,
+        max_results: int = 300,
+    ) -> tuple[list[dict[str, object]], str | None]:
+        """Search across all sessions (returns `(matches, error_message)`)."""
+        if not query or not query.strip():
+            return [], None
+        compiled_rx: re.Pattern[str] | None = None
+        if use_regex:
+            try:
+                compiled_rx = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+            except re.error as exc:
+                return [], f"Invalid regex: {exc}"
+
+        active_sess = self.session_var.get()
+        hits: list[dict[str, object]] = []
+        for sess_idx, sess_name in enumerate(self.sessions.keys()):
+            recs = self._collect_session_search_records(sess_name, include_all=include_all)
+            for rec_idx, rec in enumerate(recs):
+                txt = str(rec["text"])
+                score, spans = _find_line_matches(
+                    txt,
+                    query,
+                    use_regex=use_regex,
+                    case_sensitive=case_sensitive,
+                    compiled_rx=compiled_rx,
+                )
+                if score <= 0:
+                    continue
+                hits.append(
+                    {
+                        "session": sess_name,
+                        "where": str(rec["where"]),
+                        "text": txt,
+                        "snippet": _make_match_snippet(txt, spans, max_len=115),
+                        "spans": spans,
+                        "score": score,
+                        "is_result": bool(rec.get("is_result")),
+                        "is_active": sess_name == active_sess,
+                        "sess_idx": sess_idx,
+                        "rec_idx": rec_idx,
+                    }
+                )
+        # Active session first, then strongest match score, then session order & newest within session
+        hits.sort(key=lambda h: (0 if h["is_active"] else 1, -int(h["score"]), int(h["sess_idx"]), -int(h["rec_idx"])))
+        return hits[:max_results], None
+
+    def _open_global_search_dialog(self) -> str:
+        """Open themed Global Search across all sessions (Ctrl+Shift+F)."""
+        ThemedDropdown.close_any()
+        self._close_slash_popup()
+        self._close_ac_popup()
+        self._close_history_popup()
+        self._close_prompt_context_menu()
+        self._hide_tooltip()
+        self._sync_sessions_from_disk_if_changed()
+
+        if self._global_search_win is not None:
+            try:
+                if self._global_search_win.winfo_exists():
+                    self._global_search_win.lift()
+                    self._global_search_win.focus_force()
+                    return "break"
+            except Exception:
+                self._global_search_win = None
+
+        bg = self._theme["bg"]
+        panel = self._theme["panel"]
+        text = self._theme["text"]
+        accent = self._theme["accent"]
+        muted = self._theme["muted"]
+        danger = self._computed_colors["danger"]
+        border = self._computed_colors["border_subtle"]
+        dark_fg = self._computed_colors["dark_fg"]
+        ui_sz = self._font_size
+        small_sz = max(MIN_FONT_SIZE, ui_sz - 1)
+        mono_font = ("monospace", small_sz)
+
+        win = tk.Toplevel(self)
+        self._global_search_win = win
+        win.title("Global Search — All Sessions")
+        win.configure(bg=bg)
+        win.geometry("860x540")
+        win.minsize(620, 380)
+        win.transient(self)
+
+        def _close() -> None:
+            self._global_search_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+
+        outer = tk.Frame(win, bg=bg)
+        outer.pack(fill="both", expand=True, padx=14, pady=12)
+
+        # Top search controls
+        top_row = tk.Frame(outer, bg=bg)
+        top_row.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            top_row,
+            text="\uf002",
+            bg=bg,
+            fg=accent,
+            font=("monospace", ui_sz + 1, "bold"),
+        ).pack(side="left", padx=(0, 8))
+
+        initial_q = self.find_query_var.get().strip() if self._find_bar_open else ""
+        q_var = tk.StringVar(value=initial_q)
+        regex_var = tk.BooleanVar(value=bool(self.find_regex_var.get()) if self._find_bar_open else False)
+        case_var = tk.BooleanVar(value=bool(self.find_case_var.get()) if self._find_bar_open else False)
+        all_data_var = tk.BooleanVar(value=False)
+
+        q_entry = tk.Entry(
+            top_row,
+            textvariable=q_var,
+            bg=panel,
+            fg=text,
+            insertbackground=accent,
+            insertofftime=300 if self.cursor_blink_var.get() else 0,
+            selectbackground=accent,
+            selectforeground=dark_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=border,
+            highlightcolor=accent,
+            font=mono_font,
+        )
+        q_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
+
+        opts_row = tk.Frame(outer, bg=bg)
+        opts_row.pack(fill="x", pady=(0, 8))
+
+        regex_cb = ttk.Checkbutton(opts_row, text="Regex (.*)", variable=regex_var, cursor="hand2")
+        regex_cb.pack(side="left", padx=(0, 14))
+        case_cb = ttk.Checkbutton(opts_row, text="Match case (Aa)", variable=case_var, cursor="hand2")
+        case_cb.pack(side="left", padx=(0, 14))
+        all_cb = ttk.Checkbutton(
+            opts_row,
+            text="All session data (settings, models, skills, API, history, drafts)",
+            variable=all_data_var,
+            cursor="hand2",
+        )
+        all_cb.pack(side="left")
+
+        summary_lbl = tk.Label(
+            opts_row,
+            text="Type to fuzzy-search Results across all sessions",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", small_sz),
+            anchor="e",
+        )
+        summary_lbl.pack(side="right")
+
+        # Results Treeview
+        tree_wrap = tk.Frame(outer, bg=panel, highlightthickness=1, highlightbackground=border, bd=0)
+        tree_wrap.pack(fill="both", expand=True, pady=(0, 8))
+        tree_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", style="Vertical.TScrollbar")
+        tree = ttk.Treeview(
+            tree_wrap,
+            columns=("session", "where", "snippet"),
+            show="headings",
+            selectmode="browse",
+            yscrollcommand=tree_scroll.set,
+        )
+        tree_scroll.configure(command=tree.yview)
+        tree.heading("session", text="Session", anchor="w")
+        tree.heading("where", text="Where", anchor="w")
+        tree.heading("snippet", text="Match", anchor="w")
+        tree.column("session", width=150, minwidth=90, stretch=False)
+        tree.column("where", width=110, minwidth=80, stretch=False)
+        tree.column("snippet", width=540, minwidth=200, stretch=True)
+        tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+
+        # Full-line preview box at bottom
+        preview = tk.Text(
+            outer,
+            height=3,
+            wrap="word",
+            state="disabled",
+            bg=panel,
+            fg=text,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=border,
+            padx=8,
+            pady=5,
+            font=mono_font,
+        )
+        preview.tag_configure("gs_hit", background=self._computed_colors["warn"], foreground=dark_fg)
+        preview.pack(fill="x", pady=(0, 8))
+
+        bot = tk.Frame(outer, bg=bg)
+        bot.pack(fill="x")
+        tk.Label(
+            bot,
+            text="↑/↓ select • Enter or double-click to jump • Esc close",
+            bg=bg,
+            fg=muted,
+            font=("sans-serif", max(MIN_FONT_SIZE, ui_sz - 2)),
+        ).pack(side="left")
+
+        current_hits: list[dict[str, object]] = []
+        iid_to_hit: dict[str, dict[str, object]] = {}
+        search_after: list[str | None] = [None]
+
+        def _update_preview(_e: object = None) -> None:
+            sel = tree.selection()
+            hit = iid_to_hit.get(sel[0]) if sel else None
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            if hit is not None:
+                txt = str(hit["text"])
+                preview.insert("1.0", txt)
+                for s, e in hit.get("spans") or []:  # type: ignore[union-attr]
+                    preview.tag_add("gs_hit", f"1.0+{int(s)}c", f"1.0+{int(e)}c")
+            preview.configure(state="disabled")
+
+        def _jump_to_selected(_e: object = None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            hit = iid_to_hit.get(sel[0])
+            if not hit:
+                return
+            target_sess = str(hit["session"])
+            is_res = bool(hit.get("is_result"))
+            matched_txt = str(hit["text"])
+            where = str(hit["where"])
+            q_str = q_var.get()
+            rx_flag = bool(regex_var.get())
+            cs_flag = bool(case_var.get())
+            _close()
+
+            if target_sess != self.session_var.get():
+                self._remote_locks = _scan_remote_session_locks()
+                if target_sess in self._remote_locks:
+                    self._open_locked_session_dialog(target_sess, on_startup=False)
+                    return
+                self._switch_to_session(target_sess, forced=False)
+
+            if is_res:
+                self._open_results_find_bar(
+                    initial_query=q_str,
+                    use_regex=rx_flag,
+                    case_sensitive=cs_flag,
+                    target_line_hint=matched_txt,
+                )
+            else:
+                flat = " ".join(matched_txt.split())
+                if len(flat) > 90:
+                    flat = flat[:87].rstrip() + "…"
+                self.status_var.set(f"\uf002  [{target_sess} • {where}] {flat}")
+
+        ttk.Button(bot, text="Close", command=_close, style="TButton").pack(side="right", padx=(8, 0))
+        ttk.Button(bot, text="Jump to Match", command=_jump_to_selected, style="Accent.TButton").pack(side="right")
+
+        def _do_search() -> None:
+            search_after[0] = None
+            q = q_var.get()
+            tree.delete(*tree.get_children())
+            iid_to_hit.clear()
+            current_hits.clear()
+            if not q.strip():
+                mode_lbl = "regex" if regex_var.get() else "fuzzy"
+                scope_lbl = "all session data" if all_data_var.get() else "Results"
+                summary_lbl.configure(text=f"Type to {mode_lbl}-search {scope_lbl} across all sessions", fg=muted)
+                _update_preview()
+                return
+            hits, err = self._run_global_search_query(
+                q,
+                use_regex=bool(regex_var.get()),
+                case_sensitive=bool(case_var.get()),
+                include_all=bool(all_data_var.get()),
+            )
+            if err:
+                summary_lbl.configure(text=err, fg=danger)
+                _update_preview()
+                return
+            current_hits.extend(hits)
+            sess_seen: set[str] = set()
+            for idx, h in enumerate(hits):
+                s_name = str(h["session"])
+                sess_seen.add(s_name)
+                iid = f"gs_{idx}"
+                iid_to_hit[iid] = h
+                tree.insert("", "end", iid=iid, values=(s_name, str(h["where"]), str(h["snippet"])))
+            if hits:
+                first_iid = "gs_0"
+                tree.selection_set(first_iid)
+                tree.focus(first_iid)
+                tree.see(first_iid)
+                mode_lbl = "Regex" if regex_var.get() else "Fuzzy"
+                scope_lbl = "all data" if all_data_var.get() else "Results"
+                n_s = len(sess_seen)
+                summary_lbl.configure(
+                    text=f"{len(hits)} {'match' if len(hits) == 1 else 'matches'} across {n_s} {'session' if n_s == 1 else 'sessions'} ({mode_lbl} • {scope_lbl})",
+                    fg=accent,
+                )
+            else:
+                summary_lbl.configure(text="0 matches", fg=self._computed_colors["warn"])
+            _update_preview()
+
+        def _schedule_search(_e: object = None) -> None:
+            if search_after[0] is not None:
+                try:
+                    win.after_cancel(search_after[0])
+                except Exception:
+                    pass
+            search_after[0] = win.after(110, _do_search)
+
+        def _move_tree(delta: int) -> str:
+            kids = tree.get_children()
+            if not kids:
+                return "break"
+            sel = tree.selection()
+            cur = kids.index(sel[0]) if (sel and sel[0] in kids) else 0
+            nxt = kids[(cur + delta) % len(kids)]
+            tree.selection_set(nxt)
+            tree.focus(nxt)
+            tree.see(nxt)
+            _update_preview()
+            return "break"
+
+        regex_cb.configure(command=_do_search)
+        case_cb.configure(command=_do_search)
+        all_cb.configure(command=_do_search)
+        tree.bind("<<TreeviewSelect>>", _update_preview)
+        tree.bind("<Double-Button-1>", _jump_to_selected)
+        tree.bind("<Return>", _jump_to_selected)
+        q_entry.bind("<KeyRelease>", lambda e: None if getattr(e, "keysym", "") in ("Up", "Down", "Return", "KP_Enter", "Escape") else _schedule_search())
+        q_entry.bind("<Down>", lambda _e: _move_tree(1))
+        q_entry.bind("<Up>", lambda _e: _move_tree(-1))
+        q_entry.bind("<Return>", lambda _e: (_jump_to_selected(), "break")[1])
+        q_entry.bind("<KP_Enter>", lambda _e: (_jump_to_selected(), "break")[1])
+        win.bind("<Escape>", lambda _e: (_close(), "break")[1])
+
+        self._center_dialog(win)
+        q_entry.focus_set()
+        q_entry.selection_range(0, "end")
+        if initial_q:
+            _do_search()
         return "break"
 
     def _set_font_size(self, size: int) -> str:
@@ -8187,7 +9160,7 @@ class OllamaGUI(Window):
                     cursor="hand2" if formatted else "",
                 )
         self._schedule_render(immediate=True)
-        mode_name = "Formatted Markdown" if formatted else "Raw text"
+        mode_name = "Markdown" if formatted else "Raw text"
         self.status_var.set(f"View: {mode_name}")
 
     def _toggle_raw_mode(self) -> str:
@@ -8208,7 +9181,7 @@ class OllamaGUI(Window):
 
     def _toggle_collapse_thinking_shortcut(self) -> str:
         if not self.formatted_mode_var.get():
-            self.status_var.set("Enable \uf15c Formatted view (Ctrl+Shift+F) to toggle Brief mode")
+            self.status_var.set("Enable \uf15c Markdown view (Ctrl+M) to toggle Brief mode")
             return "break"
         self.collapse_thinking_var.set(not self.collapse_thinking_var.get())
         self._on_collapse_thinking_changed()
@@ -8758,12 +9731,24 @@ class OllamaGUI(Window):
         sash_y = prompt_top - 7
         self._place_if_changed(self.v_sash, text_left, sash_y, max(80, right_edge - text_left), 7)
 
-        # Response header (Formatted + Brief + Images left, telemetry right) + Response area
+        # Response header (Markdown + Brief + Images left, search & telemetry right) + optional Find bar + Response area
         o_text_h = max(40, (sash_y - 6) - o_text_y)
         self._place_if_changed(self.response_toggles, text_left, o_hdr_y, height=o_hdr_h)
         self._place_if_changed(self.telemetry_frame, right_edge, o_hdr_y, height=o_hdr_h, anchor="ne")
-        self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
-        self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
+        if self._find_bar_open and hasattr(self, "find_bar"):
+            fb_h = max(30, self.find_bar.winfo_reqheight(), int(round(28 * self._ui_scaling)))
+            fb_y = o_text_y
+            ot_y = o_text_y + fb_h + 4
+            ot_h = max(40, (sash_y - 6) - ot_y)
+            self._place_if_changed(self.find_bar, text_left, fb_y, max(80, right_edge - text_left), fb_h)
+            self._place_if_changed(self.output_text, text_left, ot_y, text_w, ot_h)
+            self._place_if_changed(self.output_scroll, scroll_x, ot_y, sb_w, ot_h)
+        else:
+            if hasattr(self, "find_bar"):
+                self.find_bar.place_forget()
+                self._place_cache.pop(self.find_bar, None)
+            self._place_if_changed(self.output_text, text_left, o_text_y, text_w, o_text_h)
+            self._place_if_changed(self.output_scroll, scroll_x, o_text_y, sb_w, o_text_h)
 
     def _bind_sash_events(self, sash: tk.Frame, line: tk.Frame, axis: str) -> None:
         def _on_enter(_e: tk.Event) -> None:
@@ -12107,6 +13092,8 @@ class OllamaGUI(Window):
                 t.see("end")
             else:
                 t.yview(saved_index)
+            if self._find_bar_open and self.find_query_var.get().strip():
+                self._apply_results_find(scroll=False)
             t.configure(state="disabled")
             self._update_scroll_bottom_btn()
             return
@@ -12246,6 +13233,8 @@ class OllamaGUI(Window):
             t.see("end")
         else:
             t.yview(saved_index)
+        if self._find_bar_open and self.find_query_var.get().strip():
+            self._apply_results_find(scroll=False)
         t.configure(state="disabled")
         self._update_scroll_bottom_btn()
 
@@ -14078,6 +15067,7 @@ class OllamaGUI(Window):
         )
         self._configure_prompt_tags()
         self._update_prompt_rail_styles()
+        self._update_find_bar_theme()
         self.output_text.configure(
             bg=panel,
             fg=text,
@@ -15113,6 +16103,9 @@ class OllamaGUI(Window):
                     ("Alt + Enter", "Direct ComfyUI render — exact prompt (Diffusion)"),
                     ("Alt + Shift + Enter", "Render latest ```prompt card in ComfyUI (/render)"),
                     ("/ (in Prompt box)", "Open live slash-command autocomplete menu"),
+                    ("Ctrl + M", "Toggle Markdown / Raw text view"),
+                    ("Ctrl + F", "Find in Results (Fuzzy / Regex)"),
+                    ("Ctrl + Shift + F", "Global search across all sessions (Fuzzy / Regex / All data)"),
                     ("Ctrl + .", "Stop generation or preload"),
                     ("Esc", "Close popup / Vim Normal mode / focus Prompt"),
                     ("Ctrl + /", "Toggle this shortcuts sheet"),
@@ -15136,7 +16129,6 @@ class OllamaGUI(Window):
                     ("Ctrl + Shift + G", "Toggle Diffusion / ComfyUI generation (LAN)"),
                     ("Ctrl + Shift + W", "Toggle Online mode (web + Wikimedia photos)"),
                     ("Ctrl + Shift + I", "Toggle inline Images display (saved per session)"),
-                    ("Ctrl + Shift + F", "Toggle Formatted / Raw Markdown"),
                     ("Ctrl + Shift + H", "Toggle Brief view (folds thinking & lookup notes)"),
                     ("Ctrl + Shift + C", "Copy selection (or latest prompt card / reply)"),
                 ],
